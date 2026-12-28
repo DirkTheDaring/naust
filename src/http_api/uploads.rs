@@ -431,13 +431,13 @@ pub(crate) async fn upload_session(
 ) -> Response {
     if !is_valid_repo_name(name) {
         let discarded =
-            discard_rejected_body(body, req_headers, state.config.max_request_body_bytes).await;
+            discard_rejected_body(body, req_headers, state.transfer_policy.max_request_body_bytes).await;
         return finish_reject(errors::name_invalid().into_response(), discarded);
     }
 
     if uuid::Uuid::parse_str(uuid).is_err() {
         let discarded =
-            discard_rejected_body(body, req_headers, state.config.max_request_body_bytes).await;
+            discard_rejected_body(body, req_headers, state.transfer_policy.max_request_body_bytes).await;
         return finish_reject(errors::blob_upload_unknown().into_response(), discarded);
     }
 
@@ -450,14 +450,14 @@ pub(crate) async fn upload_session(
         crate::auth::authorize_repo_action(&state, req_headers, name, required_action)
     {
         let discarded =
-            discard_rejected_body(body, req_headers, state.config.max_request_body_bytes).await;
+            discard_rejected_body(body, req_headers, state.transfer_policy.max_request_body_bytes).await;
         return finish_reject(resp, discarded);
     }
 
     match method {
         Method::GET | Method::HEAD => {
             let discarded =
-                discard_rejected_body(body, req_headers, state.config.max_request_body_bytes).await;
+                discard_rejected_body(body, req_headers, state.transfer_policy.max_request_body_bytes).await;
             let response = match state
                 .blob_service
                 .get_upload_status(name, uuid, query.get("_state").map(|s| s.as_str()))
@@ -480,7 +480,7 @@ pub(crate) async fn upload_session(
         }
         Method::DELETE => {
             let discarded =
-                discard_rejected_body(body, req_headers, state.config.max_request_body_bytes).await;
+                discard_rejected_body(body, req_headers, state.transfer_policy.max_request_body_bytes).await;
             let response = match state
                 .blob_service
                 .abort_upload(name, uuid, query.get("_state").map(|s| s.as_str()))
@@ -504,7 +504,7 @@ pub(crate) async fn upload_session(
 
             let Some(state_param) = query.get("_state").map(|s| s.as_str()) else {
                 let discarded =
-                    discard_rejected_body(body, req_headers, state.config.max_request_body_bytes)
+                    discard_rejected_body(body, req_headers, state.transfer_policy.max_request_body_bytes)
                         .await;
                 return finish_reject(
                     errors::blob_upload_invalid("missing _state parameter").into_response(),
@@ -577,7 +577,7 @@ pub(crate) async fn upload_session(
         Method::PUT => {
             let Some(digest_str) = query.get("digest").map(|s| s.as_str()) else {
                 let discarded =
-                    discard_rejected_body(body, req_headers, state.config.max_request_body_bytes)
+                    discard_rejected_body(body, req_headers, state.transfer_policy.max_request_body_bytes)
                         .await;
                 return finish_reject(errors::digest_invalid().into_response(), discarded);
             };
@@ -587,7 +587,7 @@ pub(crate) async fn upload_session(
                     let discarded = discard_rejected_body(
                         body,
                         req_headers,
-                        state.config.max_request_body_bytes,
+                        state.transfer_policy.max_request_body_bytes,
                     )
                     .await;
                     return finish_reject(errors::digest_invalid().into_response(), discarded);

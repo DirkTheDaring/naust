@@ -50,7 +50,7 @@ pub async fn ping(State(state): State<AppState>, req_headers: HeaderMap) -> Resp
         is_valid_auth = crate::auth::is_authenticated(&state, &req_headers);
     }
 
-    if state.config.auth_configured() && !is_valid_auth {
+    if state.auth_snapshot().auth_configured() && !is_valid_auth {
         return crate::auth::unauthorized_ping_challenge(&state);
     }
 

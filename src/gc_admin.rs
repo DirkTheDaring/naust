@@ -13,6 +13,7 @@ use std::time::Duration;
 /// Admin-facing GC defaults (GcPolicy pattern; exhaustive mapping test below).
 #[derive(Clone, Debug)]
 pub struct GcAdminPolicy {
+    pub admin_api_enabled: bool,
     pub default_min_age_secs: u64,
     pub default_quarantine_delay_secs: u64,
     pub default_max_blobs: usize,
@@ -23,6 +24,7 @@ pub struct GcAdminPolicy {
 impl From<&Config> for GcAdminPolicy {
     fn from(cfg: &Config) -> Self {
         Self {
+            admin_api_enabled: cfg.admin_api.enabled,
             default_min_age_secs: cfg.blob_gc_default_min_age_secs,
             default_quarantine_delay_secs: cfg.blob_gc_default_quarantine_delay_secs,
             default_max_blobs: cfg.blob_gc_default_max_blobs,
@@ -57,6 +59,10 @@ impl GcAdminService {
             run_seq,
             policy,
         }
+    }
+
+    pub fn admin_api_enabled(&self) -> bool {
+        self.policy.admin_api_enabled
     }
 
     fn service(&self) -> Result<&Arc<GcService>, GcAdminError> {
@@ -140,18 +146,21 @@ mod tests {
     #[test]
     fn gc_admin_policy_mapping_covers_every_field() {
         let mut cfg = Config::from_env().unwrap();
+        cfg.admin_api.enabled = true;
         cfg.blob_gc_default_min_age_secs = 1;
         cfg.blob_gc_default_quarantine_delay_secs = 2;
         cfg.blob_gc_default_max_blobs = 3;
         cfg.blob_gc_default_max_bytes = 4;
         cfg.blob_gc_default_max_seconds = 5;
         let GcAdminPolicy {
+            admin_api_enabled,
             default_min_age_secs,
             default_quarantine_delay_secs,
             default_max_blobs,
             default_max_bytes,
             default_max_seconds,
         } = GcAdminPolicy::from(&cfg);
+        assert!(admin_api_enabled);
         assert_eq!(
             (
                 default_min_age_secs,
@@ -170,6 +179,7 @@ mod tests {
             None,
             Arc::new(AtomicU64::new(0)),
             GcAdminPolicy {
+                admin_api_enabled: true,
                 default_min_age_secs: 0,
                 default_quarantine_delay_secs: 0,
                 default_max_blobs: 1,

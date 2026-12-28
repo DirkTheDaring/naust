@@ -55,6 +55,7 @@ naust (server + CLI)     -> naust-core, naust-auth,   (Axum HTTP, reqwest proxy,
 | [003](adr-003-storage-capability-ports.md) | Segregated storage capability ports (`BlobCasReader`, `ManifestStore`, `TagStore`, `GcServiceStoragePort`, etc.) | Active |
 | [009](adr-009-structured-storage-error-taxonomy.md) | Structured `StorageErrorKind` taxonomy eliminating string-matching error control flow | Active |
 | **[025](adr-025-redb-oidc-and-live-auth-reload.md)** | **`redb 5` embedded durability** (retiring `sled`), stateless asymmetric-only **OIDC/JWKS federation**, fail-closed Unix **`SIGHUP` live auth reload**, `/readyz`, and GC/reaper Prometheus metrics | **Active** |
+| **[026](adr-026-managed-control-plane-and-audit-log.md)** | **Writable atomic-TOML control plane** (`ManagedAuthService`, `ManagedProxyService`, `ManagedProjectService`, `managed_state.rs`), bounded **`redb 5` audit log**, unified admin auth, and vendor-agnostic proxy revalidation & singleflight | **Active** |
 
 ## 4. Security & Trust Boundaries
 

@@ -4,7 +4,6 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use headers::{Authorization, HeaderMapExt, authorization::Basic};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -84,54 +83,11 @@ pub struct AdminGcResponse {
     pub stats: AdminGcStatsResponse,
 }
 
-pub fn admin_basic_subject(
-    cfg: &crate::config::Config,
-    headers: &HeaderMap,
-) -> Result<String, Response> {
-    if !cfg.admin_api.enabled {
+fn authorize_gc_admin(state: &AppState, headers: &HeaderMap) -> Result<String, Response> {
+    if !state.gc_admin.admin_api_enabled() {
         return Err(StatusCode::NOT_FOUND.into_response());
     }
-
-    let Some(expected_user) = cfg.admin_api.username.as_deref() else {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "admin api enabled but no credentials configured",
-        )
-            .into_response());
-    };
-    let Some(expected_pass) = cfg.admin_api.password.as_deref() else {
-        return Err((
-            StatusCode::FORBIDDEN,
-            "admin api enabled but no credentials configured",
-        )
-            .into_response());
-    };
-
-    let basic = headers
-        .typed_get::<Authorization<Basic>>()
-        .map(|Authorization(b)| (b.username().to_string(), b.password().to_string()));
-
-    let Some((user, pass)) = basic else {
-        let mut resp = StatusCode::UNAUTHORIZED.into_response();
-        resp.headers_mut().insert(
-            http::header::WWW_AUTHENTICATE,
-            http::HeaderValue::from_static("Basic realm=\"registry-admin\""),
-        );
-        return Err(resp);
-    };
-
-    let user_ok = crate::security::constant_time_eq(&user, expected_user);
-    let pass_ok = crate::security::constant_time_eq(&pass, expected_pass);
-    if !user_ok || !pass_ok {
-        let mut resp = StatusCode::UNAUTHORIZED.into_response();
-        resp.headers_mut().insert(
-            http::header::WWW_AUTHENTICATE,
-            http::HeaderValue::from_static("Basic realm=\"registry-admin\""),
-        );
-        return Err(resp);
-    }
-
-    Ok(user)
+    crate::auth::authorize_admin_actor(state, headers)
 }
 
 fn parse_admin_policy(s: &str) -> Result<crate::blob_gc::BlobGcPolicy, Response> {
@@ -192,22 +148,18 @@ fn record_gc_audit(
     headers: &HeaderMap,
     extensions: &axum::http::Extensions,
     op: crate::audit_log::AuditOperation,
-    subject: &str,
+    actor: &str,
     run_id: u64,
 ) {
-    let actor = if subject.starts_with("admin:") || subject == "admin" {
-        subject.to_string()
-    } else if subject.is_empty() {
-        "admin".to_string()
-    } else {
-        format!("admin:{subject}")
-    };
+    // `authorize_admin_actor` already returns canonical actor identifiers
+    // (`"admin:<user>"`, `"user:<name>"`, `"robot:<name>"`, `"bearer-admin"`).
+    let normalized = if actor.is_empty() { "admin" } else { actor };
     crate::http_api::admin_common::record_admin_audit(
         state,
         headers,
         extensions,
         op,
-        &actor,
+        normalized,
         None,
         Some(format!("run_id={run_id}")),
     );
@@ -219,7 +171,7 @@ pub async fn admin_gc_plan(
     extensions: axum::http::Extensions,
     Json(req): Json<AdminGcPlanRequest>,
 ) -> Response {
-    let subject = match admin_basic_subject(&state.config, &headers) {
+    let subject = match authorize_gc_admin(&state, &headers) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -258,7 +210,7 @@ pub async fn admin_gc_quarantine(
     extensions: axum::http::Extensions,
     Json(req): Json<AdminGcQuarantineRequest>,
 ) -> Response {
-    let subject = match admin_basic_subject(&state.config, &headers) {
+    let subject = match authorize_gc_admin(&state, &headers) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -297,7 +249,7 @@ pub async fn admin_gc_delete(
     extensions: axum::http::Extensions,
     Json(req): Json<AdminGcDeleteRequest>,
 ) -> Response {
-    let subject = match admin_basic_subject(&state.config, &headers) {
+    let subject = match authorize_gc_admin(&state, &headers) {
         Ok(s) => s,
         Err(resp) => return resp,
     };
@@ -331,7 +283,7 @@ pub async fn admin_gc_delete(
 }
 
 pub async fn admin_gc_health(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let _subject = match admin_basic_subject(&state.config, &headers) {
+    let _subject = match authorize_gc_admin(&state, &headers) {
         Ok(s) => s,
         Err(resp) => return resp,
     };

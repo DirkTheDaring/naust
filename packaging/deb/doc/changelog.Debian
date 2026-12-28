@@ -1,3 +1,9 @@
+naust (0.12.5-1) unstable; urgency=medium
+
+  * Bump version to 0.12.5.
+
+ -- Baldur <baldur@email.de>  Mon, 28 Dec 2026 22:05:11 +0100
+
 naust (0.12.4-1) unstable; urgency=medium
 
   * Bump version to 0.12.4.

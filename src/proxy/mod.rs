@@ -1,6 +1,7 @@
 mod cache_index;
 mod egress;
 mod patterns;
+mod singleflight;
 #[cfg(test)]
 mod tests;
 
@@ -28,6 +29,7 @@ use crate::{
 
 pub(crate) use cache_index::ProxyCacheIndex;
 use egress::{PrivateIpBlockingResolver, is_blocked_ip, parse_bearer_challenge};
+use singleflight::{ManifestFlightRole, ManifestSingleFlight, SingleFlight};
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct UpstreamWarning {
@@ -1339,127 +1341,6 @@ impl Proxy {
         Ok(token)
     }
 }
-
-#[derive(Default)]
-struct SingleFlight {
-    locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-}
-
-struct BlobFlightGuard {
-    singleflight: Arc<SingleFlight>,
-    key: String,
-    arc: Arc<tokio::sync::Mutex<()>>,
-    _guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-}
-
-impl Drop for BlobFlightGuard {
-    fn drop(&mut self) {
-        drop(self._guard.take());
-        let mut map = self
-            .singleflight
-            .locks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if Arc::strong_count(&self.arc) == 2
-            && let Some(existing) = map.get(&self.key)
-            && Arc::ptr_eq(existing, &self.arc)
-        {
-            map.remove(&self.key);
-        }
-    }
-}
-
-impl SingleFlight {
-    async fn lock_key(self: &Arc<Self>, key: &str) -> BlobFlightGuard {
-        let key_string = key.to_string();
-        let arc = {
-            let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
-            map.entry(key_string.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone()
-        };
-        let guard = arc.clone().lock_owned().await;
-        BlobFlightGuard {
-            singleflight: Arc::clone(self),
-            key: key_string,
-            arc,
-            _guard: Some(guard),
-        }
-    }
-}
-
-type ManifestFlightResult = Result<FetchManifestResult, ProxyError>;
-
-struct ManifestFlightEntry {
-    id: u64,
-    rx: tokio::sync::watch::Receiver<Option<ManifestFlightResult>>,
-}
-
-#[derive(Default)]
-struct ManifestSingleFlight {
-    next_id: std::sync::atomic::AtomicU64,
-    in_flight: std::sync::Mutex<HashMap<String, ManifestFlightEntry>>,
-}
-
-enum ManifestFlightRole {
-    Leader(ManifestLeaderGuard),
-    Follower(tokio::sync::watch::Receiver<Option<ManifestFlightResult>>),
-}
-
-struct ManifestLeaderGuard {
-    sf: Arc<ManifestSingleFlight>,
-    key: String,
-    id: u64,
-    tx: Option<tokio::sync::watch::Sender<Option<ManifestFlightResult>>>,
-}
-
-impl ManifestLeaderGuard {
-    fn finish(mut self, result: ManifestFlightResult) -> ManifestFlightResult {
-        {
-            let mut map = self.sf.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-            if map.get(&self.key).is_some_and(|e| e.id == self.id) {
-                map.remove(&self.key);
-            }
-        }
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(Some(result.clone()));
-        }
-        result
-    }
-}
-
-impl Drop for ManifestLeaderGuard {
-    fn drop(&mut self) {
-        if self.tx.is_some() {
-            let mut map = self.sf.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-            if map.get(&self.key).is_some_and(|e| e.id == self.id) {
-                map.remove(&self.key);
-            }
-            drop(self.tx.take());
-        }
-    }
-}
-
-impl ManifestSingleFlight {
-    fn join_or_lead(self: &Arc<Self>, key: &str) -> ManifestFlightRole {
-        let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = map.get(key) {
-            return ManifestFlightRole::Follower(entry.rx.clone());
-        }
-        let id = self
-            .next_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let (tx, rx) = tokio::sync::watch::channel(None);
-        map.insert(key.to_string(), ManifestFlightEntry { id, rx });
-        ManifestFlightRole::Leader(ManifestLeaderGuard {
-            sf: Arc::clone(self),
-            key: key.to_string(),
-            id,
-            tx: Some(tx),
-        })
-    }
-}
-
 
 /// Core upstream seam (ADR-010 §2.2): the application layer consumes this
 /// engine exclusively through this impl.

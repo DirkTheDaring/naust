@@ -92,6 +92,13 @@ pub struct AuthConfig {
 }
 
 impl AuthConfig {
+    pub fn auth_configured(&self) -> bool {
+        !self.anonymous_pull
+            || (self.push_username.is_some() && self.push_password.is_some())
+            || (self.robots.enabled && !self.robots.accounts.is_empty())
+            || (self.users.enabled && !self.users.accounts.is_empty())
+    }
+
     pub fn is_repo_private_with_prefixes(
         anonymous_pull: bool,
         private_name_prefixes: &[String],

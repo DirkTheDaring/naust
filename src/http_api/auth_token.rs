@@ -48,14 +48,10 @@ pub fn issue_token(
     let signing_key = auth
         .token_signing_keys
         .first()
-        .cloned()
-        .unwrap_or_else(|| security::TokenSigningKey {
-            kid: "default".to_string(),
-            key: state.config.token_signing_key.clone(),
-        });
+        .ok_or(security::TokenError::InvalidSigningKey)?;
 
     security::issue_bearer_token_with_key(
-        &signing_key,
+        signing_key,
         &auth.token_service,
         subject,
         scopes,
