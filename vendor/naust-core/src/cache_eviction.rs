@@ -14,10 +14,214 @@
 //! budget, the plan reports the residual instead of touching protected
 //! content.
 
+use crate::manifest_refs::{ManifestParseError, ManifestRefs, parse_manifest_refs};
+use crate::policy::EvictionPolicy;
+use crate::registry::canonical_name::CanonicalRepoName;
 use crate::registry::digest::Digest;
-use crate::storage::BlobObjectVersion;
+use crate::storage::{BlobIndexStoragePort, BlobObjectVersion, ManifestReader, StorageError};
+use semver::Version;
 use std::collections::HashSet;
 use std::time::SystemTime;
+
+/// Optional cache seam for manifest reference lookup during protected-blob discovery.
+///
+/// Composition roots with a local manifest-ref cache (e.g. a pull-through proxy index)
+/// implement this trait so protected-blob traversal avoids redundant storage reads while
+/// `naust-core` remains completely decoupled from proxy/sled internals.
+pub trait ManifestRefLookup: Send + Sync {
+    fn get_manifest_refs(&self, repo: &str, digest: &Digest) -> Option<ManifestRefs>;
+    fn on_manifest_parsed(&self, _repo: &str, _digest: &Digest, _raw_bytes: &[u8]) {}
+}
+
+/// No-op [`ManifestRefLookup`] for callers without an external manifest-ref cache.
+pub struct NoopManifestRefLookup;
+
+impl ManifestRefLookup for NoopManifestRefLookup {
+    fn get_manifest_refs(&self, _repo: &str, _digest: &Digest) -> Option<ManifestRefs> {
+        None
+    }
+}
+
+/// Structured errors returned while computing protected blobs for proxy cache eviction.
+#[derive(Debug, thiserror::Error)]
+pub enum CacheProtectionError {
+    #[error("failed to list repositories during proxy gc: {0}")]
+    ListRepositories(#[source] StorageError),
+    #[error("failed to list tags for repository '{repo}' during proxy gc: {source}")]
+    ListTags {
+        repo: String,
+        #[source]
+        source: StorageError,
+    },
+    #[error("get_manifest {repo}@{digest}: {source}")]
+    GetManifest {
+        repo: String,
+        digest: Digest,
+        #[source]
+        source: StorageError,
+    },
+    #[error("unparsable manifest {repo}@{digest}: {source}")]
+    ParseManifest {
+        repo: String,
+        digest: Digest,
+        #[source]
+        source: ManifestParseError,
+    },
+}
+
+/// Computes the set of blob digests protected from proxy-cache eviction according to
+/// the caller-supplied per-repository [`EvictionPolicy`] rules.
+///
+/// The closure `policies_for_repo` decouples core eviction logic from server-side
+/// repository matching configuration (`ProxyRepoRule` / `ProxyRepoPattern`).
+pub async fn compute_protected_blobs<F>(
+    storage: &(impl BlobIndexStoragePort + ?Sized),
+    policies_for_repo: F,
+    ref_lookup: &(impl ManifestRefLookup + ?Sized),
+) -> Result<HashSet<Digest>, CacheProtectionError>
+where
+    F: Fn(&CanonicalRepoName) -> Vec<EvictionPolicy>,
+{
+    let repos = storage
+        .list_repositories()
+        .await
+        .map_err(CacheProtectionError::ListRepositories)?;
+    let mut protected_blobs: HashSet<Digest> = HashSet::new();
+    let mut seen_manifests: HashSet<(String, Digest)> = HashSet::new();
+
+    for repo in repos {
+        let Ok(canonical_repo) = CanonicalRepoName::parse(&repo) else {
+            continue;
+        };
+        for policy in policies_for_repo(&canonical_repo) {
+            let mut pinned_tags: Vec<String> = Vec::new();
+            match policy {
+                EvictionPolicy::KeepTags(tags) => {
+                    pinned_tags.extend(tags);
+                }
+                EvictionPolicy::KeepLatestCachedSemver {
+                    tag_regex,
+                    allow_prerelease,
+                } => {
+                    let tags = match storage.list_tags(&repo).await {
+                        Ok(tags) => tags,
+                        Err(StorageError::NotFound) => Vec::new(),
+                        Err(source) => {
+                            return Err(CacheProtectionError::ListTags { repo, source });
+                        }
+                    };
+                    if let Some(latest) =
+                        pick_latest_semver_tag(tags, tag_regex.as_deref(), allow_prerelease)
+                    {
+                        pinned_tags.push(latest);
+                    }
+                }
+                EvictionPolicy::Default => {}
+            }
+
+            for tag in pinned_tags {
+                if let Ok(digest) = storage.resolve_tag(&repo, &tag).await {
+                    collect_protected_blobs_for_manifest(
+                        storage,
+                        &repo,
+                        &digest,
+                        &mut protected_blobs,
+                        &mut seen_manifests,
+                        ref_lookup,
+                        0,
+                    )
+                    .await?;
+                }
+            }
+        }
+    }
+
+    Ok(protected_blobs)
+}
+
+/// Traverses a manifest (and nested child/subject manifests up to depth 5) to collect
+/// all referenced blob digests into `protected_blobs`.
+pub async fn collect_protected_blobs_for_manifest(
+    storage: &(impl ManifestReader + ?Sized),
+    repo: &str,
+    digest: &Digest,
+    protected_blobs: &mut HashSet<Digest>,
+    seen_manifests: &mut HashSet<(String, Digest)>,
+    ref_lookup: &(impl ManifestRefLookup + ?Sized),
+    depth: usize,
+) -> Result<(), CacheProtectionError> {
+    let mut stack: Vec<(Digest, usize)> = vec![(digest.clone(), depth)];
+    while let Some((digest, depth)) = stack.pop() {
+        if depth >= 5 {
+            continue;
+        }
+        let key = (repo.to_string(), digest.clone());
+        if !seen_manifests.insert(key) {
+            continue;
+        }
+
+        let refs = if let Some(r) = ref_lookup.get_manifest_refs(repo, &digest) {
+            r
+        } else {
+            let (_meta, bytes) =
+                storage
+                    .get_manifest(repo, &digest)
+                    .await
+                    .map_err(|source| CacheProtectionError::GetManifest {
+                        repo: repo.to_string(),
+                        digest: digest.clone(),
+                        source,
+                    })?;
+            let r = parse_manifest_refs(&bytes).map_err(|source| {
+                CacheProtectionError::ParseManifest {
+                    repo: repo.to_string(),
+                    digest: digest.clone(),
+                    source,
+                }
+            })?;
+            ref_lookup.on_manifest_parsed(repo, &digest, &bytes);
+            r
+        };
+
+        for child in refs.manifest_references() {
+            stack.push((child.clone(), depth + 1));
+        }
+        for blob in refs.blob_references() {
+            protected_blobs.insert(blob.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Selects the highest SemVer tag from `tags`, optionally filtered by `tag_regex`
+/// and prerelease eligibility.
+pub fn pick_latest_semver_tag(
+    tags: Vec<String>,
+    tag_regex: Option<&str>,
+    allow_prerelease: bool,
+) -> Option<String> {
+    let re = tag_regex.and_then(|r| regex::Regex::new(r).ok());
+    let mut best: Option<(Version, String)> = None;
+
+    for tag in tags {
+        if let Some(re) = &re
+            && !re.is_match(&tag)
+        {
+            continue;
+        }
+
+        let parsed = Version::parse(tag.strip_prefix('v').unwrap_or(&tag)).ok();
+        let Some(v) = parsed else { continue };
+        if !allow_prerelease && !v.pre.is_empty() {
+            continue;
+        }
+        match &best {
+            Some((best_v, _)) if &v <= best_v => {}
+            _ => best = Some((v, tag)),
+        }
+    }
+    best.map(|(_, t)| t)
+}
 
 #[derive(Clone, Debug)]
 pub struct CacheBlobCandidate {

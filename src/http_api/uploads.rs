@@ -9,7 +9,6 @@ use axum::{
 };
 use bytes::Bytes;
 use futures_util::StreamExt;
-use headers::HeaderMapExt;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -126,70 +125,13 @@ pub(crate) async fn upload_create(
         return errors::method_not_allowed("POST");
     }
 
-    if let Some(token) = crate::auth::bearer_token_from_headers(headers) {
-        if let Ok(claims) = crate::security::verify_bearer_token_bound_with_keys(
-            &state.config.token_signing_keys,
-            token,
-            &state.config.token_service,
-            state.config.token_ttl_secs,
-        ) {
-            if !crate::security::token_allows_repo_action(
-                &claims,
-                name,
-                crate::security::RepoAction::Push,
-            ) {
-                return crate::auth::unauthorized_registry_challenge(
-                    &state,
-                    Some(name),
-                    Some(crate::security::RepoAction::Push),
-                );
-            }
-        } else {
-            return crate::auth::unauthorized_registry_challenge(
-                &state,
-                Some(name),
-                Some(crate::security::RepoAction::Push),
-            );
-        }
-    } else if state.config.auth_strategy != crate::config::AuthStrategy::Token {
-        if let Some(headers::Authorization(basic)) =
-            headers.typed_get::<headers::Authorization<headers::authorization::Basic>>()
-        {
-            let Ok(canonical_target) = crate::registry::CanonicalRepoName::parse(name) else {
-                return errors::name_invalid().into_response();
-            };
-            if !crate::auth::verify_direct_basic_access(
-                &state.config,
-                basic.username(),
-                basic.password(),
-                &canonical_target,
-                "push",
-            ) {
-                return crate::auth::unauthorized_registry_challenge(
-                    &state,
-                    Some(name),
-                    Some(crate::security::RepoAction::Push),
-                );
-            }
-        } else if state.config.push_username.is_some()
-            || state.config.robots.enabled
-            || state.config.users.enabled
-        {
-            return crate::auth::unauthorized_registry_challenge(
-                &state,
-                Some(name),
-                Some(crate::security::RepoAction::Push),
-            );
-        }
-    } else if state.config.push_username.is_some()
-        || state.config.robots.enabled
-        || state.config.users.enabled
-    {
-        return crate::auth::unauthorized_registry_challenge(
-            &state,
-            Some(name),
-            Some(crate::security::RepoAction::Push),
-        );
+    if let Err(resp) = crate::auth::authorize_repo_action(
+        &state,
+        headers,
+        name,
+        crate::security::RepoAction::Push,
+    ) {
+        return resp;
     }
 
     let req_content_len = headers
@@ -219,41 +161,7 @@ pub(crate) async fn upload_create(
                 return errors::name_invalid().into_response();
             }
 
-            let from_is_private = state.config.is_repo_private(src_repo);
-            let allows_pull = if let Some(token) = crate::auth::bearer_token_from_headers(headers) {
-                if let Ok(claims) = crate::security::verify_bearer_token_bound_with_keys(
-                    &state.config.token_signing_keys,
-                    token,
-                    &state.config.token_service,
-                    state.config.token_ttl_secs,
-                ) {
-                    crate::security::token_allows_repo_action(
-                        &claims,
-                        src_repo,
-                        crate::security::RepoAction::Pull,
-                    )
-                } else {
-                    false
-                }
-            } else if let Some(headers::Authorization(basic)) =
-                headers.typed_get::<headers::Authorization<headers::authorization::Basic>>()
-            {
-                if let Ok(canonical_src) = crate::registry::CanonicalRepoName::parse(src_repo) {
-                    crate::auth::verify_direct_basic_access(
-                        &state.config,
-                        basic.username(),
-                        basic.password(),
-                        &canonical_src,
-                        "pull",
-                    )
-                } else {
-                    false
-                }
-            } else {
-                !from_is_private && state.config.anonymous_pull
-            };
-
-            if !allows_pull {
+            if !crate::auth::allows_repo_pull(&state, headers, src_repo) {
                 from_repo = None;
             }
         }
@@ -533,93 +441,12 @@ pub(crate) async fn upload_session(
         _ => crate::security::RepoAction::Pull,
     };
 
-    if let Some(token) = crate::auth::bearer_token_from_headers(req_headers) {
-        if let Ok(claims) = crate::security::verify_bearer_token_bound_with_keys(
-            &state.config.token_signing_keys,
-            token,
-            &state.config.token_service,
-            state.config.token_ttl_secs,
-        ) {
-            if !crate::security::token_allows_repo_action(&claims, name, required_action) {
-                let discarded =
-                    discard_rejected_body(body, req_headers, state.config.max_request_body_bytes)
-                        .await;
-                return finish_reject(
-                    crate::auth::unauthorized_registry_challenge(
-                        &state,
-                        Some(name),
-                        Some(required_action),
-                    ),
-                    discarded,
-                );
-            }
-        } else {
-            return crate::auth::unauthorized_registry_challenge(
-                &state,
-                Some(name),
-                Some(required_action),
-            );
-        }
-    } else if state.config.auth_strategy != crate::config::AuthStrategy::Token {
-        if let Some(headers::Authorization(basic)) =
-            req_headers.typed_get::<headers::Authorization<headers::authorization::Basic>>()
-        {
-            let Ok(canonical_target) = crate::registry::CanonicalRepoName::parse(name) else {
-                let discarded =
-                    discard_rejected_body(body, req_headers, state.config.max_request_body_bytes)
-                        .await;
-                return finish_reject(errors::name_invalid().into_response(), discarded);
-            };
-            if !crate::auth::verify_direct_basic_access(
-                &state.config,
-                basic.username(),
-                basic.password(),
-                &canonical_target,
-                required_action.as_str(),
-            ) {
-                let discarded =
-                    discard_rejected_body(body, req_headers, state.config.max_request_body_bytes)
-                        .await;
-                return finish_reject(
-                    crate::auth::unauthorized_registry_challenge(
-                        &state,
-                        Some(name),
-                        Some(required_action),
-                    ),
-                    discarded,
-                );
-            }
-        } else if (required_action != crate::security::RepoAction::Pull
-            || !state.config.anonymous_pull
-            || state.config.is_repo_private(name))
-            && (state.config.push_username.is_some()
-                || state.config.robots.enabled
-                || state.config.users.enabled)
-        {
-            let discarded =
-                discard_rejected_body(body, req_headers, state.config.max_request_body_bytes).await;
-            return finish_reject(
-                crate::auth::unauthorized_registry_challenge(
-                    &state,
-                    Some(name),
-                    Some(required_action),
-                ),
-                discarded,
-            );
-        }
-    } else if (required_action != crate::security::RepoAction::Pull
-        || !state.config.anonymous_pull
-        || state.config.is_repo_private(name))
-        && (state.config.push_username.is_some()
-            || state.config.robots.enabled
-            || state.config.users.enabled)
+    if let Err(resp) =
+        crate::auth::authorize_repo_action(&state, req_headers, name, required_action)
     {
         let discarded =
             discard_rejected_body(body, req_headers, state.config.max_request_body_bytes).await;
-        return finish_reject(
-            crate::auth::unauthorized_registry_challenge(&state, Some(name), Some(required_action)),
-            discarded,
-        );
+        return finish_reject(resp, discarded);
     }
 
     match method {

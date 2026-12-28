@@ -2,7 +2,7 @@ use crate::blob_gc::{
     BlobGcLimits, BlobGcPolicy, BlobGcStats, blob_gc_delete, blob_gc_delete_with_authority,
     blob_gc_plan, blob_gc_quarantine, blob_gc_quarantine_with_authority,
 };
-use crate::blob_ref_index::BlobRefIndex;
+use crate::ref_index_port::RefIndexPort;
 use crate::storage;
 use fs2::FileExt;
 use std::fs::OpenOptions;
@@ -79,7 +79,7 @@ use crate::storage::mutation_authority::RuntimeMutationAuthority;
 pub struct GcService {
     policy: Arc<crate::policy::GcPolicy>,
     storage: Arc<dyn storage::GcServiceStoragePort>,
-    idx: Arc<BlobRefIndex>,
+    idx: Arc<dyn RefIndexPort>,
     run_lock: Arc<Mutex<()>>,
     consistency: crate::consistency::ConsistencyCoordinator,
     mutation_authority: Arc<Mutex<Option<RuntimeMutationAuthority>>>,
@@ -109,7 +109,7 @@ impl GcService {
     pub fn new(
         policy: Arc<crate::policy::GcPolicy>,
         storage: Arc<dyn storage::GcServiceStoragePort>,
-        idx: Arc<BlobRefIndex>,
+        idx: Arc<dyn RefIndexPort>,
         consistency: crate::consistency::ConsistencyCoordinator,
     ) -> Self {
         Self::with_coordinator_and_authority(
@@ -124,7 +124,7 @@ impl GcService {
     pub fn with_authority(
         policy: Arc<crate::policy::GcPolicy>,
         storage: Arc<dyn storage::GcServiceStoragePort>,
-        idx: Arc<BlobRefIndex>,
+        idx: Arc<dyn RefIndexPort>,
         consistency: crate::consistency::ConsistencyCoordinator,
         authority: RuntimeMutationAuthority,
     ) -> Self {
@@ -140,7 +140,7 @@ impl GcService {
     pub fn with_coordinator_and_authority(
         policy: Arc<crate::policy::GcPolicy>,
         storage: Arc<dyn storage::GcServiceStoragePort>,
-        idx: Arc<BlobRefIndex>,
+        idx: Arc<dyn RefIndexPort>,
         consistency: crate::consistency::ConsistencyCoordinator,
         mutation_authority: Arc<Mutex<Option<RuntimeMutationAuthority>>>,
     ) -> Self {
@@ -810,6 +810,7 @@ impl GcService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blob_ref_index::BlobRefIndex;
     use crate::registry::digest::Digest;
     use crate::storage::fs::FsStorage;
     use crate::storage::repo_membership::RepositoryBlobMembershipStorage;

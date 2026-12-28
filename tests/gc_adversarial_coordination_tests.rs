@@ -2292,7 +2292,7 @@ async fn test_integration_cancellation_during_guarded_mutation_releases_coordina
     // 6. Verify orphan remains protected while durable pin lease is valid
     let policy_ctx = naust::blob_gc::PolicyContext::build(
         &base_storage,
-        &ref_index,
+        ref_index.clone(),
         BlobGcPolicy::ManifestRooted,
     )
     .await

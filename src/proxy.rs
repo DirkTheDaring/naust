@@ -1394,6 +1394,16 @@ impl crate::upstream::UpstreamFetcher for Proxy {
     }
 }
 
+impl crate::cache_eviction::ManifestRefLookup for Proxy {
+    fn get_manifest_refs(&self, repo: &str, digest: &Digest) -> Option<ManifestRefs> {
+        Proxy::get_manifest_refs(self, repo, digest)
+    }
+
+    fn on_manifest_parsed(&self, repo: &str, digest: &Digest, raw_bytes: &[u8]) {
+        Proxy::index_manifest(self, repo, digest, raw_bytes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

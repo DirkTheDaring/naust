@@ -97,7 +97,7 @@ async fn test_read_only_commands_acquire_zero_deployment_authority() {
         },
         CliCommand::BlobGc {
             command: BlobGcCommand::Plan {
-                policy: naust::blob_gc::BlobGcPolicy::ManifestRooted,
+                policy: naust::cli::CliBlobGcPolicy::ManifestRooted,
                 min_age_secs: 0,
                 max_per_run: 100,
             },
@@ -159,7 +159,7 @@ async fn test_maintenance_commands_acquire_and_release_authority_cleanly() {
         },
         CliCommand::BlobGc {
             command: BlobGcCommand::Quarantine {
-                policy: naust::blob_gc::BlobGcPolicy::ManifestRooted,
+                policy: naust::cli::CliBlobGcPolicy::ManifestRooted,
                 min_age_secs: 0,
                 max_per_run: 10,
                 confirm_all_writers_stopped: true,
@@ -168,7 +168,7 @@ async fn test_maintenance_commands_acquire_and_release_authority_cleanly() {
         },
         CliCommand::BlobGc {
             command: BlobGcCommand::Delete {
-                policy: naust::blob_gc::BlobGcPolicy::ManifestRooted,
+                policy: naust::cli::CliBlobGcPolicy::ManifestRooted,
                 quarantine_delay_secs: 0,
                 max_per_run: 10,
                 confirm_all_writers_stopped: true,
@@ -994,7 +994,7 @@ fn test_command_policy_exhaustive_classification_matrix() {
     assert_eq!(
         CliCommand::BlobGc {
             command: BlobGcCommand::Plan {
-                policy: naust::blob_gc::BlobGcPolicy::ManifestRooted,
+                policy: naust::cli::CliBlobGcPolicy::ManifestRooted,
                 min_age_secs: 100,
                 max_per_run: 10,
             }
@@ -1005,7 +1005,7 @@ fn test_command_policy_exhaustive_classification_matrix() {
     assert_eq!(
         CliCommand::BlobGc {
             command: BlobGcCommand::Quarantine {
-                policy: naust::blob_gc::BlobGcPolicy::ManifestRooted,
+                policy: naust::cli::CliBlobGcPolicy::ManifestRooted,
                 min_age_secs: 100,
                 max_per_run: 10,
                 confirm_all_writers_stopped: true,
@@ -1020,7 +1020,7 @@ fn test_command_policy_exhaustive_classification_matrix() {
     assert_eq!(
         CliCommand::BlobGc {
             command: BlobGcCommand::Delete {
-                policy: naust::blob_gc::BlobGcPolicy::ManifestRooted,
+                policy: naust::cli::CliBlobGcPolicy::ManifestRooted,
                 quarantine_delay_secs: 100,
                 max_per_run: 10,
                 confirm_all_writers_stopped: true,
@@ -1237,7 +1237,7 @@ path = "{}"
         config: vec![cfg_path.clone()],
         command: Some(CliCommand::BlobGc {
             command: BlobGcCommand::Plan {
-                policy: naust::blob_gc::BlobGcPolicy::ManifestRooted,
+                policy: naust::cli::CliBlobGcPolicy::ManifestRooted,
                 min_age_secs: 0,
                 max_per_run: 10,
             },
@@ -1400,7 +1400,7 @@ async fn test_membership_backfill_required_blocks_gc_and_ref_index() {
         config: vec![cfg_path.clone()],
         command: Some(CliCommand::BlobGc {
             command: BlobGcCommand::Quarantine {
-                policy: naust::blob_gc::BlobGcPolicy::ManifestRooted,
+                policy: naust::cli::CliBlobGcPolicy::ManifestRooted,
                 min_age_secs: 0,
                 max_per_run: 10,
                 confirm_all_writers_stopped: true,
@@ -1451,7 +1451,7 @@ async fn test_blob_gc_quarantine_failure_unwinds_and_releases_authority() {
         config: vec![cfg_path.clone()],
         command: Some(CliCommand::BlobGc {
             command: BlobGcCommand::Quarantine {
-                policy: naust::blob_gc::BlobGcPolicy::ManifestRooted,
+                policy: naust::cli::CliBlobGcPolicy::ManifestRooted,
                 min_age_secs: 0,
                 max_per_run: 10,
                 confirm_all_writers_stopped: true,
@@ -1497,7 +1497,7 @@ async fn test_blob_gc_delete_failure_unwinds_and_releases_authority() {
         config: vec![cfg_path.clone()],
         command: Some(CliCommand::BlobGc {
             command: BlobGcCommand::Delete {
-                policy: naust::blob_gc::BlobGcPolicy::ManifestRooted,
+                policy: naust::cli::CliBlobGcPolicy::ManifestRooted,
                 quarantine_delay_secs: 0,
                 max_per_run: 10,
                 confirm_all_writers_stopped: true,
@@ -2046,7 +2046,7 @@ path = "{}"
         config: vec![cfg_path.clone()],
         command: Some(CliCommand::BlobGc {
             command: BlobGcCommand::Quarantine {
-                policy: naust::blob_gc::BlobGcPolicy::ManifestRooted,
+                policy: naust::cli::CliBlobGcPolicy::ManifestRooted,
                 min_age_secs: 0,
                 max_per_run: 10,
                 confirm_all_writers_stopped: true,
@@ -2155,7 +2155,7 @@ signing_key = "test-secret-key-12345678901234567890"
         config: vec![cfg_path.clone()],
         command: Some(CliCommand::BlobGc {
             command: BlobGcCommand::Quarantine {
-                policy: naust::blob_gc::BlobGcPolicy::ManifestRooted,
+                policy: naust::cli::CliBlobGcPolicy::ManifestRooted,
                 min_age_secs: 0,
                 max_per_run: 10,
                 confirm_all_writers_stopped: true,
@@ -2174,7 +2174,7 @@ signing_key = "test-secret-key-12345678901234567890"
         config: vec![cfg_path.clone()],
         command: Some(CliCommand::BlobGc {
             command: BlobGcCommand::Delete {
-                policy: naust::blob_gc::BlobGcPolicy::ManifestRooted,
+                policy: naust::cli::CliBlobGcPolicy::ManifestRooted,
                 quarantine_delay_secs: 0,
                 max_per_run: 10,
                 confirm_all_writers_stopped: true,

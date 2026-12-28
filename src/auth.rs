@@ -71,13 +71,7 @@ pub(crate) fn extract_repo_from_v2_path(path: &str) -> Option<String> {
 // with `RepositoryAccessPattern` in `registry::access_pattern`.
 pub(crate) use crate::registry::access_pattern::push_repository_allowed;
 
-pub(crate) fn unauthorized_registry_challenge(
-    state: &AppState,
-    repo: Option<&str>,
-    action: Option<crate::security::RepoAction>,
-) -> Response {
-    let mut resp = errors::unauthorized("authentication required");
-
+fn append_www_authenticate_headers(state: &AppState, headers: &mut HeaderMap, scope: Option<&str>) {
     let realm = state
         .config
         .public_url
@@ -89,61 +83,148 @@ pub(crate) fn unauthorized_registry_challenge(
         "Bearer realm=\"{realm}/token\",service=\"{}\"",
         state.config.token_service
     );
-
-    if let Some(repo) = repo {
-        let action_str = action.map(|a| a.as_str()).unwrap_or("pull");
-        bearer.push_str(&format!(",scope=\"repository:{repo}:{action_str}\""));
+    if let Some(scope) = scope {
+        bearer.push_str(&format!(",scope=\"{scope}\""));
     }
 
     if (state.config.auth_strategy == crate::config::AuthStrategy::Token
         || state.config.auth_strategy == crate::config::AuthStrategy::Both)
         && let Ok(v) = http::HeaderValue::from_str(&bearer)
     {
-        resp.headers_mut().append(http::header::WWW_AUTHENTICATE, v);
+        headers.append(http::header::WWW_AUTHENTICATE, v);
     }
 
     if state.config.auth_strategy == crate::config::AuthStrategy::Basic
         || state.config.auth_strategy == crate::config::AuthStrategy::Both
     {
-        resp.headers_mut().append(
+        headers.append(
             http::header::WWW_AUTHENTICATE,
             http::HeaderValue::from_static("Basic realm=\"registry\""),
         );
     }
+}
+
+pub(crate) fn unauthorized_ping_challenge(state: &AppState) -> Response {
+    let mut resp: Response = http::StatusCode::UNAUTHORIZED.into_response();
+    append_www_authenticate_headers(state, resp.headers_mut(), None);
+    resp.headers_mut().insert(
+        http::header::HeaderName::from_static("docker-distribution-api-version"),
+        http::HeaderValue::from_static("registry/2.0"),
+    );
+    resp
+}
+
+pub(crate) fn unauthorized_registry_challenge(
+    state: &AppState,
+    repo: Option<&str>,
+    action: Option<crate::security::RepoAction>,
+) -> Response {
+    let mut resp = errors::unauthorized("authentication required");
+    let scope = repo.map(|r| {
+        let action_str = action.map(|a| a.as_str()).unwrap_or("pull");
+        format!("repository:{r}:{action_str}")
+    });
+    append_www_authenticate_headers(state, resp.headers_mut(), scope.as_deref());
     resp
 }
 
 pub(crate) fn unauthorized_catalog_challenge(state: &AppState) -> Response {
     let mut resp = errors::unauthorized("authentication required");
-
-    let realm = state
-        .config
-        .public_url
-        .as_deref()
-        .unwrap_or("http://127.0.0.1:5000")
-        .trim_end_matches('/');
-
-    let bearer = format!(
-        "Bearer realm=\"{realm}/token\",service=\"{}\",scope=\"registry:catalog:*\"",
-        state.config.token_service
-    );
-
-    if (state.config.auth_strategy == crate::config::AuthStrategy::Token
-        || state.config.auth_strategy == crate::config::AuthStrategy::Both)
-        && let Ok(v) = http::HeaderValue::from_str(&bearer)
-    {
-        resp.headers_mut().append(http::header::WWW_AUTHENTICATE, v);
-    }
-
-    if state.config.auth_strategy == crate::config::AuthStrategy::Basic
-        || state.config.auth_strategy == crate::config::AuthStrategy::Both
-    {
-        resp.headers_mut().append(
-            http::header::WWW_AUTHENTICATE,
-            http::HeaderValue::from_static("Basic realm=\"registry\""),
-        );
-    }
+    append_www_authenticate_headers(state, resp.headers_mut(), Some("registry:catalog:*"));
     resp
+}
+
+pub(crate) fn authorize_repo_action(
+    state: &AppState,
+    headers: &HeaderMap,
+    repo: &str,
+    action: security::RepoAction,
+) -> Result<(), Response> {
+    if let Some(token) = bearer_token_from_headers(headers) {
+        if let Ok(claims) = security::verify_bearer_token_bound_with_keys(
+            &state.config.token_signing_keys,
+            token,
+            &state.config.token_service,
+            state.config.token_ttl_secs,
+        ) && security::token_allows_repo_action(&claims, repo, action)
+        {
+            return Ok(());
+        }
+        return Err(unauthorized_registry_challenge(
+            state,
+            Some(repo),
+            Some(action),
+        ));
+    }
+
+    if state.config.auth_strategy != crate::config::AuthStrategy::Token
+        && let Some(Authorization(basic)) = headers.typed_get::<Authorization<Basic>>()
+    {
+        let Ok(canonical_target) = crate::registry::CanonicalRepoName::parse(repo) else {
+            return Err(errors::name_invalid().into_response());
+        };
+        if verify_direct_basic_access(
+            &state.config,
+            basic.username(),
+            basic.password(),
+            &canonical_target,
+            action.as_str(),
+        ) {
+            return Ok(());
+        }
+        return Err(unauthorized_registry_challenge(
+            state,
+            Some(repo),
+            Some(action),
+        ));
+    }
+
+    let requires_auth = (action != security::RepoAction::Pull
+        || !state.config.anonymous_pull
+        || state.config.is_repo_private(repo))
+        && (state.config.push_username.is_some()
+            || state.config.robots.enabled
+            || state.config.users.enabled);
+
+    if requires_auth {
+        return Err(unauthorized_registry_challenge(
+            state,
+            Some(repo),
+            Some(action),
+        ));
+    }
+
+    Ok(())
+}
+
+pub(crate) fn allows_repo_pull(state: &AppState, headers: &HeaderMap, repo: &str) -> bool {
+    let is_private = state.config.is_repo_private(repo);
+    if let Some(token) = bearer_token_from_headers(headers) {
+        if let Ok(claims) = security::verify_bearer_token_bound_with_keys(
+            &state.config.token_signing_keys,
+            token,
+            &state.config.token_service,
+            state.config.token_ttl_secs,
+        ) {
+            security::token_allows_repo_action(&claims, repo, security::RepoAction::Pull)
+        } else {
+            false
+        }
+    } else if let Some(Authorization(basic)) = headers.typed_get::<Authorization<Basic>>() {
+        if let Ok(canonical_src) = crate::registry::CanonicalRepoName::parse(repo) {
+            verify_direct_basic_access(
+                &state.config,
+                basic.username(),
+                basic.password(),
+                &canonical_src,
+                "pull",
+            )
+        } else {
+            false
+        }
+    } else {
+        !is_private && state.config.anonymous_pull
+    }
 }
 
 pub(crate) use naust_auth::policy::CatalogAccess;

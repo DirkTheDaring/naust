@@ -29,8 +29,14 @@ const META_STATE_DIRTY: &[u8] = b"dirty";
 
 #[derive(thiserror::Error, Debug)]
 pub enum RefIndexError {
-    #[error("sled error: {0}")]
-    Sled(#[from] sled::Error),
+    #[error("ref-index io error: {0}")]
+    Io(#[source] std::io::Error),
+
+    #[error("ref-index configuration error: {0}")]
+    Configuration(String),
+
+    #[error("ref-index internal error: {0}")]
+    Internal(String),
 
     #[error("storage error: {0}")]
     Storage(#[from] StorageError),
@@ -46,6 +52,19 @@ pub enum RefIndexError {
 
     #[error("ref-index not found at {0}")]
     NotFound(PathBuf),
+}
+
+impl From<sled::Error> for RefIndexError {
+    fn from(err: sled::Error) -> Self {
+        match err {
+            sled::Error::Io(io_err) => Self::Io(io_err),
+            sled::Error::Corruption { .. } => Self::Corrupt(err.to_string()),
+            sled::Error::Unsupported(_) => Self::Configuration(err.to_string()),
+            sled::Error::ReportableBug(_) | sled::Error::CollectionNotFound(_) => {
+                Self::Internal(err.to_string())
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1397,9 +1416,195 @@ fn _path_exists(p: &Path) -> bool {
     p.exists()
 }
 
+#[async_trait::async_trait]
+impl crate::ref_index_port::RefIndexPort for BlobRefIndex {
+    fn acquire_pin(
+        &self,
+        digest: &Digest,
+        pin_id: &str,
+        until: SystemTime,
+        reason: &str,
+    ) -> Result<(), RefIndexError> {
+        BlobRefIndex::acquire_pin(self, digest, pin_id, until, reason)
+    }
+
+    fn release_pin(&self, digest: &Digest, pin_id: &str) -> Result<bool, RefIndexError> {
+        BlobRefIndex::release_pin(self, digest, pin_id)
+    }
+
+    fn pin_blob(
+        &self,
+        digest: &Digest,
+        until: SystemTime,
+        reason: &str,
+    ) -> Result<(), RefIndexError> {
+        BlobRefIndex::pin_blob(self, digest, until, reason)
+    }
+
+    fn unpin_blob(&self, digest: &Digest, pin_id: &str) -> Result<bool, RefIndexError> {
+        BlobRefIndex::unpin_blob(self, digest, pin_id)
+    }
+
+    fn is_blob_pinned(&self, digest: &Digest, now: SystemTime) -> Result<bool, RefIndexError> {
+        BlobRefIndex::is_blob_pinned(self, digest, now)
+    }
+
+    fn purge_expired_pins(&self, now: SystemTime) -> Result<u64, RefIndexError> {
+        BlobRefIndex::purge_expired_pins(self, now)
+    }
+
+    fn record_membership(&self, digest: &Digest, repo: &str) -> Result<(), RefIndexError> {
+        BlobRefIndex::record_membership(self, digest, repo)
+    }
+
+    fn remove_membership(&self, digest: &Digest, repo: &str) -> Result<bool, RefIndexError> {
+        BlobRefIndex::remove_membership(self, digest, repo)
+    }
+
+    fn has_any_repo_membership(&self, digest: &Digest) -> Result<bool, RefIndexError> {
+        BlobRefIndex::has_any_repo_membership(self, digest)
+    }
+
+    fn get_membership_count(&self, digest: &Digest) -> Result<usize, RefIndexError> {
+        BlobRefIndex::get_membership_count(self, digest)
+    }
+
+    fn check_health(&self) -> Result<(), RefIndexError> {
+        BlobRefIndex::check_health(self)
+    }
+
+    fn mark_dirty(&self) -> Result<(), RefIndexError> {
+        BlobRefIndex::mark_dirty(self)
+    }
+
+    fn mark_ready(&self) -> Result<(), RefIndexError> {
+        BlobRefIndex::mark_ready(self)
+    }
+
+    fn flush(&self) -> Result<(), RefIndexError> {
+        BlobRefIndex::flush(self)
+    }
+
+    fn is_blob_referenced(&self, digest: &Digest) -> Result<bool, RefIndexError> {
+        BlobRefIndex::is_blob_referenced(self, digest)
+    }
+
+    fn on_tag_deleted(&self, repo: &str, tag: &str) -> Result<(), RefIndexError> {
+        BlobRefIndex::on_tag_deleted(self, repo, tag)
+    }
+
+    fn on_manifest_deleted(&self, repo: &str, digest: &Digest) -> Result<(), RefIndexError> {
+        BlobRefIndex::on_manifest_deleted(self, repo, digest)
+    }
+
+    async fn ensure_healthy_or_rebuild(
+        &self,
+        storage: &dyn crate::storage::BlobRefIndexStoragePort,
+        auto_rebuild_on_corruption: bool,
+        rebuild_on_start: bool,
+    ) -> Result<(), RefIndexError> {
+        BlobRefIndex::ensure_healthy_or_rebuild(
+            self,
+            storage,
+            auto_rebuild_on_corruption,
+            rebuild_on_start,
+        )
+        .await
+    }
+
+    async fn on_tag_mutation(
+        &self,
+        storage: &dyn crate::storage::BlobRefIndexStoragePort,
+        repo: &str,
+        tag: &str,
+        new_root: &Digest,
+        mutation: &crate::storage::TagMutation,
+    ) -> Result<(), RefIndexError> {
+        BlobRefIndex::on_tag_mutation(self, storage, repo, tag, new_root, mutation).await
+    }
+
+    async fn on_tag_set(
+        &self,
+        storage: &dyn crate::storage::BlobRefIndexStoragePort,
+        repo: &str,
+        tag: &str,
+        new_root: &Digest,
+        old_root: Option<Digest>,
+    ) -> Result<(), RefIndexError> {
+        BlobRefIndex::on_tag_set(self, storage, repo, tag, new_root, old_root).await
+    }
+
+    async fn sync_repo_manifests_and_tags(
+        &self,
+        storage: &dyn crate::storage::BlobRefIndexStoragePort,
+        repo: &str,
+    ) -> Result<(), RefIndexError> {
+        BlobRefIndex::sync_repo_manifests_and_tags(self, storage, repo).await
+    }
+
+    async fn sync_repo_tags(
+        &self,
+        storage: &dyn crate::storage::BlobRefIndexStoragePort,
+        repo: &str,
+    ) -> Result<(), RefIndexError> {
+        BlobRefIndex::sync_repo_tags(self, storage, repo).await
+    }
+
+    async fn on_manifest_published(
+        &self,
+        storage: &dyn crate::storage::BlobRefIndexStoragePort,
+        repo: &str,
+        digest: &Digest,
+        tag: Option<&str>,
+    ) -> Result<(), RefIndexError> {
+        BlobRefIndex::on_manifest_published(self, storage, repo, digest, tag).await
+    }
+
+    async fn rebuild(
+        &self,
+        storage: &dyn crate::storage::BlobRefIndexStoragePort,
+    ) -> Result<(), RefIndexError> {
+        BlobRefIndex::rebuild(self, storage).await
+    }
+
+    async fn refresh_tag_rooted_conservative(
+        &self,
+        storage: &dyn crate::storage::BlobRefIndexStoragePort,
+    ) -> Result<TagRootedRefreshStats, RefIndexError> {
+        BlobRefIndex::refresh_tag_rooted_conservative(self, storage).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_sled_error_maps_all_variants() {
+        assert!(matches!(
+            RefIndexError::from(sled::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied"
+            ))),
+            RefIndexError::Io(_)
+        ));
+        assert!(matches!(
+            RefIndexError::from(sled::Error::Corruption { at: None, bt: () }),
+            RefIndexError::Corrupt(_)
+        ));
+        assert!(matches!(
+            RefIndexError::from(sled::Error::Unsupported("unsupported".to_string())),
+            RefIndexError::Configuration(_)
+        ));
+        assert!(matches!(
+            RefIndexError::from(sled::Error::ReportableBug("bug".to_string())),
+            RefIndexError::Internal(_)
+        ));
+        assert!(matches!(
+            RefIndexError::from(sled::Error::CollectionNotFound(sled::IVec::from(b"meta"))),
+            RefIndexError::Internal(_)
+        ));
+    }
     use crate::storage::Storage;
     use async_trait::async_trait;
     use bytes::Bytes;

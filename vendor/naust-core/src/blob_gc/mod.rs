@@ -12,7 +12,7 @@ pub use validation::{
     GcCandidateDeletionError, GcCandidateDeletionOutcome, GcProtectionReason, PreDeleteValidation,
 };
 
-use crate::blob_ref_index::BlobRefIndex;
+use crate::ref_index_port::RefIndexPort;
 use crate::registry::digest::Digest;
 use crate::storage;
 use crate::storage::mutation_authority::RuntimeMutationAuthority;
@@ -128,12 +128,12 @@ impl BlobGcLimits {
 
 pub async fn blob_gc_plan(
     storage: &Arc<dyn storage::GcServiceStoragePort>,
-    idx: &BlobRefIndex,
+    idx: &Arc<dyn RefIndexPort>,
     policy: BlobGcPolicy,
     min_age: Duration,
     limits: BlobGcLimits,
 ) -> Result<BlobGcStats, BlobGcError> {
-    let mut policy_ctx = PolicyContext::build(storage, idx, policy).await?;
+    let mut policy_ctx = PolicyContext::build(storage, Arc::clone(idx), policy).await?;
     let mut stats = BlobGcStats::default();
 
     let t0 = Instant::now();
@@ -194,7 +194,7 @@ pub async fn blob_gc_plan(
 
 pub(crate) async fn blob_gc_quarantine(
     storage: &Arc<dyn storage::GcServiceStoragePort>,
-    idx: &BlobRefIndex,
+    idx: &Arc<dyn RefIndexPort>,
     consistency: &crate::consistency::ConsistencyCoordinator,
     mutation_authority: &Arc<Mutex<Option<RuntimeMutationAuthority>>>,
     policy: BlobGcPolicy,
@@ -214,7 +214,7 @@ pub(crate) async fn blob_gc_quarantine(
 
 pub async fn blob_gc_quarantine_with_authority(
     storage: &Arc<dyn storage::GcServiceStoragePort>,
-    idx: &BlobRefIndex,
+    idx: &Arc<dyn RefIndexPort>,
     consistency: &crate::consistency::ConsistencyCoordinator,
     authority: &RuntimeMutationAuthority,
     policy: BlobGcPolicy,
@@ -229,7 +229,7 @@ pub async fn blob_gc_quarantine_with_authority(
         return Err(BlobGcError::AuthorityReleased);
     }
 
-    let mut policy_ctx = PolicyContext::build(storage, idx, policy).await?;
+    let mut policy_ctx = PolicyContext::build(storage, Arc::clone(idx), policy).await?;
     let mut stats = BlobGcStats::default();
 
     let t0 = Instant::now();
@@ -315,7 +315,7 @@ pub async fn blob_gc_quarantine_with_authority(
 pub(crate) async fn blob_gc_delete(
     fs_root: &std::path::Path,
     storage: &Arc<dyn storage::GcServiceStoragePort>,
-    idx: &BlobRefIndex,
+    idx: &Arc<dyn RefIndexPort>,
     consistency: &crate::consistency::ConsistencyCoordinator,
     mutation_authority: &Arc<Mutex<Option<RuntimeMutationAuthority>>>,
     policy: BlobGcPolicy,
@@ -345,7 +345,7 @@ pub(crate) async fn blob_gc_delete(
 pub async fn blob_gc_delete_with_authority(
     fs_root: &std::path::Path,
     storage: &Arc<dyn storage::GcServiceStoragePort>,
-    idx: &BlobRefIndex,
+    idx: &Arc<dyn RefIndexPort>,
     consistency: &crate::consistency::ConsistencyCoordinator,
     authority: &RuntimeMutationAuthority,
     policy: BlobGcPolicy,
@@ -387,7 +387,7 @@ pub async fn blob_gc_delete_with_authority(
 async fn blob_gc_delete_fs_with_authority(
     fs_root: &std::path::Path,
     storage: &Arc<dyn storage::GcServiceStoragePort>,
-    idx: &BlobRefIndex,
+    idx: &Arc<dyn RefIndexPort>,
     consistency: &crate::consistency::ConsistencyCoordinator,
     authority: &RuntimeMutationAuthority,
     policy: BlobGcPolicy,
@@ -396,7 +396,7 @@ async fn blob_gc_delete_fs_with_authority(
 ) -> Result<BlobGcStats, BlobGcError> {
     use naust_storage_fs::{DirEntryType, FileName, FsMutateError};
 
-    let mut policy_ctx = PolicyContext::build(storage, idx, policy).await?;
+    let mut policy_ctx = PolicyContext::build(storage, Arc::clone(idx), policy).await?;
     let mut stats = BlobGcStats::default();
 
     let t0 = Instant::now();
@@ -610,7 +610,7 @@ async fn blob_gc_delete_fs_with_authority(
 
             let del_outcome = execute_guarded_gc_deletion(
                 storage,
-                idx,
+                idx.as_ref(),
                 &candidate,
                 now,
                 &mut policy_ctx,
@@ -646,7 +646,7 @@ async fn blob_gc_delete_fs_with_authority(
 
 async fn blob_gc_delete_s3_with_authority(
     storage: &Arc<dyn storage::GcServiceStoragePort>,
-    idx: &BlobRefIndex,
+    idx: &Arc<dyn RefIndexPort>,
     consistency: &crate::consistency::ConsistencyCoordinator,
     authority: &RuntimeMutationAuthority,
     policy: BlobGcPolicy,
@@ -658,7 +658,7 @@ async fn blob_gc_delete_s3_with_authority(
         .await
         .map_err(BlobGcError::BucketVersioning)?;
 
-    let mut policy_ctx = PolicyContext::build(storage, idx, policy).await?;
+    let mut policy_ctx = PolicyContext::build(storage, Arc::clone(idx), policy).await?;
     let mut stats = BlobGcStats::default();
 
     let t0 = Instant::now();
@@ -705,7 +705,7 @@ async fn blob_gc_delete_s3_with_authority(
 
             let del_outcome = execute_guarded_gc_deletion(
                 storage,
-                idx,
+                idx.as_ref(),
                 &candidate,
                 now,
                 &mut policy_ctx,
@@ -904,6 +904,7 @@ async fn read_quarantine_time(
 mod tests {
     use super::validation::revalidate_candidate_before_delete;
     use super::*;
+    use crate::blob_ref_index::BlobRefIndex;
 
     #[tokio::test]
     async fn test_read_quarantine_time_absence_vs_failure_and_checked_arithmetic() {
@@ -1142,14 +1143,15 @@ mod tests {
             version: storage::BlobObjectVersion("\"etag\"".to_string()),
         };
 
-        let mut policy_ctx = PolicyContext::build(&storage, &idx, BlobGcPolicy::ManifestRooted)
-            .await
-            .unwrap();
+        let mut policy_ctx =
+            PolicyContext::build(&storage, idx.clone(), BlobGcPolicy::ManifestRooted)
+                .await
+                .unwrap();
         let coordinator = crate::consistency::ConsistencyCoordinator::new();
         let guard = coordinator.acquire_gc_revalidation().await;
         let err = revalidate_candidate_before_delete(
             &storage,
-            &idx,
+            idx.as_ref(),
             &candidate,
             SystemTime::now(),
             &mut policy_ctx,
@@ -1222,9 +1224,10 @@ mod tests {
         let coordinator = crate::consistency::ConsistencyCoordinator::new();
         let authority_arc = Arc::new(Mutex::new(Some(authority)));
 
+        let idx_port: Arc<dyn RefIndexPort> = idx.clone();
         let stats = blob_gc_plan(
             &storage,
-            &idx,
+            &idx_port,
             BlobGcPolicy::ManifestRooted,
             Duration::from_secs(0),
             BlobGcLimits::unlimited(100),
@@ -1237,7 +1240,7 @@ mod tests {
         let delete_stats = blob_gc_delete(
             &fs_root,
             &storage,
-            &idx,
+            &idx_port,
             &coordinator,
             &authority_arc,
             BlobGcPolicy::ManifestRooted,

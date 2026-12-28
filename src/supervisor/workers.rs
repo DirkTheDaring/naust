@@ -1,0 +1,556 @@
+use sha2::Digest as _;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use crate::app_state::AppState;
+use crate::config::{Config, StorageBackend};
+use crate::gc_service::GcService;
+use crate::registry::digest::Digest;
+use crate::storage;
+use crate::task_supervisor::{TaskClassification, TaskSupervisor};
+
+use super::router::open_fd_count_linux;
+
+pub async fn spawn_proxy_gc(supervisor: &TaskSupervisor, state: AppState) {
+    if !state.config.proxy.enabled {
+        return;
+    }
+
+    if !state.config.proxy.upstreams.is_empty() {
+        let interval = Duration::from_secs(state.config.proxy.gc_interval_secs.max(1));
+        let repo_rules = state.config.proxy.repo_rules.clone();
+
+        for (i, up) in state.config.proxy.upstreams.iter().enumerate() {
+            let Some(ctx) = state.proxy_upstreams.get(i).cloned() else {
+                continue;
+            };
+            let max_cache_bytes = up.max_cache_bytes;
+            let storage = ctx.cache_storage;
+            let Some(proxy_for_gc) = state.proxy_upstream_engines.get(i).cloned() else {
+                continue;
+            };
+            let repo_rules_for_gc = repo_rules.clone();
+
+            supervisor
+                .spawn_loop(
+                    format!("proxy_gc_upstream_{i}"),
+                    TaskClassification::MaintenanceScheduler,
+                    interval,
+                    None,
+                    move || {
+                        let st = storage.clone();
+                        let rules = repo_rules_for_gc.clone();
+                        let prx = proxy_for_gc.clone();
+                        async move {
+                            proxy_gc_once(&st, max_cache_bytes, &rules, &prx)
+                                .await
+                                .map_err(|e| format!("proxy gc failed: {e}"))
+                        }
+                    },
+                )
+                .await;
+        }
+        return;
+    }
+    let Some(cache_storage) = state.proxy_cache.clone() else {
+        tracing::warn!("proxy gc: cache storage not configured");
+        return;
+    };
+    let Some(proxy) = state.proxy.clone() else {
+        tracing::warn!("proxy gc: proxy instance not configured");
+        return;
+    };
+    let Some(max_cache_bytes) = state.config.proxy.max_cache_bytes else {
+        return;
+    };
+
+    let interval = Duration::from_secs(state.config.proxy.gc_interval_secs.max(1));
+    let repo_rules = state.config.proxy.repo_rules.clone();
+    let storage = cache_storage;
+    let proxy_for_gc = proxy;
+
+    supervisor
+        .spawn_loop(
+            "proxy_gc",
+            TaskClassification::MaintenanceScheduler,
+            interval,
+            None,
+            move || {
+                let st = storage.clone();
+                let rules = repo_rules.clone();
+                let prx = proxy_for_gc.clone();
+                async move {
+                    proxy_gc_once(&st, max_cache_bytes, &rules, &prx)
+                        .await
+                        .map_err(|e| format!("proxy gc run failed: {e}"))
+                }
+            },
+        )
+        .await;
+}
+
+pub async fn spawn_proxy_scrub(supervisor: &TaskSupervisor, state: AppState) {
+    if !state.config.proxy.enabled {
+        return;
+    }
+    if !state.config.proxy.scrub_enabled {
+        return;
+    }
+
+    if !state.config.proxy.upstreams.is_empty() {
+        if state.config.storage_backend != StorageBackend::Filesystem {
+            tracing::warn!("proxy scrub: only filesystem backend is supported currently");
+            return;
+        }
+
+        let interval = Duration::from_secs(state.config.proxy.scrub_interval_secs.max(1));
+        let max_files = state.config.proxy.scrub_max_files_per_run.max(1);
+
+        for (i, up) in state.config.proxy.upstreams.iter().enumerate() {
+            let fs_root = up
+                .cache_fs_root
+                .clone()
+                .unwrap_or_else(|| state.config.fs_root.join(format!("cache-upstream-{i}")));
+
+            supervisor
+                .spawn_loop(
+                    format!("proxy_scrub_upstream_{i}"),
+                    TaskClassification::MaintenanceScheduler,
+                    interval,
+                    None,
+                    move || {
+                        let fs = fs_root.clone();
+                        async move {
+                            match proxy_scrub_once(&fs, max_files).await {
+                                Ok((scanned, removed)) => {
+                                    if removed > 0 {
+                                        tracing::info!(
+                                            upstream_index = i,
+                                            scanned,
+                                            removed,
+                                            "proxy scrub: removed corrupt cache files"
+                                        );
+                                    }
+                                    Ok(())
+                                }
+                                Err(err) => Err(format!("proxy scrub failed: {err}")),
+                            }
+                        }
+                    },
+                )
+                .await;
+        }
+        return;
+    }
+    // Recorded residual (remediation A3/R2): scrub verifies on-disk content
+    // against its digest to catch local bit-rot. On S3 the object store owns
+    // payload integrity (ETag/checksum validation on PUT and GET through the
+    // SDK), so a registry-side scrub adds cost without adding detection.
+    // Eviction, by contrast, IS backend-neutral (see proxy_gc_once).
+    if state.config.storage_backend != StorageBackend::Filesystem {
+        tracing::info!(
+            "proxy scrub: filesystem-only by design; S3 payload integrity is enforced by the object store"
+        );
+        return;
+    }
+
+    let interval = Duration::from_secs(state.config.proxy.scrub_interval_secs.max(1));
+    let max_files = state.config.proxy.scrub_max_files_per_run.max(1);
+    let fs_root = state
+        .config
+        .proxy
+        .cache_fs_root
+        .clone()
+        .unwrap_or_else(|| state.config.fs_root.join("cache"));
+
+    supervisor
+        .spawn_loop(
+            "proxy_scrub",
+            TaskClassification::MaintenanceScheduler,
+            interval,
+            None,
+            move || {
+                let fs = fs_root.clone();
+                async move {
+                    match proxy_scrub_once(&fs, max_files).await {
+                        Ok((scanned, removed)) => {
+                            if removed > 0 {
+                                tracing::info!(
+                                    scanned,
+                                    removed,
+                                    "proxy scrub: removed corrupted cache entries"
+                                );
+                            } else {
+                                tracing::debug!(scanned, removed, "proxy scrub: ok");
+                            }
+                            Ok(())
+                        }
+                        Err(err) => Err(format!("proxy scrub run failed: {err}")),
+                    }
+                }
+            },
+        )
+        .await;
+}
+
+pub(super) async fn proxy_scrub_once(
+    fs_root: &std::path::Path,
+    max_files: usize,
+) -> Result<(u64, u64), String> {
+    let repos_root = fs_root.join("repos");
+    let mut stack: Vec<std::path::PathBuf> = vec![repos_root];
+    let mut scanned: u64 = 0;
+    let mut removed: u64 = 0;
+
+    while let Some(dir) = stack.pop() {
+        if (scanned as usize) >= max_files {
+            break;
+        }
+
+        let mut rd = match tokio::fs::read_dir(&dir).await {
+            Ok(d) => d,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.to_string()),
+        };
+
+        while let Ok(Some(ent)) = rd.next_entry().await {
+            if (scanned as usize) >= max_files {
+                break;
+            }
+
+            let path = ent.path();
+            let ft = match ent.file_type().await {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+
+            if ft.is_dir() {
+                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if name == "blobs" || name == "uploads" {
+                    continue;
+                }
+                stack.push(path);
+                continue;
+            }
+
+            if !ft.is_file() {
+                continue;
+            }
+
+            scanned += 1;
+
+            let parent_name = path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+
+            if parent_name == "manifests" {
+                let file_hex = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if file_hex.len() != 64 || !file_hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                    continue;
+                }
+
+                let bytes = match tokio::fs::read(&path).await {
+                    Ok(b) => b,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        tracing::debug!(error = %err, path = %path.display(), "proxy scrub: read manifest failed");
+                        continue;
+                    }
+                };
+                if bytes.is_empty() {
+                    let _ = tokio::fs::remove_file(&path).await;
+                    removed += 1;
+                    continue;
+                }
+
+                if serde_json::from_slice::<serde_json::Value>(&bytes).is_err() {
+                    let _ = tokio::fs::remove_file(&path).await;
+                    removed += 1;
+                    continue;
+                }
+
+                let mut hasher = sha2::Sha256::new();
+                hasher.update(&bytes);
+                let computed = hex::encode(hasher.finalize());
+                if computed != file_hex {
+                    let _ = tokio::fs::remove_file(&path).await;
+                    removed += 1;
+                }
+            } else if parent_name == "tags" {
+                let content = match tokio::fs::read_to_string(&path).await {
+                    Ok(s) => s,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => continue,
+                };
+                if Digest::parse(content.trim()).is_err() {
+                    let _ = tokio::fs::remove_file(&path).await;
+                    removed += 1;
+                }
+            }
+        }
+    }
+
+    Ok((scanned, removed))
+}
+
+pub(super) fn matching_eviction_policies(
+    repo_rules: &[crate::config::ProxyRepoRule],
+    repo: &crate::registry::canonical_name::CanonicalRepoName,
+) -> Vec<crate::policy::EvictionPolicy> {
+    repo_rules
+        .iter()
+        .filter(|rule| rule.match_pattern.matches(repo))
+        .map(|rule| rule.eviction_policy.clone())
+        .collect()
+}
+
+pub(super) async fn proxy_gc_once(
+    storage: &Arc<dyn storage::ports::ProxyStoragePort>,
+    max_cache_bytes: u64,
+    repo_rules: &[crate::config::ProxyRepoRule],
+    proxy: &crate::proxy::Proxy,
+) -> Result<(), String> {
+    use crate::storage::ports::CacheEvictionPort as _;
+
+    let protected = crate::cache_eviction::compute_protected_blobs(
+        storage.as_ref(),
+        |repo| matching_eviction_policies(repo_rules, repo),
+        proxy,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    // Enumerate through the port (backend-neutral, contained) and attach the
+    // engine's access metadata — the two seams the core planner deliberately
+    // does not own (remediation A3).
+    let mut candidates = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = storage
+            .list_cache_blobs_page(cursor.as_ref(), 500)
+            .await
+            .map_err(|e| format!("cache enumeration failed: {e}"))?;
+        for item in page.items {
+            let last_access = proxy.get_blob_last_access(&item.digest);
+            candidates.push(crate::cache_eviction::CacheBlobCandidate {
+                digest: item.digest,
+                size: item.size,
+                last_modified: item.last_modified,
+                last_access,
+                version: item.version,
+            });
+        }
+        match page.next_cursor {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+
+    let plan = crate::cache_eviction::plan_evictions_typed(candidates, &protected, max_cache_bytes);
+    if plan.evict.is_empty() {
+        tracing::debug!(
+            total_bytes = plan.total_bytes,
+            max_cache_bytes,
+            "proxy eviction: cache within budget"
+        );
+        return Ok(());
+    }
+
+    let mut evicted: u64 = 0;
+    let mut freed_bytes: u64 = 0;
+    let mut skipped: u64 = 0;
+    for candidate in plan.evict {
+        match storage
+            .evict_cache_blob(&candidate.digest, Some(&candidate.version))
+            .await
+        {
+            Ok(storage::GcDeleteResult::Deleted) => {
+                evicted += 1;
+                freed_bytes = freed_bytes.saturating_add(candidate.size);
+            }
+            // NotFound / PreconditionFailed: the blob vanished or was
+            // re-fetched since enumeration — leave the fresh content alone.
+            Ok(_) => skipped += 1,
+            Err(err) => {
+                skipped += 1;
+                tracing::warn!(
+                    digest = %candidate.digest,
+                    error = %err,
+                    "proxy eviction: failed to evict cached blob"
+                );
+            }
+        }
+    }
+
+    tracing::info!(
+        evicted,
+        freed_bytes,
+        skipped,
+        total_bytes = plan.total_bytes,
+        max_cache_bytes,
+        "proxy eviction: cache bounded via CacheEvictionPort"
+    );
+    if plan.residual_over_budget > 0 {
+        tracing::warn!(
+            residual_over_budget = plan.residual_over_budget,
+            max_cache_bytes,
+            "proxy eviction: protected content alone exceeds the cache budget"
+        );
+    }
+    Ok(())
+}
+
+
+pub async fn spawn_upload_reaper(
+    supervisor: &TaskSupervisor,
+    blob_service: Arc<crate::application::BlobMutationService>,
+    config: Arc<Config>,
+) {
+    if !config.upload_gc_enabled {
+        return;
+    }
+
+    let interval = Duration::from_secs(config.upload_gc_interval_secs.max(1));
+    let max_age_secs = config.upload_gc_max_age_secs;
+    let receipt_ttl_secs = 3600;
+
+    supervisor
+        .spawn_loop(
+            "upload_reaper",
+            TaskClassification::MaintenanceScheduler,
+            interval,
+            None,
+            move || {
+                let svc = blob_service.clone();
+                async move {
+                    match svc
+                        .reap_expired_uploads(max_age_secs, receipt_ttl_secs)
+                        .await
+                    {
+                        Ok(count) => {
+                            if count > 0 {
+                                tracing::info!(
+                                    reaped = count,
+                                    "upload reaper: cleaned expired upload sessions / receipts"
+                                );
+                            }
+                            Ok(())
+                        }
+                        Err(err) => Err(format!("upload reaper cleanup failed: {err}")),
+                    }
+                }
+            },
+        )
+        .await;
+}
+
+pub async fn spawn_fd_diagnostics_logger(supervisor: &TaskSupervisor, state: AppState) {
+    let interval_secs = std::env::var("REGISTRY_DIAG_FD_LOG_INTERVAL_SECS")
+        .ok()
+        .or_else(|| std::env::var("FD_LOG_INTERVAL_SECS").ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+
+    if interval_secs == 0 {
+        return;
+    }
+
+    supervisor
+        .spawn_loop(
+            "fd_diagnostics_logger",
+            TaskClassification::LongLivedTask,
+            Duration::from_secs(interval_secs.max(1)),
+            None,
+            move || {
+                let st = state.clone();
+                async move {
+                    tracing::info!(
+                        open_fds = open_fd_count_linux(),
+                        active_non_upload = st.active_non_upload_requests.load(Ordering::Relaxed),
+                        active_upload = st.active_upload_requests.load(Ordering::Relaxed),
+                        non_upload_available_permits = st.request_sem.available_permits(),
+                        upload_available_permits = st.upload_request_sem.available_permits(),
+                        "fd diagnostics"
+                    );
+                    Ok(())
+                }
+            },
+        )
+        .await;
+}
+
+pub async fn spawn_blob_gc_scheduler(
+    supervisor: &TaskSupervisor,
+    gc_service: Option<Arc<GcService>>,
+    config: Arc<Config>,
+) {
+    if !config.blob_gc_schedule_enabled {
+        return;
+    }
+
+    let Some(service) = gc_service else {
+        tracing::warn!("blob gc scheduler enabled but gc service unavailable");
+        return;
+    };
+
+    let interval = Duration::from_secs(config.blob_gc_schedule_interval_secs.max(1));
+
+    supervisor
+        .spawn_loop(
+            "blob_gc_scheduler",
+            TaskClassification::MaintenanceScheduler,
+            interval,
+            Some(tokio::time::MissedTickBehavior::Skip),
+            move || {
+                let s = service.clone();
+                async move {
+                    tracing::info!(
+                        event = "blob_gc",
+                        action = "scheduled_cleanup",
+                        "starting scheduled blob gc cleanup"
+                    );
+
+                    match s.scheduled_cleanup_once().await {
+                        Ok(stats) => {
+                            tracing::info!(
+                                event = "blob_gc",
+                                action = "scheduled_cleanup",
+                                quarantined_blobs = stats.quarantine.quarantined_blobs,
+                                quarantined_bytes = stats.quarantine.quarantined_bytes,
+                                restored_blobs = stats.quarantine.restored_blobs,
+                                restored_bytes = stats.quarantine.restored_bytes,
+                                deleted_blobs =
+                                    stats.delete.as_ref().map(|s| s.deleted_blobs).unwrap_or(0),
+                                deleted_bytes =
+                                    stats.delete.as_ref().map(|s| s.deleted_bytes).unwrap_or(0),
+                                "scheduled blob gc cleanup finished"
+                            );
+                            Ok(())
+                        }
+                        Err(crate::gc_service::GcServiceError::AlreadyRunning) => {
+                            tracing::info!(
+                                event = "blob_gc",
+                                action = "scheduled_cleanup",
+                                "scheduled blob gc skipped (already running)"
+                            );
+                            Ok(())
+                        }
+                        Err(crate::gc_service::GcServiceError::Disabled) => {
+                            tracing::warn!(
+                                event = "blob_gc",
+                                action = "scheduled_cleanup",
+                                "blob gc scheduler enabled but blob_gc.enabled=false"
+                            );
+                            Ok(())
+                        }
+                        Err(err) => Err(format!("scheduled blob gc cleanup failed: {err}")),
+                    }
+                }
+            },
+        )
+        .await;
+}
+

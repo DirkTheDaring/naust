@@ -324,12 +324,12 @@ mod tests {
         assert_eq!(mapped_nf.message(), None);
         assert_eq!(mapped_nf.to_string(), "not found");
 
-        // 4. LedgerError::RefIndex(RefIndexError::Sled(Io(PermissionDenied))) -> StorageErrorKind::PermissionDenied
-        let sled_perm = sled::Error::Io(std::io::Error::new(
+        // 4. LedgerError::RefIndex(RefIndexError::Io(PermissionDenied)) -> StorageErrorKind::PermissionDenied
+        let ref_perm = std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "permission denied",
-        ));
-        let ledger_sled_perm = LedgerError::RefIndex(RefIndexError::Sled(sled_perm));
+        );
+        let ledger_sled_perm = LedgerError::RefIndex(RefIndexError::Io(ref_perm));
         let expected_sled_perm_msg = ledger_sled_perm.to_string();
         let mapped_sled_perm = map_ledger_error(ledger_sled_perm);
         assert!(matches!(
@@ -352,12 +352,9 @@ mod tests {
             format!("internal error: {expected_sled_perm_msg}")
         );
 
-        // 5. LedgerError::RefIndex(RefIndexError::Sled(Io(ordinary))) -> StorageErrorKind::Io
-        let sled_io = sled::Error::Io(std::io::Error::new(
-            std::io::ErrorKind::BrokenPipe,
-            "broken pipe",
-        ));
-        let ledger_sled_io = LedgerError::RefIndex(RefIndexError::Sled(sled_io));
+        // 5. LedgerError::RefIndex(RefIndexError::Io(ordinary)) -> StorageErrorKind::Io
+        let ref_io = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken pipe");
+        let ledger_sled_io = LedgerError::RefIndex(RefIndexError::Io(ref_io));
         let expected_sled_io_msg = ledger_sled_io.to_string();
         let mapped_sled_io = map_ledger_error(ledger_sled_io);
         assert!(matches!(
@@ -403,9 +400,9 @@ mod tests {
             format!("internal error: {expected_ref_backend_msg}")
         );
 
-        // 6. LedgerError::RefIndex(RefIndexError::Sled(Io(ENOSPC))) -> dedicated StorageError::InsufficientStorage
-        let sled_enospc = sled::Error::Io(std::io::Error::from_raw_os_error(libc::ENOSPC));
-        let ledger_sled_enospc = LedgerError::RefIndex(RefIndexError::Sled(sled_enospc));
+        // 6. LedgerError::RefIndex(RefIndexError::Io(ENOSPC)) -> dedicated StorageError::InsufficientStorage
+        let ref_enospc = std::io::Error::from_raw_os_error(libc::ENOSPC);
+        let ledger_sled_enospc = LedgerError::RefIndex(RefIndexError::Io(ref_enospc));
         let mapped_sled_enospc = map_ledger_error(ledger_sled_enospc);
         assert!(matches!(
             mapped_sled_enospc,
@@ -415,9 +412,8 @@ mod tests {
         assert_eq!(mapped_sled_enospc.message(), None);
         assert_eq!(mapped_sled_enospc.to_string(), "insufficient storage");
 
-        // 7. LedgerError::RefIndex(RefIndexError::Sled(Corruption)) -> StorageErrorKind::CorruptData
-        let sled_corr = sled::Error::Corruption { at: None, bt: () };
-        let ledger_sled_corr = LedgerError::RefIndex(RefIndexError::Sled(sled_corr));
+        // 7. LedgerError::RefIndex(RefIndexError::Corrupt) -> StorageErrorKind::CorruptData
+        let ledger_sled_corr = LedgerError::RefIndex(RefIndexError::Corrupt("corrupt".to_string()));
         let expected_sled_corr_msg = ledger_sled_corr.to_string();
         let mapped_sled_corr = map_ledger_error(ledger_sled_corr);
         assert!(matches!(

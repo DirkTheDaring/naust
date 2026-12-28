@@ -611,7 +611,7 @@ async fn test_actual_gc_planning_fails_closed_on_discovery_error_and_preserves_c
     cfg.fs_root = fs_root.clone();
 
     // Initialize healthy index
-    let idx = Arc::new(BlobRefIndex::open(ref_index_path).unwrap());
+    let idx: Arc<dyn naust::RefIndexPort> = Arc::new(BlobRefIndex::open(ref_index_path).unwrap());
     idx.ensure_healthy_or_rebuild(recording_port.as_ref(), true, true)
         .await
         .unwrap();
@@ -683,7 +683,7 @@ async fn test_actual_gc_quarantine_fails_closed_on_discovery_error_and_preserves
     let mut cfg = Config::from_env_with_files(&[]).unwrap();
     cfg.fs_root = fs_root.clone();
 
-    let idx = Arc::new(BlobRefIndex::open(ref_index_path).unwrap());
+    let idx: Arc<dyn naust::RefIndexPort> = Arc::new(BlobRefIndex::open(ref_index_path).unwrap());
     idx.ensure_healthy_or_rebuild(recording_port.as_ref(), true, true)
         .await
         .unwrap();
@@ -773,7 +773,7 @@ async fn test_actual_gc_deletion_fails_closed_on_discovery_error_and_preserves_q
     let mut cfg = Config::from_env_with_files(&[]).unwrap();
     cfg.fs_root = fs_root.clone();
 
-    let idx = Arc::new(BlobRefIndex::open(ref_index_path).unwrap());
+    let idx: Arc<dyn naust::RefIndexPort> = Arc::new(BlobRefIndex::open(ref_index_path).unwrap());
     idx.ensure_healthy_or_rebuild(recording_port.as_ref(), true, true)
         .await
         .unwrap();
@@ -887,7 +887,7 @@ async fn test_real_deletion_loop_initializes_quarantine_timestamp_and_preserves_
     let mut cfg = Config::from_env_with_files(&[]).unwrap();
     cfg.fs_root = fs_root.clone();
 
-    let idx = Arc::new(BlobRefIndex::open(ref_index_path).unwrap());
+    let idx: Arc<dyn naust::RefIndexPort> = Arc::new(BlobRefIndex::open(ref_index_path).unwrap());
     idx.ensure_healthy_or_rebuild(storage.as_ref(), true, true)
         .await
         .unwrap();

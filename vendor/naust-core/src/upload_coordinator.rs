@@ -1,4 +1,4 @@
-use crate::blob_ref_index::BlobRefIndex;
+use crate::ref_index_port::RefIndexPort;
 use crate::registry::digest::Digest;
 use crate::registry::validation::is_valid_repo_name;
 use crate::storage::StorageError;
@@ -76,23 +76,19 @@ pub(crate) fn map_ref_index_error(e: crate::blob_ref_index::RefIndexError) -> St
         crate::blob_ref_index::RefIndexError::ResourceLimit(_) => StorageError::backend(msg),
         crate::blob_ref_index::RefIndexError::ManifestParse(_) => StorageError::corrupt_data(msg),
         crate::blob_ref_index::RefIndexError::NotFound(_) => StorageError::NotFound,
-        crate::blob_ref_index::RefIndexError::Sled(err) => match err {
-            sled::Error::Io(ref io_err) => {
-                if io_err.raw_os_error() == Some(libc::ENOSPC)
-                    || io_err.kind() == std::io::ErrorKind::StorageFull
-                {
-                    StorageError::InsufficientStorage
-                } else if io_err.kind() == std::io::ErrorKind::PermissionDenied {
-                    StorageError::permission_denied(msg)
-                } else {
-                    StorageError::io(msg)
-                }
+        crate::blob_ref_index::RefIndexError::Io(ref io_err) => {
+            if io_err.raw_os_error() == Some(libc::ENOSPC)
+                || io_err.kind() == std::io::ErrorKind::StorageFull
+            {
+                StorageError::InsufficientStorage
+            } else if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+                StorageError::permission_denied(msg)
+            } else {
+                StorageError::io(msg)
             }
-            sled::Error::Corruption { .. } => StorageError::corrupt_data(msg),
-            sled::Error::Unsupported(_) => StorageError::configuration(msg),
-            sled::Error::ReportableBug(_) => StorageError::internal_invariant(msg),
-            sled::Error::CollectionNotFound(_) => StorageError::internal_invariant(msg),
-        },
+        }
+        crate::blob_ref_index::RefIndexError::Configuration(_) => StorageError::configuration(msg),
+        crate::blob_ref_index::RefIndexError::Internal(_) => StorageError::internal_invariant(msg),
     }
 }
 
@@ -113,23 +109,19 @@ pub(crate) fn map_ref_index_error_with_context(
         crate::blob_ref_index::RefIndexError::ResourceLimit(_) => StorageError::backend(msg),
         crate::blob_ref_index::RefIndexError::ManifestParse(_) => StorageError::corrupt_data(msg),
         crate::blob_ref_index::RefIndexError::NotFound(_) => StorageError::NotFound,
-        crate::blob_ref_index::RefIndexError::Sled(err) => match err {
-            sled::Error::Io(ref io_err) => {
-                if io_err.raw_os_error() == Some(libc::ENOSPC)
-                    || io_err.kind() == std::io::ErrorKind::StorageFull
-                {
-                    StorageError::InsufficientStorage
-                } else if io_err.kind() == std::io::ErrorKind::PermissionDenied {
-                    StorageError::permission_denied(msg)
-                } else {
-                    StorageError::io(msg)
-                }
+        crate::blob_ref_index::RefIndexError::Io(ref io_err) => {
+            if io_err.raw_os_error() == Some(libc::ENOSPC)
+                || io_err.kind() == std::io::ErrorKind::StorageFull
+            {
+                StorageError::InsufficientStorage
+            } else if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+                StorageError::permission_denied(msg)
+            } else {
+                StorageError::io(msg)
             }
-            sled::Error::Corruption { .. } => StorageError::corrupt_data(msg),
-            sled::Error::Unsupported(_) => StorageError::configuration(msg),
-            sled::Error::ReportableBug(_) => StorageError::internal_invariant(msg),
-            sled::Error::CollectionNotFound(_) => StorageError::internal_invariant(msg),
-        },
+        }
+        crate::blob_ref_index::RefIndexError::Configuration(_) => StorageError::configuration(msg),
+        crate::blob_ref_index::RefIndexError::Internal(_) => StorageError::internal_invariant(msg),
     }
 }
 
@@ -221,7 +213,7 @@ impl Default for BlobUploadCoordinatorConfig {
 /// - If renewal fails while commit is in progress, the failure is observed concurrently via
 ///   `tokio::select!`, aborting commit and returning a retryable error while retaining the pin.
 pub struct PinLeaseGuard {
-    idx: Arc<BlobRefIndex>,
+    idx: Arc<dyn RefIndexPort>,
     digest: Digest,
     op_id: String,
     task_handle: Option<tokio::task::JoinHandle<()>>,
@@ -232,7 +224,7 @@ pub struct PinLeaseGuard {
 
 impl PinLeaseGuard {
     pub async fn acquire_and_start(
-        idx: Arc<BlobRefIndex>,
+        idx: Arc<dyn RefIndexPort>,
         digest: &Digest,
         op_id: &str,
         pin_ttl_secs: u64,
@@ -349,7 +341,7 @@ impl Drop for PinLeaseGuard {
 
 pub struct BlobUploadCoordinator {
     storage: Arc<dyn crate::storage::BlobUploadCoordinatorStoragePort>,
-    ref_index: Option<Arc<BlobRefIndex>>,
+    ref_index: Option<Arc<dyn RefIndexPort>>,
     consistency: crate::consistency::ConsistencyCoordinator,
     config: BlobUploadCoordinatorConfig,
 }
@@ -357,7 +349,7 @@ pub struct BlobUploadCoordinator {
 impl BlobUploadCoordinator {
     pub fn new(
         storage: Arc<dyn crate::storage::BlobUploadCoordinatorStoragePort>,
-        ref_index: Option<Arc<BlobRefIndex>>,
+        ref_index: Option<Arc<dyn RefIndexPort>>,
         consistency: crate::consistency::ConsistencyCoordinator,
         config: BlobUploadCoordinatorConfig,
     ) -> Self {
@@ -373,7 +365,7 @@ impl BlobUploadCoordinator {
         &self.storage
     }
 
-    pub fn ref_index(&self) -> Option<&Arc<BlobRefIndex>> {
+    pub fn ref_index(&self) -> Option<&Arc<dyn RefIndexPort>> {
         self.ref_index.as_ref()
     }
 
@@ -927,6 +919,7 @@ impl BlobUploadCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blob_ref_index::BlobRefIndex;
     use crate::storage::Storage;
     use crate::storage::ports::BlobUploadCoordinatorStoragePort;
     use crate::storage::s3::tests::{MockS3Driver, TagBridgeDriver};
@@ -942,7 +935,7 @@ mod tests {
 
     fn test_coordinator(
         storage: Arc<dyn BlobUploadCoordinatorStoragePort>,
-        ref_index: Option<Arc<BlobRefIndex>>,
+        ref_index: Option<Arc<dyn RefIndexPort>>,
         config: BlobUploadCoordinatorConfig,
     ) -> BlobUploadCoordinator {
         BlobUploadCoordinator::new(
@@ -1836,7 +1829,7 @@ mod tests {
         let op_id = "op-prop3-test";
 
         let mut guard =
-            PinLeaseGuard::acquire_and_start(Arc::clone(&ref_index), &digest, op_id, 10)
+            PinLeaseGuard::acquire_and_start(ref_index.clone(), &digest, op_id, 10)
                 .await
                 .unwrap();
 
@@ -1865,7 +1858,7 @@ mod tests {
         .unwrap();
         let op_id = "op-prop4-test";
 
-        let guard = PinLeaseGuard::acquire_and_start(Arc::clone(&ref_index), &digest, op_id, 10)
+        let guard = PinLeaseGuard::acquire_and_start(ref_index.clone(), &digest, op_id, 10)
             .await
             .unwrap();
 
@@ -1895,7 +1888,7 @@ mod tests {
         .unwrap();
         let op_id = "op-prop5-test";
 
-        let mut guard = PinLeaseGuard::acquire_and_start(Arc::clone(&ref_index), &digest, op_id, 2)
+        let mut guard = PinLeaseGuard::acquire_and_start(ref_index.clone(), &digest, op_id, 2)
             .await
             .unwrap();
 
@@ -2123,7 +2116,7 @@ mod tests {
         let op_id = "op-prop11-test";
 
         // Initial pin TTL of 2 seconds (renewal interval = 1s)
-        let mut guard = PinLeaseGuard::acquire_and_start(Arc::clone(&ref_index), &digest, op_id, 2)
+        let mut guard = PinLeaseGuard::acquire_and_start(ref_index.clone(), &digest, op_id, 2)
             .await
             .unwrap();
 
@@ -2158,7 +2151,7 @@ mod tests {
         let op_id = "op-prop13-test";
 
         // Initial pin TTL of 2 seconds (renewal interval = (2/3).max(1) = 1s)
-        let mut guard = PinLeaseGuard::acquire_and_start(Arc::clone(&ref_index), &digest, op_id, 2)
+        let mut guard = PinLeaseGuard::acquire_and_start(ref_index.clone(), &digest, op_id, 2)
             .await
             .unwrap();
 
@@ -2195,7 +2188,7 @@ mod tests {
         // Path A: Success
         {
             let mut guard =
-                PinLeaseGuard::acquire_and_start(Arc::clone(&ref_index), &digest, "op-a", 10)
+                PinLeaseGuard::acquire_and_start(ref_index.clone(), &digest, "op-a", 10)
                     .await
                     .unwrap();
             let handle = guard.task_handle.as_ref().unwrap().abort_handle();
@@ -2207,7 +2200,7 @@ mod tests {
         // Path B: Commit error
         {
             let mut guard =
-                PinLeaseGuard::acquire_and_start(Arc::clone(&ref_index), &digest, "op-b", 10)
+                PinLeaseGuard::acquire_and_start(ref_index.clone(), &digest, "op-b", 10)
                     .await
                     .unwrap();
             let handle = guard.task_handle.as_ref().unwrap().abort_handle();
@@ -2218,7 +2211,7 @@ mod tests {
         // Path C: Cancellation (Drop)
         {
             let guard =
-                PinLeaseGuard::acquire_and_start(Arc::clone(&ref_index), &digest, "op-c", 10)
+                PinLeaseGuard::acquire_and_start(ref_index.clone(), &digest, "op-c", 10)
                     .await
                     .unwrap();
             let handle = guard.task_handle.as_ref().unwrap().abort_handle();
@@ -2231,12 +2224,11 @@ mod tests {
     #[test]
     fn test_upload_coordinator_ref_index_error_context_preservation() {
         // --- 1. Sled Error Variants: Non-contextual mapping ---
-        // 1a. sled::Error::Io(PermissionDenied) -> StorageErrorKind::PermissionDenied
-        let sled_perm = sled::Error::Io(std::io::Error::new(
+        // 1a. RefIndexError::Io(PermissionDenied) -> StorageErrorKind::PermissionDenied
+        let ref_err_perm = crate::blob_ref_index::RefIndexError::Io(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "permission denied",
         ));
-        let ref_err_perm = crate::blob_ref_index::RefIndexError::Sled(sled_perm);
         let expected_perm_str = ref_err_perm.to_string();
         let err_perm_nc = map_ref_index_error(ref_err_perm);
         assert!(matches!(
@@ -2256,12 +2248,11 @@ mod tests {
             format!("internal error: {expected_perm_str}")
         );
 
-        // 1b. sled::Error::Io(ordinary) -> StorageErrorKind::Io
-        let sled_io = sled::Error::Io(std::io::Error::new(
+        // 1b. RefIndexError::Io(ordinary) -> StorageErrorKind::Io
+        let ref_err_io = crate::blob_ref_index::RefIndexError::Io(std::io::Error::new(
             std::io::ErrorKind::BrokenPipe,
             "broken pipe",
         ));
-        let ref_err_io = crate::blob_ref_index::RefIndexError::Sled(sled_io);
         let expected_io_str = ref_err_io.to_string();
         let err_io_nc = map_ref_index_error(ref_err_io);
         assert!(matches!(
@@ -2281,18 +2272,17 @@ mod tests {
             format!("internal error: {expected_io_str}")
         );
 
-        // 1c. sled::Error::Io(ENOSPC) -> dedicated StorageError::InsufficientStorage
-        let sled_enospc = sled::Error::Io(std::io::Error::from_raw_os_error(libc::ENOSPC));
-        let ref_err_enospc = crate::blob_ref_index::RefIndexError::Sled(sled_enospc);
+        // 1c. RefIndexError::Io(ENOSPC) -> dedicated StorageError::InsufficientStorage
+        let ref_err_enospc =
+            crate::blob_ref_index::RefIndexError::Io(std::io::Error::from_raw_os_error(libc::ENOSPC));
         let err_enospc_nc = map_ref_index_error(ref_err_enospc);
         assert!(matches!(err_enospc_nc, StorageError::InsufficientStorage));
         assert_eq!(err_enospc_nc.internal_kind(), None);
         assert_eq!(err_enospc_nc.message(), None);
         assert_eq!(err_enospc_nc.to_string(), "insufficient storage");
 
-        // 1d. sled::Error::Corruption -> StorageErrorKind::CorruptData
-        let sled_corr = sled::Error::Corruption { at: None, bt: () };
-        let ref_err_corr = crate::blob_ref_index::RefIndexError::Sled(sled_corr);
+        // 1d. RefIndexError::Corrupt -> StorageErrorKind::CorruptData
+        let ref_err_corr = crate::blob_ref_index::RefIndexError::Corrupt("corrupt".to_string());
         let expected_corr_str = ref_err_corr.to_string();
         let err_corr_nc = map_ref_index_error(ref_err_corr);
         assert!(matches!(
@@ -2312,9 +2302,10 @@ mod tests {
             format!("internal error: {expected_corr_str}")
         );
 
-        // 1e. sled::Error::Unsupported -> StorageErrorKind::Configuration
-        let sled_unsupp = sled::Error::Unsupported("unsupported compaction feature".to_string());
-        let ref_err_unsupp = crate::blob_ref_index::RefIndexError::Sled(sled_unsupp);
+        // 1e. RefIndexError::Configuration -> StorageErrorKind::Configuration
+        let ref_err_unsupp = crate::blob_ref_index::RefIndexError::Configuration(
+            "unsupported compaction feature".to_string(),
+        );
         let expected_unsupp_str = ref_err_unsupp.to_string();
         let err_unsupp_nc = map_ref_index_error(ref_err_unsupp);
         assert!(matches!(
@@ -2334,9 +2325,10 @@ mod tests {
             format!("internal error: {expected_unsupp_str}")
         );
 
-        // 1f. sled::Error::ReportableBug -> StorageErrorKind::InternalInvariant
-        let sled_bug = sled::Error::ReportableBug("fatal btree invariant broken".to_string());
-        let ref_err_bug = crate::blob_ref_index::RefIndexError::Sled(sled_bug);
+        // 1f. RefIndexError::Internal -> StorageErrorKind::InternalInvariant
+        let ref_err_bug = crate::blob_ref_index::RefIndexError::Internal(
+            "fatal btree invariant broken".to_string(),
+        );
         let expected_bug_str = ref_err_bug.to_string();
         let err_bug_nc = map_ref_index_error(ref_err_bug);
         assert!(matches!(
@@ -2356,9 +2348,9 @@ mod tests {
             format!("internal error: {expected_bug_str}")
         );
 
-        // 1g. sled::Error::CollectionNotFound -> StorageErrorKind::InternalInvariant
-        let sled_cnf = sled::Error::CollectionNotFound(sled::IVec::from(b"meta_tree"));
-        let ref_err_cnf = crate::blob_ref_index::RefIndexError::Sled(sled_cnf);
+        // 1g. RefIndexError::Internal (missing tree) -> StorageErrorKind::InternalInvariant
+        let ref_err_cnf =
+            crate::blob_ref_index::RefIndexError::Internal("collection not found: meta_tree".to_string());
         let expected_cnf_str = ref_err_cnf.to_string();
         let err_cnf_nc = map_ref_index_error(ref_err_cnf);
         assert!(matches!(
@@ -2407,12 +2399,11 @@ mod tests {
         // --- 2. Sled Error Variants: Contextual mapping ---
         let context = "failed to acquire GC pin";
 
-        // 2a. sled::Error::Io(PermissionDenied) with context
-        let sled_perm_ctx = sled::Error::Io(std::io::Error::new(
+        // 2a. RefIndexError::Io(PermissionDenied) with context
+        let ref_err_sled_perm = crate::blob_ref_index::RefIndexError::Io(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             "permission denied",
         ));
-        let ref_err_sled_perm = crate::blob_ref_index::RefIndexError::Sled(sled_perm_ctx);
         let expected_sled_perm_msg = format!("{context}: {ref_err_sled_perm}");
         let err_sled_perm = map_ref_index_error_with_context(ref_err_sled_perm, context);
         assert!(matches!(
@@ -2435,12 +2426,11 @@ mod tests {
             format!("internal error: {expected_sled_perm_msg}")
         );
 
-        // 2b. sled::Error::Io(ordinary) with context
-        let sled_io_ctx = sled::Error::Io(std::io::Error::new(
+        // 2b. RefIndexError::Io(ordinary) with context
+        let ref_err_sled_io = crate::blob_ref_index::RefIndexError::Io(std::io::Error::new(
             std::io::ErrorKind::Other,
             "mock disk fault",
         ));
-        let ref_err_sled_io = crate::blob_ref_index::RefIndexError::Sled(sled_io_ctx);
         let expected_sled_io_msg = format!("{context}: {ref_err_sled_io}");
         let err_sled_io = map_ref_index_error_with_context(ref_err_sled_io, context);
         assert!(matches!(
@@ -2460,18 +2450,18 @@ mod tests {
             format!("internal error: {expected_sled_io_msg}")
         );
 
-        // 2c. sled::Error::Io(ENOSPC) with context -> dedicated StorageError::InsufficientStorage (NO context prefix)
-        let sled_enospc_ctx = sled::Error::Io(std::io::Error::from_raw_os_error(libc::ENOSPC));
-        let ref_err_sled_enospc = crate::blob_ref_index::RefIndexError::Sled(sled_enospc_ctx);
+        // 2c. RefIndexError::Io(ENOSPC) with context -> dedicated StorageError::InsufficientStorage (NO context prefix)
+        let ref_err_sled_enospc =
+            crate::blob_ref_index::RefIndexError::Io(std::io::Error::from_raw_os_error(libc::ENOSPC));
         let err_sled_enospc = map_ref_index_error_with_context(ref_err_sled_enospc, context);
         assert!(matches!(err_sled_enospc, StorageError::InsufficientStorage));
         assert_eq!(err_sled_enospc.internal_kind(), None);
         assert_eq!(err_sled_enospc.message(), None);
         assert_eq!(err_sled_enospc.to_string(), "insufficient storage");
 
-        // 2d. sled::Error::Corruption with context
-        let sled_corr_ctx = sled::Error::Corruption { at: None, bt: () };
-        let ref_err_sled_corr = crate::blob_ref_index::RefIndexError::Sled(sled_corr_ctx);
+        // 2d. RefIndexError::Corrupt with context
+        let ref_err_sled_corr =
+            crate::blob_ref_index::RefIndexError::Corrupt("corrupt".to_string());
         let expected_sled_corr_msg = format!("{context}: {ref_err_sled_corr}");
         let err_sled_corr = map_ref_index_error_with_context(ref_err_sled_corr, context);
         assert!(matches!(
@@ -2494,9 +2484,10 @@ mod tests {
             format!("internal error: {expected_sled_corr_msg}")
         );
 
-        // 2e. sled::Error::Unsupported with context
-        let sled_unsupp_ctx = sled::Error::Unsupported("unsupported option".to_string());
-        let ref_err_sled_unsupp = crate::blob_ref_index::RefIndexError::Sled(sled_unsupp_ctx);
+        // 2e. RefIndexError::Configuration with context
+        let ref_err_sled_unsupp = crate::blob_ref_index::RefIndexError::Configuration(
+            "unsupported option".to_string(),
+        );
         let expected_sled_unsupp_msg = format!("{context}: {ref_err_sled_unsupp}");
         let err_sled_unsupp = map_ref_index_error_with_context(ref_err_sled_unsupp, context);
         assert!(matches!(
@@ -2519,9 +2510,9 @@ mod tests {
             format!("internal error: {expected_sled_unsupp_msg}")
         );
 
-        // 2f. sled::Error::ReportableBug with context
-        let sled_bug_ctx = sled::Error::ReportableBug("fatal bug".to_string());
-        let ref_err_sled_bug = crate::blob_ref_index::RefIndexError::Sled(sled_bug_ctx);
+        // 2f. RefIndexError::Internal with context
+        let ref_err_sled_bug =
+            crate::blob_ref_index::RefIndexError::Internal("fatal bug".to_string());
         let expected_sled_bug_msg = format!("{context}: {ref_err_sled_bug}");
         let err_sled_bug = map_ref_index_error_with_context(ref_err_sled_bug, context);
         assert!(matches!(
@@ -2541,9 +2532,10 @@ mod tests {
             format!("internal error: {expected_sled_bug_msg}")
         );
 
-        // 2g. sled::Error::CollectionNotFound with context
-        let sled_cnf_ctx = sled::Error::CollectionNotFound(sled::IVec::from(b"pins_tree"));
-        let ref_err_sled_cnf = crate::blob_ref_index::RefIndexError::Sled(sled_cnf_ctx);
+        // 2g. RefIndexError::Internal (missing tree) with context
+        let ref_err_sled_cnf = crate::blob_ref_index::RefIndexError::Internal(
+            "collection not found: pins_tree".to_string(),
+        );
         let expected_sled_cnf_msg = format!("{context}: {ref_err_sled_cnf}");
         let err_sled_cnf = map_ref_index_error_with_context(ref_err_sled_cnf, context);
         assert!(matches!(

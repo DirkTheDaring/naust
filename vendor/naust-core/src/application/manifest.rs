@@ -18,7 +18,7 @@ pub struct ManifestMutationService {
 impl ManifestMutationService {
     pub fn new(
         storage: Arc<dyn ManifestLifecycleStoragePort>,
-        ref_index: Option<Arc<crate::blob_ref_index::BlobRefIndex>>,
+        ref_index: Option<Arc<dyn crate::ref_index_port::RefIndexPort>>,
         consistency: ConsistencyCoordinator,
     ) -> Self {
         let lifecycle = Arc::new(ManifestLifecycleService::new(

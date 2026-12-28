@@ -8,7 +8,6 @@ use crate::application::{
     BlobMutationService, BlobReadService, CatalogQueryService, ManifestMutationService,
     ManifestReadService, ProxyTarget, ReferrersQueryService, TagQueryService,
 };
-use crate::blob_ref_index;
 use crate::config::Config;
 use crate::gc_service;
 use crate::ip_concurrency;
@@ -59,7 +58,7 @@ pub struct AppState {
     pub transfer_policy: Arc<crate::http_api::policy::HttpTransferPolicy>,
     pub auth: Arc<naust_auth::AuthConfig>,
     pub auth_metrics: Arc<AuthMetrics>,
-    pub ref_index: Option<Arc<blob_ref_index::BlobRefIndex>>,
+    pub ref_index: Option<Arc<dyn crate::ref_index_port::RefIndexPort>>,
     pub gc_service: Option<Arc<gc_service::GcService>>,
     /// Admin GC facade (R4/KI-26): owns the run-id sequence and defaults.
     pub gc_admin: Arc<crate::gc_admin::GcAdminService>,
@@ -162,7 +161,7 @@ impl AppState {
     pub fn new_test_with_proxy(
         cfg: Arc<Config>,
         storage: Arc<crate::storage::fs::FsStorage>,
-        ref_index: Option<Arc<crate::blob_ref_index::BlobRefIndex>>,
+        ref_index: Option<Arc<dyn crate::ref_index_port::RefIndexPort>>,
         proxy: Option<Arc<crate::proxy::Proxy>>,
         proxy_cache: Option<Arc<dyn crate::storage::ports::ProxyStoragePort>>,
     ) -> Self {

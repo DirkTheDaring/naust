@@ -1,4 +1,5 @@
-use crate::blob_ref_index::{BlobRefIndex, RefIndexError};
+use crate::blob_ref_index::RefIndexError;
+use crate::ref_index_port::RefIndexPort;
 use crate::registry::digest::Digest;
 use crate::storage::{RepoBlobMembershipRecord, StorageError};
 use std::sync::Arc;
@@ -20,7 +21,7 @@ pub enum LedgerError {
 
 #[derive(Clone)]
 pub enum LedgerIndexMode {
-    Indexed(Arc<BlobRefIndex>),
+    Indexed(Arc<dyn RefIndexPort>),
     StorageOnly,
 }
 
@@ -38,7 +39,7 @@ pub struct RepositoryMembershipLedger {
 impl RepositoryMembershipLedger {
     pub fn new(
         storage: Arc<dyn RepositoryBlobMembershipStorage>,
-        ref_index: Option<Arc<BlobRefIndex>>,
+        ref_index: Option<Arc<dyn RefIndexPort>>,
         consistency: crate::consistency::ConsistencyCoordinator,
     ) -> Self {
         match ref_index {
@@ -49,7 +50,7 @@ impl RepositoryMembershipLedger {
 
     pub fn indexed(
         storage: Arc<dyn RepositoryBlobMembershipStorage>,
-        ref_index: Arc<BlobRefIndex>,
+        ref_index: Arc<dyn RefIndexPort>,
         consistency: crate::consistency::ConsistencyCoordinator,
     ) -> Self {
         Self {
@@ -78,7 +79,7 @@ impl RepositoryMembershipLedger {
         &self.mode
     }
 
-    pub fn ref_index(&self) -> Option<&Arc<BlobRefIndex>> {
+    pub fn ref_index(&self) -> Option<&Arc<dyn RefIndexPort>> {
         match &self.mode {
             LedgerIndexMode::Indexed(idx) => Some(idx),
             LedgerIndexMode::StorageOnly => None,
@@ -266,6 +267,7 @@ impl RepositoryMembershipLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blob_ref_index::BlobRefIndex;
     use crate::storage::fs::FsStorage;
     use crate::storage::repo_membership::RepositoryBlobMembershipStorage;
 
@@ -291,7 +293,7 @@ mod tests {
         let coordinator = crate::consistency::ConsistencyCoordinator::new();
         let ledger = RepositoryMembershipLedger::indexed(
             Arc::clone(&storage),
-            Arc::clone(&idx),
+            idx.clone(),
             coordinator,
         );
 

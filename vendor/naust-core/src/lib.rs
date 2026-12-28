@@ -57,6 +57,8 @@ pub mod manifest_lifecycle;
 pub mod manifest_refs;
 pub mod membership_migration;
 pub mod policy;
+pub mod ref_index_port;
+pub use ref_index_port::RefIndexPort;
 pub mod registry;
 pub mod repository_membership_ledger;
 pub mod storage;
@@ -74,6 +76,7 @@ pub mod prelude {
         ManifestReadService, ProxyTarget, ReferrersQueryService, TagQueryService,
     };
     pub use crate::blob_ref_index::BlobRefIndex;
+    pub use crate::ref_index_port::RefIndexPort;
     pub use crate::consistency::ConsistencyCoordinator;
     pub use crate::gc_service::{GcBudgets, GcService};
     pub use crate::manifest_lifecycle::{ManifestLifecycleService, PublishManifestRequest};

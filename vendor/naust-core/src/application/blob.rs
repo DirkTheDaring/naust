@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::blob_delete_safety::{BlobDeleteResult, BlobDeleteService};
-use crate::blob_ref_index::BlobRefIndex;
+use crate::ref_index_port::RefIndexPort;
 use crate::consistency::ConsistencyCoordinator;
 use crate::registry::canonical_name::CanonicalRepoName;
 use crate::registry::digest::Digest;
@@ -25,7 +25,7 @@ pub struct BlobMutationService {
 impl BlobMutationService {
     pub fn new(
         storage: Arc<dyn BlobUploadCoordinatorStoragePort>,
-        ref_index: Option<Arc<BlobRefIndex>>,
+        ref_index: Option<Arc<dyn RefIndexPort>>,
         consistency: ConsistencyCoordinator,
         config: BlobUploadCoordinatorConfig,
     ) -> Self {

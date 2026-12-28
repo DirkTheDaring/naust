@@ -6,9 +6,7 @@ use axum::{
     response::IntoResponse,
     routing::{any, get, post},
 };
-use semver::Version;
 use sha2::Digest as _;
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -851,6 +849,17 @@ async fn proxy_scrub_once(
     Ok((scanned, removed))
 }
 
+fn matching_eviction_policies(
+    repo_rules: &[crate::config::ProxyRepoRule],
+    repo: &crate::registry::canonical_name::CanonicalRepoName,
+) -> Vec<crate::policy::EvictionPolicy> {
+    repo_rules
+        .iter()
+        .filter(|rule| rule.match_pattern.matches(repo))
+        .map(|rule| rule.eviction_policy.clone())
+        .collect()
+}
+
 async fn proxy_gc_once(
     storage: &Arc<dyn storage::ports::ProxyStoragePort>,
     max_cache_bytes: u64,
@@ -859,7 +868,13 @@ async fn proxy_gc_once(
 ) -> Result<(), String> {
     use crate::storage::ports::CacheEvictionPort as _;
 
-    let protected = compute_protected_blobs(storage, repo_rules, proxy).await?;
+    let protected = crate::cache_eviction::compute_protected_blobs(
+        storage.as_ref(),
+        |repo| matching_eviction_policies(repo_rules, repo),
+        proxy,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
 
     // Enumerate through the port (backend-neutral, contained) and attach the
     // engine's access metadata — the two seams the core planner deliberately
@@ -887,7 +902,7 @@ async fn proxy_gc_once(
         }
     }
 
-    let plan = crate::cache_eviction::plan_evictions(candidates, &protected, max_cache_bytes);
+    let plan = crate::cache_eviction::plan_evictions_typed(candidates, &protected, max_cache_bytes);
     if plan.evict.is_empty() {
         tracing::debug!(
             total_bytes = plan.total_bytes,
@@ -939,145 +954,6 @@ async fn proxy_gc_once(
         );
     }
     Ok(())
-}
-
-pub async fn compute_protected_blobs(
-    storage: &(impl storage::BlobIndexStoragePort + ?Sized),
-    repo_rules: &[crate::config::ProxyRepoRule],
-    proxy: &crate::proxy::Proxy,
-) -> Result<HashSet<String>, String> {
-    let repos = storage
-        .list_repositories()
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut protected_blobs: HashSet<String> = HashSet::new();
-    let mut seen_manifests: HashSet<(String, String)> = HashSet::new();
-
-    for repo in repos {
-        let Ok(canonical_repo) = crate::registry::canonical_name::CanonicalRepoName::parse(&repo)
-        else {
-            continue;
-        };
-        for rule in repo_rules {
-            if !rule.match_pattern.matches(&canonical_repo) {
-                continue;
-            }
-
-            let mut pinned_tags: Vec<String> = Vec::new();
-            match &rule.eviction_policy {
-                crate::config::EvictionPolicy::KeepTags(tags) => {
-                    pinned_tags.extend(tags.iter().cloned());
-                }
-                crate::config::EvictionPolicy::KeepLatestCachedSemver {
-                    tag_regex,
-                    allow_prerelease,
-                } => {
-                    let tags = match storage.list_tags(&repo).await {
-                        Ok(tags) => tags,
-                        Err(storage::StorageError::NotFound) => Vec::new(),
-                        Err(e) => {
-                            return Err(format!(
-                                "failed to list tags for repository '{repo}' during proxy gc: {e}"
-                            ));
-                        }
-                    };
-                    if let Some(latest) =
-                        pick_latest_semver_tag(tags, tag_regex.as_deref(), *allow_prerelease)
-                    {
-                        pinned_tags.push(latest);
-                    }
-                }
-                _ => {}
-            }
-
-            for tag in pinned_tags {
-                if let Ok(digest) = storage.resolve_tag(&repo, &tag).await {
-                    collect_protected_blobs_for_manifest(
-                        storage,
-                        &repo,
-                        &digest,
-                        &mut protected_blobs,
-                        &mut seen_manifests,
-                        proxy,
-                        0,
-                    )
-                    .await?;
-                }
-            }
-        }
-    }
-
-    Ok(protected_blobs)
-}
-
-pub async fn collect_protected_blobs_for_manifest(
-    storage: &(impl storage::ManifestReader + ?Sized),
-    repo: &str,
-    digest: &Digest,
-    protected_blobs: &mut HashSet<String>,
-    seen_manifests: &mut HashSet<(String, String)>,
-    proxy: &crate::proxy::Proxy,
-    depth: usize,
-) -> Result<(), String> {
-    let mut stack: Vec<(Digest, usize)> = vec![(digest.clone(), depth)];
-    while let Some((digest, depth)) = stack.pop() {
-        if depth >= 5 {
-            continue;
-        }
-        let key = (repo.to_string(), digest.hex().to_string());
-        if !seen_manifests.insert(key) {
-            continue;
-        }
-
-        let refs = if let Some(r) = proxy.get_manifest_refs(repo, &digest) {
-            r
-        } else {
-            let (_meta, bytes) = storage
-                .get_manifest(repo, &digest)
-                .await
-                .map_err(|e| format!("get_manifest {repo}@{digest}: {e}"))?;
-            let r = crate::manifest_refs::parse_manifest_refs(&bytes)
-                .map_err(|e| format!("unparsable manifest {repo}@{digest}: {e}"))?;
-            proxy.index_manifest(repo, &digest, &bytes);
-            r
-        };
-
-        for child in refs.manifest_references() {
-            stack.push((child.clone(), depth + 1));
-        }
-        for blob in refs.blob_references() {
-            protected_blobs.insert(blob.hex().to_string());
-        }
-    }
-    Ok(())
-}
-
-fn pick_latest_semver_tag(
-    tags: Vec<String>,
-    tag_regex: Option<&str>,
-    allow_prerelease: bool,
-) -> Option<String> {
-    let re = tag_regex.and_then(|r| regex::Regex::new(r).ok());
-    let mut best: Option<(Version, String)> = None;
-
-    for tag in tags {
-        if let Some(re) = &re
-            && !re.is_match(&tag)
-        {
-            continue;
-        }
-
-        let parsed = Version::parse(tag.strip_prefix('v').unwrap_or(&tag)).ok();
-        let Some(v) = parsed else { continue };
-        if !allow_prerelease && !v.pre.is_empty() {
-            continue;
-        }
-        match &best {
-            Some((best_v, _)) if &v <= best_v => {}
-            _ => best = Some((v, tag)),
-        }
-    }
-    best.map(|(_, t)| t)
 }
 
 async fn request_timeout_by_path(
@@ -1636,11 +1512,11 @@ mod tests {
             .await
             .unwrap();
 
-        let mut protected_blobs = HashSet::new();
-        let mut seen_manifests = HashSet::new();
+        let mut protected_blobs = std::collections::HashSet::new();
+        let mut seen_manifests = std::collections::HashSet::new();
 
         let proxy_cache = storage.proxy_storage();
-        collect_protected_blobs_for_manifest(
+        crate::cache_eviction::collect_protected_blobs_for_manifest(
             &proxy_cache,
             repo,
             &artifact_digest,
@@ -1653,11 +1529,11 @@ mod tests {
         .unwrap();
 
         assert!(
-            protected_blobs.contains(blob_digest.hex()),
+            protected_blobs.contains(&blob_digest),
             "artifact blob must be protected"
         );
         assert!(
-            protected_blobs.contains(subject_blob_digest.hex()),
+            protected_blobs.contains(&subject_blob_digest),
             "subject layer blob must be protected via subject traversal"
         );
     }
@@ -1699,7 +1575,12 @@ mod tests {
         }];
 
         let proxy_cache = storage.proxy_storage();
-        let result = compute_protected_blobs(&proxy_cache, &rules, &proxy).await;
+        let result = crate::cache_eviction::compute_protected_blobs(
+            &proxy_cache,
+            |repo| matching_eviction_policies(&rules, repo),
+            &proxy,
+        )
+        .await;
         assert!(
             result.is_err(),
             "compute_protected_blobs must fail when a pinned manifest is unparsable"
@@ -2020,12 +1901,17 @@ mod tests {
             let err_clone = err.clone();
             injected.set_list_tags_fn(move |_repo| Some(Err(err_clone.clone())));
 
-            let result = compute_protected_blobs(&injected, &rules, &proxy).await;
+            let result = crate::cache_eviction::compute_protected_blobs(
+                &injected,
+                |repo| matching_eviction_policies(&rules, repo),
+                &proxy,
+            )
+            .await;
             assert!(
                 result.is_err(),
                 "Expected error for {needle}, got {result:?}"
             );
-            let err_msg = result.unwrap_err();
+            let err_msg = result.unwrap_err().to_string();
             assert!(
                 err_msg.contains(repo),
                 "Error message '{err_msg}' must contain repository context '{repo}'"
@@ -2097,7 +1983,12 @@ mod tests {
             },
         }];
 
-        let result = compute_protected_blobs(&injected, &rules, &proxy).await;
+        let result = crate::cache_eviction::compute_protected_blobs(
+            &injected,
+            |repo| matching_eviction_policies(&rules, repo),
+            &proxy,
+        )
+        .await;
         assert!(
             result.is_ok(),
             "NotFound must be treated as empty tags and succeed, got {result:?}"
@@ -2106,12 +1997,12 @@ mod tests {
 
         // Valid repo's blob is protected
         assert!(
-            protected.contains(blob_digest.hex()),
+            protected.contains(&blob_digest),
             "Blob from valid repository must be protected"
         );
         // Root manifest itself is NOT inserted in protected_blobs
         assert!(
-            !protected.contains(manifest_digest.hex()),
+            !protected.contains(&manifest_digest),
             "Root manifest itself is not inserted into protected_blobs by collect_protected_blobs_for_manifest"
         );
     }
@@ -2182,19 +2073,23 @@ mod tests {
         }];
 
         let proxy_cache = storage.proxy_storage();
-        let protected_no_pre = compute_protected_blobs(&proxy_cache, &rules_no_prerelease, &proxy)
-            .await
-            .unwrap();
+        let protected_no_pre = crate::cache_eviction::compute_protected_blobs(
+            &proxy_cache,
+            |repo| matching_eviction_policies(&rules_no_prerelease, repo),
+            &proxy,
+        )
+        .await
+        .unwrap();
         assert!(
-            protected_no_pre.contains(blob_v12.hex()),
+            protected_no_pre.contains(&blob_v12),
             "v1.2.0 blob must be protected"
         );
         assert!(
-            !protected_no_pre.contains(blob_v10.hex()),
+            !protected_no_pre.contains(&blob_v10),
             "v1.0.0 blob must not be protected"
         );
         assert!(
-            !protected_no_pre.contains(blob_v13_rc1.hex()),
+            !protected_no_pre.contains(&blob_v13_rc1),
             "v1.3.0-rc1 blob must not be protected when allow_prerelease=false"
         );
 
@@ -2209,16 +2104,19 @@ mod tests {
             },
         }];
 
-        let protected_with_pre =
-            compute_protected_blobs(&proxy_cache, &rules_with_prerelease, &proxy)
-                .await
-                .unwrap();
+        let protected_with_pre = crate::cache_eviction::compute_protected_blobs(
+            &proxy_cache,
+            |repo| matching_eviction_policies(&rules_with_prerelease, repo),
+            &proxy,
+        )
+        .await
+        .unwrap();
         assert!(
-            protected_with_pre.contains(blob_v13_rc1.hex()),
+            protected_with_pre.contains(&blob_v13_rc1),
             "v1.3.0-rc1 blob must be protected when allow_prerelease=true"
         );
         assert!(
-            !protected_with_pre.contains(blob_v12.hex()),
+            !protected_with_pre.contains(&blob_v12),
             "v1.2.0 blob not selected when higher prerelease present"
         );
     }
@@ -2264,21 +2162,31 @@ mod tests {
                 "transient error",
             )))
         });
-        let res1 = compute_protected_blobs(&injected, &rules, &proxy).await;
+        let res1 = crate::cache_eviction::compute_protected_blobs(
+            &injected,
+            |repo| matching_eviction_policies(&rules, repo),
+            &proxy,
+        )
+        .await;
         assert!(res1.is_err(), "First call with fault must return error");
 
         // Clear fault
         injected.clear_list_tags_fn();
 
         // Invoc 2: retry succeeds
-        let res2 = compute_protected_blobs(&injected, &rules, &proxy).await;
+        let res2 = crate::cache_eviction::compute_protected_blobs(
+            &injected,
+            |repo| matching_eviction_policies(&rules, repo),
+            &proxy,
+        )
+        .await;
         assert!(
             res2.is_ok(),
             "Second call after clearance must succeed, got {res2:?}"
         );
         let protected = res2.unwrap();
         assert!(
-            protected.contains(blob_digest.hex()),
+            protected.contains(&blob_digest),
             "Blob must be protected on retry"
         );
     }
@@ -2324,7 +2232,12 @@ mod tests {
             )))
         });
 
-        let result = compute_protected_blobs(&injected, &rules, &proxy).await;
+        let result = crate::cache_eviction::compute_protected_blobs(
+            &injected,
+            |repo| matching_eviction_policies(&rules, repo),
+            &proxy,
+        )
+        .await;
         assert!(
             result.is_ok(),
             "Retained limitation: resolve_tag error suppression must result in Ok"

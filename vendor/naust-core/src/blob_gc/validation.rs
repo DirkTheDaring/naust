@@ -1,5 +1,5 @@
 use super::policy::PolicyContext;
-use crate::blob_ref_index::BlobRefIndex;
+use crate::ref_index_port::RefIndexPort;
 use crate::manifest_lifecycle::LifecycleJournalRecord;
 use crate::registry::digest::Digest;
 use crate::storage;
@@ -100,7 +100,7 @@ pub enum PreDeleteValidation {
 /// - Fails closed if any repository lifecycle journal is unreadable or malformed.
 pub(crate) async fn revalidate_candidate_before_delete(
     storage: &Arc<dyn storage::GcServiceStoragePort>,
-    idx: &BlobRefIndex,
+    idx: &dyn RefIndexPort,
     candidate: &storage::GcBlobCandidate,
     now: SystemTime,
     policy_ctx: &mut PolicyContext,
@@ -200,7 +200,7 @@ pub enum GcCandidateDeletionOutcome {
 /// - Classifies the final deletion outcome into structured types.
 pub(crate) async fn execute_guarded_gc_deletion(
     storage: &Arc<dyn storage::GcServiceStoragePort>,
-    idx: &BlobRefIndex,
+    idx: &dyn RefIndexPort,
     candidate: &storage::GcBlobCandidate,
     now: SystemTime,
     policy_ctx: &mut PolicyContext,

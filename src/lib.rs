@@ -9,6 +9,8 @@ pub mod auth;
 pub use naust_core::blob_delete_safety;
 pub use naust_core::blob_gc;
 pub use naust_core::blob_ref_index;
+pub use naust_core::ref_index_port;
+pub use naust_core::RefIndexPort;
 pub use naust_core::cache_eviction;
 pub mod cli;
 pub mod config;

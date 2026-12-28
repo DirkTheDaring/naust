@@ -8,6 +8,7 @@ use crate::application::{
     ManifestReadService, ProxyTarget, ReferrersQueryService, TagQueryService,
 };
 use crate::blob_ref_index::BlobRefIndex;
+use crate::ref_index_port::RefIndexPort;
 use crate::config::{Config, StorageBackend};
 use crate::consistency::ConsistencyCoordinator;
 use crate::gc_service::GcService;
@@ -96,7 +97,7 @@ pub(crate) struct ApplicationServices {
 pub(crate) fn assemble_application_services(
     config: &Config,
     storage_wiring: &StorageWiring,
-    ref_index: Option<Arc<BlobRefIndex>>,
+    ref_index: Option<Arc<dyn RefIndexPort>>,
     consistency: &ConsistencyCoordinator,
     buffered_body_sem: Option<Arc<Semaphore>>,
 ) -> ApplicationServices {
@@ -162,7 +163,7 @@ pub(crate) fn assemble_application_services(
 #[derive(Clone)]
 pub(crate) struct ServerRuntime {
     app_state: AppState,
-    ref_index: Option<Arc<BlobRefIndex>>,
+    ref_index: Option<Arc<dyn RefIndexPort>>,
     mutation_authority: Arc<tokio::sync::Mutex<Option<RuntimeMutationAuthority>>>,
 }
 
@@ -414,7 +415,7 @@ where
         .await);
     }
 
-    let ref_index: Option<Arc<BlobRefIndex>> = if config.ref_index.enabled {
+    let ref_index: Option<Arc<dyn RefIndexPort>> = if config.ref_index.enabled {
         match BlobRefIndex::open(config.ref_index.path.clone()) {
             Ok(idx) => {
                 if let Err(err) = idx
@@ -434,7 +435,7 @@ where
                     )
                     .await);
                 }
-                Some(Arc::new(idx))
+                Some(Arc::new(idx) as Arc<dyn RefIndexPort>)
             }
             Err(err) => {
                 return Err(unwind_and_fail(
@@ -693,7 +694,7 @@ where
 pub(crate) fn build_test_app_state(
     cfg: Arc<Config>,
     storage_wiring: StorageWiring,
-    ref_index: Option<Arc<BlobRefIndex>>,
+    ref_index: Option<Arc<dyn RefIndexPort>>,
     proxy: Option<Arc<crate::proxy::Proxy>>,
     proxy_cache: Option<Arc<dyn crate::storage::ports::ProxyStoragePort>>,
     gc_service: Option<Arc<GcService>>,

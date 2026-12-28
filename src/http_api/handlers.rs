@@ -51,37 +51,7 @@ pub async fn ping(State(state): State<AppState>, req_headers: HeaderMap) -> Resp
     }
 
     if state.config.auth_configured() && !is_valid_auth {
-        let mut resp: Response = StatusCode::UNAUTHORIZED.into_response();
-
-        let realm = state
-            .config
-            .public_url
-            .as_deref()
-            .unwrap_or("http://127.0.0.1:5000")
-            .trim_end_matches('/');
-        let bearer = format!(
-            "Bearer realm=\"{realm}/token\",service=\"{}\"",
-            state.config.token_service
-        );
-        if (state.config.auth_strategy == crate::config::AuthStrategy::Token
-            || state.config.auth_strategy == crate::config::AuthStrategy::Both)
-            && let Ok(v) = http::HeaderValue::from_str(&bearer)
-        {
-            resp.headers_mut().append(http::header::WWW_AUTHENTICATE, v);
-        }
-        if state.config.auth_strategy == crate::config::AuthStrategy::Basic
-            || state.config.auth_strategy == crate::config::AuthStrategy::Both
-        {
-            resp.headers_mut().append(
-                http::header::WWW_AUTHENTICATE,
-                http::HeaderValue::from_static("Basic realm=\"registry\""),
-            );
-        }
-        resp.headers_mut().insert(
-            http::header::HeaderName::from_static("docker-distribution-api-version"),
-            http::HeaderValue::from_static("registry/2.0"),
-        );
-        return resp;
+        return crate::auth::unauthorized_ping_challenge(&state);
     }
 
     let mut headers = HeaderMap::new();

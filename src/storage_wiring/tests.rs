@@ -802,9 +802,18 @@ async fn test_tag_listing_budget_failures_reach_actual_callers() {
     };
     let proxy = crate::proxy::Proxy::new(&proxy_cfg).unwrap().unwrap();
 
-    let sup_result =
-        crate::supervisor::compute_protected_blobs(wiring.proxy_storage().as_ref(), &rules, &proxy)
-            .await;
+    let sup_result = crate::cache_eviction::compute_protected_blobs(
+        wiring.proxy_storage().as_ref(),
+        |repo| {
+            rules
+                .iter()
+                .filter(|r| r.match_pattern.matches(repo))
+                .map(|r| r.eviction_policy.clone())
+                .collect()
+        },
+        &proxy,
+    )
+    .await;
     let _protected =
         sup_result.expect("compute_protected_blobs succeeds under unbounded streaming");
 

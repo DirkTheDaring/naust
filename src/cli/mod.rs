@@ -154,14 +154,31 @@ impl RefIndexCommand {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum CliBlobGcPolicy {
+    /// Consider a blob "in use" only if reachable from any tag root.
+    TagRooted,
+    /// Consider a blob "in use" if reachable from any stored manifest (tagged or untagged).
+    ManifestRooted,
+}
+
+impl From<CliBlobGcPolicy> for crate::blob_gc::BlobGcPolicy {
+    fn from(value: CliBlobGcPolicy) -> Self {
+        match value {
+            CliBlobGcPolicy::TagRooted => Self::TagRooted,
+            CliBlobGcPolicy::ManifestRooted => Self::ManifestRooted,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum BlobGcCommand {
     /// Print what would be quarantined (dry-run).
     #[command(name = "plan")]
     Plan {
         /// Reference policy to decide whether a blob is considered in use.
-        #[arg(long, value_enum, default_value_t = crate::blob_gc::BlobGcPolicy::ManifestRooted)]
-        policy: crate::blob_gc::BlobGcPolicy,
+        #[arg(long, value_enum, default_value_t = CliBlobGcPolicy::ManifestRooted)]
+        policy: CliBlobGcPolicy,
 
         /// Only consider blobs older than this age.
         #[arg(long, default_value_t = 7 * 24 * 3600)]
@@ -175,8 +192,8 @@ pub enum BlobGcCommand {
     /// Move eligible blobs into quarantine (reversible).
     #[command(name = "quarantine")]
     Quarantine {
-        #[arg(long, value_enum, default_value_t = crate::blob_gc::BlobGcPolicy::ManifestRooted)]
-        policy: crate::blob_gc::BlobGcPolicy,
+        #[arg(long, value_enum, default_value_t = CliBlobGcPolicy::ManifestRooted)]
+        policy: CliBlobGcPolicy,
 
         #[arg(long, default_value_t = 7 * 24 * 3600)]
         min_age_secs: u64,
@@ -197,8 +214,8 @@ pub enum BlobGcCommand {
     /// Permanently delete blobs from quarantine after a delay (re-checks reachability).
     #[command(name = "delete")]
     Delete {
-        #[arg(long, value_enum, default_value_t = crate::blob_gc::BlobGcPolicy::ManifestRooted)]
-        policy: crate::blob_gc::BlobGcPolicy,
+        #[arg(long, value_enum, default_value_t = CliBlobGcPolicy::ManifestRooted)]
+        policy: CliBlobGcPolicy,
 
         /// A quarantined blob must be at least this old before it can be deleted.
         #[arg(long, default_value_t = 24 * 3600)]
@@ -398,7 +415,7 @@ pub async fn execute_cli(cli: Cli) -> Result<(), CliError> {
                     min_age_secs,
                     max_per_run,
                 } => runtime
-                    .blob_gc_plan(policy, min_age_secs, max_per_run)
+                    .blob_gc_plan(policy.into(), min_age_secs, max_per_run)
                     .await
                     .map(|stats| {
                         println!(
@@ -416,7 +433,7 @@ pub async fn execute_cli(cli: Cli) -> Result<(), CliError> {
                     force_gc,
                     ..
                 } => runtime
-                    .blob_gc_quarantine(policy, min_age_secs, max_per_run, force_gc)
+                    .blob_gc_quarantine(policy.into(), min_age_secs, max_per_run, force_gc)
                     .await
                     .map(|stats| {
                         println!(
@@ -434,7 +451,7 @@ pub async fn execute_cli(cli: Cli) -> Result<(), CliError> {
                     force_gc,
                     ..
                 } => runtime
-                    .blob_gc_delete(policy, quarantine_delay_secs, max_per_run, force_gc)
+                    .blob_gc_delete(policy.into(), quarantine_delay_secs, max_per_run, force_gc)
                     .await
                     .map(|stats| {
                         println!(

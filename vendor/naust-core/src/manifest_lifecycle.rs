@@ -6,7 +6,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 
-use crate::blob_ref_index::BlobRefIndex;
+use crate::ref_index_port::RefIndexPort;
 use crate::manifest_refs::parse_manifest_refs;
 use crate::registry::canonical_name::CanonicalRepoName;
 use crate::registry::digest::Digest;
@@ -345,14 +345,14 @@ impl Drop for RepoCoordinationGuard {
 #[derive(Clone)]
 pub struct ManifestLifecycleService {
     storage: Arc<dyn crate::storage::ManifestLifecycleStoragePort>,
-    ref_index: Option<Arc<BlobRefIndex>>,
+    ref_index: Option<Arc<dyn RefIndexPort>>,
     consistency: crate::consistency::ConsistencyCoordinator,
 }
 
 impl ManifestLifecycleService {
     pub fn new(
         storage: Arc<dyn crate::storage::ManifestLifecycleStoragePort>,
-        ref_index: Option<Arc<BlobRefIndex>>,
+        ref_index: Option<Arc<dyn RefIndexPort>>,
         consistency: crate::consistency::ConsistencyCoordinator,
     ) -> Self {
         Self {
@@ -1772,6 +1772,7 @@ impl ManifestLifecycleService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blob_ref_index::BlobRefIndex;
     use crate::consistency::ConsistencyCoordinator;
     use crate::registry::digest::Digest;
     use crate::storage::fs::FsStorage;

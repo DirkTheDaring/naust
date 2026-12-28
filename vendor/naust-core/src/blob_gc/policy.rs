@@ -1,4 +1,4 @@
-use crate::blob_ref_index::BlobRefIndex;
+use crate::ref_index_port::RefIndexPort;
 use crate::manifest_refs::{ManifestParseError, parse_manifest_refs};
 use crate::registry::digest::Digest;
 use crate::storage;
@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlobGcPolicy {
     /// Consider a blob "in use" only if reachable from any tag root.
     TagRooted,
@@ -111,19 +111,17 @@ pub enum GcPolicyError {
 
 pub struct PolicyContext {
     pub(crate) policy: BlobGcPolicy,
-    pub(crate) idx: Arc<BlobRefIndex>,
+    pub(crate) idx: Arc<dyn RefIndexPort>,
     pub(crate) manifest_protected: Option<HashSet<String>>,
 }
 
 impl PolicyContext {
     pub async fn build(
         storage: &(impl storage::GcServiceStoragePort + ?Sized),
-        idx: &BlobRefIndex,
+        idx: Arc<dyn RefIndexPort>,
         policy: BlobGcPolicy,
     ) -> Result<Self, GcPolicyError> {
         idx.check_health()?;
-
-        let idx = Arc::new(idx.clone());
 
         let manifest_protected = match policy {
             BlobGcPolicy::TagRooted => None,
@@ -972,7 +970,7 @@ mod tests {
 
         // 1. ManifestRooted policy MUST fail closed when manifest discovery fails
         let res_manifest_rooted =
-            PolicyContext::build(storage.as_ref(), &idx, BlobGcPolicy::ManifestRooted).await;
+            PolicyContext::build(storage.as_ref(), idx.clone(), BlobGcPolicy::ManifestRooted).await;
         let err = match res_manifest_rooted {
             Err(e) => e,
             Ok(_) => panic!("manifest rooted build should have failed"),
@@ -984,7 +982,7 @@ mod tests {
 
         // 2. TagRooted policy does not build manifest protected set, so it succeeds
         assert!(
-            PolicyContext::build(storage.as_ref(), &idx, BlobGcPolicy::TagRooted)
+            PolicyContext::build(storage.as_ref(), idx.clone(), BlobGcPolicy::TagRooted)
                 .await
                 .is_ok()
         );
