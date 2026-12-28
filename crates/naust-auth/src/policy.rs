@@ -778,3 +778,47 @@ pub fn service_param_is_valid(param: Option<&str>, configured: &str) -> bool {
         Some(p) => p == configured,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn longest_prefix_visibility_precedence_and_fail_closed_tie() {
+        let privs = vec!["acme".to_string()];
+        let pubs = vec!["acme/public".to_string()];
+
+        // Nested public override beats shorter private prefix
+        assert_eq!(
+            AuthConfig::repo_visibility_with_prefixes(true, &privs, &pubs, "acme/app"),
+            (true, VisibilitySource::ExplicitPrivate)
+        );
+        assert_eq!(
+            AuthConfig::repo_visibility_with_prefixes(true, &privs, &pubs, "acme/public/tool"),
+            (false, VisibilitySource::ExplicitPublic)
+        );
+        assert_eq!(
+            AuthConfig::repo_visibility_with_prefixes(true, &privs, &pubs, "other/app"),
+            (false, VisibilitySource::Inherited)
+        );
+
+        // Equal-length conflict fails closed to private
+        let tie_priv = vec!["acme".to_string()];
+        let tie_pub = vec!["acme".to_string()];
+        assert_eq!(
+            AuthConfig::repo_visibility_with_prefixes(true, &tie_priv, &tie_pub, "acme/app"),
+            (true, VisibilitySource::ExplicitPrivate)
+        );
+
+        // Global anonymous_pull = false with explicit public prefix
+        let oss_pub = vec!["oss".to_string()];
+        assert_eq!(
+            AuthConfig::repo_visibility_with_prefixes(false, &[], &oss_pub, "oss/image"),
+            (false, VisibilitySource::ExplicitPublic)
+        );
+        assert_eq!(
+            AuthConfig::repo_visibility_with_prefixes(false, &[], &oss_pub, "team/image"),
+            (true, VisibilitySource::Inherited)
+        );
+    }
+}

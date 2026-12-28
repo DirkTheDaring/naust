@@ -899,4 +899,103 @@ root = "{}"
         assert!(snap.users.accounts.iter().any(|u| u.name == "alice"));
         assert!(snap.robots.accounts.iter().any(|r| r.name == "ci-bot"));
     }
+
+    #[test]
+    fn corrupt_managed_auth_toml_fails_closed_on_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("auth.managed.toml");
+        std::fs::write(&state_path, "this is not valid toml [[[[").unwrap();
+
+        let cfg = crate::config::Config::from_env().unwrap();
+        let auth_live = Arc::new(std::sync::RwLock::new(Arc::new(
+            naust_auth::AuthConfig::from(&cfg),
+        )));
+        let metrics = Arc::new(crate::app_state::AuthMetrics::default());
+
+        let err = crate::auth_admin::ManagedAuthService::open_or_seed(
+            state_path,
+            auth_live,
+            metrics,
+        )
+        .err()
+        .expect("corrupt auth.managed.toml must fail closed on startup");
+        assert!(err.contains("corrupt") && err.contains(".prev"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn revocation_persists_across_simulated_restart() {
+        let (app, state, state_path, _dir) = setup_managed_app();
+        let (st, tok_body) =
+            mint_token(&app, "dietmar", "admin-pass-123", &["registry:admin:*"]).await;
+        assert_eq!(st, StatusCode::OK);
+        let admin_tok = tok_body["token"].as_str().unwrap().to_string();
+
+        // Create user bob, mint a token with iat in the past, then delete bob
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/_admin/users")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"name":"bob","password":"bob-password-123","enabled":true,"groups":[],"grants":[]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let old_claims = crate::security::TokenClaims {
+            iss: Some("naust".to_string()),
+            aud: Some("naust".to_string()),
+            sub: Some("user:bob".to_string()),
+            iat: Some(now.saturating_sub(10)),
+            kid: None,
+            exp: now + 600,
+            jti: None,
+            scopes: vec![],
+        };
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/_admin/users/bob")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+        // Simulate restart: open a brand-new ManagedAuthService from the same auth.managed.toml
+        let fresh_live = Arc::new(std::sync::RwLock::new(Arc::new(
+            naust_auth::AuthConfig::from(state.config.as_ref()),
+        )));
+        let _restarted = crate::auth_admin::ManagedAuthService::open_or_seed(
+            state_path,
+            fresh_live.clone(),
+            Arc::new(crate::app_state::AuthMetrics::default()),
+        )
+        .expect("reopen managed auth after restart");
+
+        let reloaded_auth = fresh_live.read().unwrap().clone();
+        assert!(
+            reloaded_auth.revoked_before.contains_key("user:bob"),
+            "revoked_before must be persisted in auth.managed.toml"
+        );
+        assert!(
+            reloaded_auth.is_token_subject_revoked(&old_claims),
+            "deleted user's prior token must remain revoked after restart"
+        );
+    }
 }
