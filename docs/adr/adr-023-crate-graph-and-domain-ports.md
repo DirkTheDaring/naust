@@ -3,7 +3,7 @@
 * **Status:** Accepted
 * **Date:** 2026-12-28
 * **Authors:** Senior Software Architect
-* **Scope:** Multi-crate dependency graph (`naust-types`, `naust-storage-*`, `naust-auth`, `naust-core`, `naust`), `vendor/` path-dependency topology, `RefIndexPort`, `ManifestRefLookup`, removal of `clap` from `naust-core`, and reconciliation of ADR-010 / ADR-011 / ADR-019 drifts
+* **Scope:** Multi-crate Cargo workspace (`crates/naust-{types,storage-core,storage-fs,storage-s3,auth,core}` + root `naust`), `[workspace.dependencies]`, `RefIndexPort`, `ManifestRefLookup`, removal of `clap` from `naust-core`, and reconciliation of ADR-010 / ADR-011 / ADR-019 drifts
 * **Amends:** [ADR-010](adr-010-naust-core-crate-boundary.md) (§2.1, §2.5), [ADR-011](adr-011-service-census-and-server-decomposition.md) (§4 residues 1 & 2), [ADR-019](adr-019-naust-auth-crate-boundary.md) (§2.1)
 
 ---
@@ -12,7 +12,7 @@
 
 Since ADR-010, ADR-011, and ADR-019 were accepted, the codebase evolved in ways that made the architecture cleaner but left three documented statements out of date:
 
-1. **Undocumented `naust-types` crate & `vendor/` topology:** ADR-019 §2.1 stated that `naust-auth` depends on `naust-core` for `CanonicalRepoName`, and ADR-010 §2.1 described a Cargo workspace under `crates/`. In reality, pure OCI domain value types were extracted into `vendor/naust-types`, breaking the `naust-auth -> naust-core` edge, and all internal crates live under `vendor/` as path dependencies (root `Cargo.toml` is not a Cargo `[workspace]`).
+1. **Undocumented `naust-types` crate & fragmented multi-repo/vendoring topology:** ADR-019 §2.1 stated that `naust-auth` depends on `naust-core` for `CanonicalRepoName`. Pure OCI domain value types were extracted into `naust-types`, breaking the `naust-auth -> naust-core` edge, and maintaining 6 separate sibling repositories mirrored into `vendor/` with 6 `Cargo.lock` files added maintenance friction with no external consumers.
 2. **Concrete `sled` and `clap` leakage inside `naust-core`:** ADR-010 §2.5 accepted concrete `BlobRefIndex` (`sled`) across domain engines and `upload_coordinator` matched directly on `sled::Error` variants. In addition, `BlobGcPolicy` derived `clap::ValueEnum`, leaking the CLI framework into `naust-core`.
 3. **Split-brain proxy eviction policy & server-layer god modules:** `EvictionPolicy` lived in `naust-core::policy` while its evaluation (`compute_protected_blobs`, `pick_latest_semver_tag`) lived in `src/supervisor.rs` with stringly-typed `Result<HashSet<String>, String>`. Meanwhile, `src/http_api/uploads.rs` and `src/http_api/handlers.rs` retained inline auth verification and `WWW-Authenticate` construction (ADR-011 §4 residue 2).
 
@@ -33,11 +33,11 @@ naust-core                -> naust-types, naust-storage-{core,fs,s3}  (domain en
 naust (binary + lib)      -> naust-core, naust-auth, naust-types, naust-storage-*, acmecert-core, axum, clap, reqwest
 ```
 
-All internal crates live under `vendor/` with explicit path dependencies from root `Cargo.toml`.
+All internal `naust-*` crates are members of a single root Cargo `[workspace]` under `crates/naust-*`, sharing `[workspace.dependencies]` and a single root `Cargo.lock` (while root `naust` stays at the repository root so Dockerfile and packaging paths remain stable). Only the external `acmecert-core` dependency remains under `vendor/acmecert`.
 
 ### 2.2 `RefIndexPort` — Isolating `sled` Behind a Dyn-Compatible Port
 
-* `naust-core` defines `#[async_trait] pub trait RefIndexPort: Send + Sync` in `vendor/naust-core/src/ref_index_port.rs` (all async storage parameters use `&dyn BlobRefIndexStoragePort` for dyn-compatibility).
+* `naust-core` defines `#[async_trait] pub trait RefIndexPort: Send + Sync` in `crates/naust-core/src/ref_index_port.rs` (all async storage parameters use `&dyn BlobRefIndexStoragePort` for dyn-compatibility).
 * `RefIndexError` exposes backend-neutral structured variants (`Io`, `Configuration`, `Internal`, `Corrupt`, `Storage`, `ManifestParse`, `ResourceLimit`, `NotFound`). `From<sled::Error>` is localized to `blob_ref_index.rs`.
 * Domain engines (`blob_gc`, `gc_service`, `repository_membership_ledger`, `upload_coordinator`, `manifest_lifecycle`), application services (`BlobMutationService`, `ManifestMutationService`), `AppState`, and `src/runtime.rs` depend on `RefIndexPort`, never concrete `BlobRefIndex`.
 * `BlobRefIndex::open` remains at composition roots (`src/runtime.rs`, `src/cli/runtime.rs`). An `InMemoryRefIndex` test double is provided under `#[cfg(any(test, feature = "test-mocks"))]`.
@@ -50,7 +50,7 @@ All internal crates live under `vendor/` with explicit path dependencies from ro
 
 ### 2.4 Zero CLI Framework in `naust-core`
 
-* `clap` is removed from `vendor/naust-core/Cargo.toml`. CLI flag enums (`CliBlobGcPolicy`) live in `src/cli/mod.rs` and convert into domain enums via `From`.
+* `clap` is removed from `crates/naust-core/Cargo.toml`. CLI flag enums (`CliBlobGcPolicy`) live in `src/cli/mod.rs` and convert into domain enums via `From`.
 
 ### 2.5 Closure of ADR-011 §4 Residues 1 & 2 and Server Module Decomposition
 

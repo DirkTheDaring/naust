@@ -8,15 +8,15 @@ description = "Pure authentication, token issuance/verification, password hashin
 
 [dependencies]
 argon2 = "0.6"
-base64 = "0.23"
-hmac = "0.13"
-naust-types = { path = "../naust-types" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.11"
+base64.workspace = true
+hmac.workspace = true
+naust-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 subtle = "2"
-thiserror = "2"
-uuid = { version = "1", features = ["v4"] }
+thiserror.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
-tempfile = "3"
+tempfile.workspace = true

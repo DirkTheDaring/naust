@@ -1,12 +1,12 @@
 [package]
 name = "acmecert-core"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
+version = "0.5.0"
+edition = "2021"
+rust-version = "1.75"
 
 description = "Core library for acmecert (ACME DNS-01 provisioning + hooks)"
-license.workspace = true
-publish.workspace = true
+license = "MIT"
+publish = false
 
 [dependencies]
 bytes = "1"

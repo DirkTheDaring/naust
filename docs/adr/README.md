@@ -34,7 +34,7 @@ naust (server + CLI)     -> naust-core, naust-auth,   (Axum HTTP, reqwest proxy,
 
 | ADR | Aspect / Decision | Status |
 |---|---|---|
-| **[023](adr-023-crate-graph-and-domain-ports.md)** | **Start here:** Current crate graph (`naust-types`, `vendor/` layout), `RefIndexPort` (`sled` isolation), `ManifestRefLookup`, removal of `clap` from `naust-core`, and server module splits | **Active** |
+| **[023](adr-023-crate-graph-and-domain-ports.md)** | **Start here:** Unified Cargo workspace (`crates/naust-*`), crate graph (`naust-types`), `RefIndexPort` (`sled` isolation), `ManifestRefLookup`, removal of `clap` from `naust-core`, and server module splits | **Active** |
 | [010](adr-010-naust-core-crate-boundary.md) | `naust-core` crate boundary, `UpstreamFetcher` proxy seam, core-owned policy types, boundary allowlist gate | Active *(§2.1, §2.5 amended by [023](adr-023-crate-graph-and-domain-ports.md))* |
 | [019](adr-019-naust-auth-crate-boundary.md) | `naust-auth` crate boundary: pure Argon2id credentials, HMAC tokens, RBAC, and `AuthConfig` | Active *(§2.1 amended by [023](adr-023-crate-graph-and-domain-ports.md))* |
 

@@ -1,0 +1,53 @@
+[package]
+name = "naust-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/DirkTheDaring/naust"
+description = "Registry-object primitives: blobs, manifests, tags, referrers, uploads, membership, GC, consistency. Transport-, auth-, and config-free (ADR-010)."
+
+# Explicitly unstable (0.x) until a second consumer exists — see ADR-010 §2.6.
+
+[dependencies]
+async-trait.workspace = true
+aws-config.workspace = true
+aws-sdk-s3.workspace = true
+base64.workspace = true
+bytes.workspace = true
+fs2.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+hmac.workspace = true
+libc.workspace = true
+naust-types.workspace = true
+regex.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sled.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "fs", "io-util", "time"] }
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+naust-storage-core.workspace = true
+naust-storage-fs.workspace = true
+naust-storage-s3.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio-stream.workspace = true
+# Enable the dependency's deterministic fault-injection seam for tests ONLY. With the
+# edition-2024 resolver, dev-dependency features are not unified into normal builds, so
+# production `FsStorage` never contains the seam.
+naust-storage-fs = { workspace = true, features = ["fault-injection"] }
+# The deterministic in-memory S3 client mock drives the real S3ObjectStore adapter in
+# registry tag tests without an S3 endpoint. Dev-only; never unified into normal builds.
+naust-storage-s3 = { workspace = true, features = ["mock-client"] }
+
+[features]
+# Expose deterministic test doubles (S3 mock driver, FS test helpers) to
+# downstream crates' TEST builds. Never enable in production dependencies.
+test-mocks = []

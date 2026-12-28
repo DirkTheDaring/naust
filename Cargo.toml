@@ -1,3 +1,55 @@
+[workspace]
+resolver = "3"
+members = [
+    ".",
+    "crates/naust-types",
+    "crates/naust-storage-core",
+    "crates/naust-storage-fs",
+    "crates/naust-storage-s3",
+    "crates/naust-auth",
+    "crates/naust-core",
+]
+exclude = [
+    "vendor/acmecert",
+    "vendor/acmecert/crates/acmecert",
+    "vendor/acmecert/crates/acmecert-core",
+]
+
+[workspace.dependencies]
+# Internal workspace crates
+naust-types = { path = "crates/naust-types" }
+naust-storage-core = { path = "crates/naust-storage-core" }
+naust-storage-fs = { path = "crates/naust-storage-fs" }
+naust-storage-s3 = { path = "crates/naust-storage-s3" }
+naust-auth = { path = "crates/naust-auth" }
+naust-core = { path = "crates/naust-core" }
+
+# Shared external dependencies
+async-trait = "0.1"
+aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "credentials-process", "sso"] }
+aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "http-1x", "rt-tokio", "sigv4a"] }
+base64 = "0.23"
+bytes = "1"
+fs2 = "0.4"
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.13"
+libc = "0.2"
+regex = "1"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+sled = "0.34"
+tempfile = "3"
+thiserror = "2"
+time = { version = "0.3", features = ["formatting"] }
+tokio = { version = "1", default-features = false }
+tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
 [package]
 name = "naust"
 version = "0.9.0"
@@ -7,55 +59,54 @@ license = "MIT"
 repository = "https://github.com/DirkTheDaring/naust"
 
 [dependencies]
-async-trait = "0.1"
-aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "credentials-process", "sso"] }
-aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "http-1x", "rt-tokio", "sigv4a"] }
+async-trait.workspace = true
+aws-config.workspace = true
+aws-sdk-s3.workspace = true
 axum = "0.8"
 axum-server = { version = "0.9", features = ["tls-rustls"] }
-futures-util = "0.3"
-bytes = "1"
-fs2 = "0.4"
+futures-util.workspace = true
+bytes.workspace = true
+fs2.workspace = true
 headers = "0.4"
-hex = "0.4"
+hex.workspace = true
 http = "1"
 ipnet = "2"
-base64 = "0.23"
+base64.workspace = true
 clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "stream", "query"] }
-regex = "1"
+regex.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
-sled = "0.34"
-serde = { version = "1", features = ["derive"] }
+sled.workspace = true
+serde.workspace = true
 serde_ignored = "0.1"
-serde_json = "1"
-sha2 = "0.11"
-libc = "0.2"
-thiserror = "2"
-time = { version = "0.3", features = ["formatting"] }
+serde_json.workspace = true
+sha2.workspace = true
+libc.workspace = true
+thiserror.workspace = true
+time.workspace = true
 toml = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "fs", "io-util", "time"] }
-tokio-util = { version = "0.7", features = ["io", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "fs", "io-util", "time"] }
+tokio-util.workspace = true
 tower = { version = "0.5", features = ["timeout"] }
 tower-http = { version = "0.7", features = ["trace", "limit", "catch-panic"] }
-tracing = "0.1"
+tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
-uuid = { version = "1", features = ["v4"] }
+uuid.workspace = true
 acmecert-core = { path = "vendor/acmecert/crates/acmecert-core" }
-naust-auth = { path = "vendor/naust-auth" }
-naust-core = { path = "vendor/naust-core" }
-naust-types = { path = "vendor/naust-types" }
-naust-storage-core = { path = "vendor/naust-storage-core" }
-naust-storage-fs = { path = "vendor/naust-storage-fs" }
-naust-storage-s3 = { path = "vendor/naust-storage-s3" }
+naust-auth.workspace = true
+naust-core.workspace = true
+naust-types.workspace = true
+naust-storage-core.workspace = true
+naust-storage-fs.workspace = true
+naust-storage-s3.workspace = true
 x509-parser = "0.18.1"
 
 [dev-dependencies]
-naust-core = { path = "vendor/naust-core", features = ["test-mocks"] }
-naust-storage-s3 = { path = "vendor/naust-storage-s3", features = ["mock-client"] }
-naust-storage-fs = { path = "vendor/naust-storage-fs", features = ["fault-injection"] }
-tempfile = "3"
+naust-core = { workspace = true, features = ["test-mocks"] }
+naust-storage-s3 = { workspace = true, features = ["mock-client"] }
+naust-storage-fs = { workspace = true, features = ["fault-injection"] }
+tempfile.workspace = true
 http-body-util = "0.1"
-tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-stream.workspace = true
 rcgen = "0.14.10"
-
