@@ -30,6 +30,7 @@ pub use naust_core::manifest_refs;
 pub use naust_core::membership_migration;
 pub use naust_core::policy;
 pub mod proxy;
+pub mod project_admin;
 pub mod proxy_admin;
 pub use naust_auth::rbac;
 pub use naust_core::registry;

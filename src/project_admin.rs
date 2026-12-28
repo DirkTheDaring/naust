@@ -1,0 +1,936 @@
+//! Server-side managed projects & configurable namespace policies backed by an atomic,
+//! human-readable TOML file (`projects.managed.toml`).
+//!
+//! Mirrors [`crate::auth_admin::ManagedAuthService`] and
+//! [`crate::proxy_admin::ManagedProxyService`] (ADR-011, ADR-025):
+//! - `crates/naust-core` and `crates/naust-auth` remain 100% pure (zero TOML/HTTP I/O).
+//! - Live project & policy state is held in `Arc<RwLock<Arc<ProjectLiveState>>>` so push
+//!   guards, `/_meta/orgs`, `/_meta/whoami`, and proxy collision checks observe mutations
+//!   immediately without restart.
+//! - Visibility (`public_pull` / `visibility_source`) is NEVER duplicated here: it is
+//!   computed dynamically from `auth_snapshot()`, keeping `auth.managed.toml` / `auth_live`
+//!   as the single source of truth.
+
+use crate::auth_admin::{AuthAdminError, ManagedAuthService, SetVisibilityInput};
+use crate::http_api::handlers::format_rfc3339;
+use crate::proxy_admin::ProxyLiveState;
+use naust_auth::AuthConfig;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const PROJECTS_SCHEMA_VERSION: u32 = 1;
+const MAX_PROJECT_NAME_LEN: usize = 63;
+const MAX_DESCRIPTION_LEN: usize = 512;
+const RESERVED_NAMES: &[&str] = &[
+    "_meta", "_admin", "_oci", "v2", "token", "healthz", "readyz", "metrics",
+];
+
+#[derive(Debug, thiserror::Error)]
+pub enum ProjectAdminError {
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("{0}")]
+    Forbidden(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("stale revision: expected ETag \"{expected}\", current revision is \"{current}\"")]
+    PreconditionFailed { expected: String, current: u64 },
+    #[error("internal error: {0}")]
+    Internal(String),
+}
+
+impl From<AuthAdminError> for ProjectAdminError {
+    fn from(err: AuthAdminError) -> Self {
+        match err {
+            AuthAdminError::BadRequest(m) => Self::BadRequest(m),
+            AuthAdminError::NotFound(m) => Self::NotFound(m),
+            AuthAdminError::Conflict(m) => Self::Conflict(m),
+            AuthAdminError::PreconditionFailed { expected, current } => {
+                Self::PreconditionFailed { expected, current }
+            }
+            AuthAdminError::Internal(m) => Self::Internal(m),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectCreationPolicy {
+    #[default]
+    AdminsOnly,
+    Groups,
+    Authenticated,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultProjectVisibility {
+    #[default]
+    Private,
+    Public,
+    Inherit,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_projects() -> usize {
+    1000
+}
+
+fn default_max_projects_per_user() -> usize {
+    20
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamespacePolicies {
+    #[serde(default)]
+    pub project_creation_policy: ProjectCreationPolicy,
+    #[serde(default)]
+    pub project_creation_groups: Vec<String>,
+    #[serde(default)]
+    pub require_explicit_project: bool,
+    #[serde(default)]
+    pub default_project_visibility: DefaultProjectVisibility,
+    #[serde(default = "default_true")]
+    pub allow_root_level_repos: bool,
+    #[serde(default = "default_max_projects")]
+    pub max_projects: usize,
+    #[serde(default = "default_max_projects_per_user")]
+    pub max_projects_per_user: usize,
+}
+
+impl Default for NamespacePolicies {
+    fn default() -> Self {
+        Self {
+            project_creation_policy: ProjectCreationPolicy::AdminsOnly,
+            project_creation_groups: Vec::new(),
+            require_explicit_project: false,
+            default_project_visibility: DefaultProjectVisibility::Private,
+            allow_root_level_repos: true,
+            max_projects: default_max_projects(),
+            max_projects_per_user: default_max_projects_per_user(),
+        }
+    }
+}
+
+/// Live hot-swappable snapshot shared across `/v2/*` push guards, `/_meta/orgs`,
+/// `/_meta/whoami`, and `ManagedProxyService` collision checks.
+#[derive(Clone, Debug, Default)]
+pub struct ProjectLiveState {
+    pub enabled: bool,
+    pub policies: NamespacePolicies,
+    pub projects: HashSet<String>,
+}
+
+impl ProjectLiveState {
+    pub fn contains_project(&self, name: &str) -> bool {
+        self.enabled && self.projects.contains(name)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct StoredProject {
+    name: String,
+    #[serde(default)]
+    description: String,
+    created_by: String,
+    created_at: String,
+    updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ManagedProjectsDocument {
+    #[serde(default = "default_schema_version")]
+    schema_version: u32,
+    #[serde(default = "default_revision")]
+    revision: u64,
+    #[serde(default)]
+    policies: NamespacePolicies,
+    #[serde(default)]
+    projects: Vec<StoredProject>,
+}
+
+fn default_schema_version() -> u32 {
+    PROJECTS_SCHEMA_VERSION
+}
+
+fn default_revision() -> u64 {
+    1
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProjectDto {
+    pub name: String,
+    pub description: String,
+    pub public_pull: bool,
+    pub visibility_source: &'static str,
+    pub repo_count: usize,
+    pub created_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CreateProjectInput {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// `None` = omitted (use `default_project_visibility`),
+    /// `Some(Some(true/false))` = explicit visibility,
+    /// `Some(None)` = explicit JSON `null` (inherit).
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub public_pull: Option<Option<bool>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct UpdateProjectInput {
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub public_pull: Option<Option<bool>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct UpdatePoliciesInput {
+    pub project_creation_policy: ProjectCreationPolicy,
+    #[serde(default)]
+    pub project_creation_groups: Vec<String>,
+    #[serde(default)]
+    pub require_explicit_project: bool,
+    #[serde(default)]
+    pub default_project_visibility: DefaultProjectVisibility,
+    #[serde(default = "default_true")]
+    pub allow_root_level_repos: bool,
+    #[serde(default = "default_max_projects")]
+    pub max_projects: usize,
+    #[serde(default = "default_max_projects_per_user")]
+    pub max_projects_per_user: usize,
+}
+
+pub fn validate_project_name(raw: &str) -> Result<String, ProjectAdminError> {
+    if raw.is_empty() || raw.len() > MAX_PROJECT_NAME_LEN {
+        return Err(ProjectAdminError::BadRequest(format!(
+            "project name must be 1..={MAX_PROJECT_NAME_LEN} lowercase ASCII characters"
+        )));
+    }
+    if raw.contains('/') {
+        return Err(ProjectAdminError::BadRequest(
+            "project name must be a single namespace segment without '/'".to_string(),
+        ));
+    }
+    if raw.contains("..") {
+        return Err(ProjectAdminError::BadRequest(
+            "project name must not contain '..'".to_string(),
+        ));
+    }
+    let bytes = raw.as_bytes();
+    let is_alnum_lower = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    if !is_alnum_lower(bytes[0]) || !is_alnum_lower(bytes[bytes.len() - 1]) {
+        return Err(ProjectAdminError::BadRequest(
+            "project name must start and end with a lowercase ASCII letter or digit".to_string(),
+        ));
+    }
+    if !bytes
+        .iter()
+        .all(|&b| is_alnum_lower(b) || b == b'.' || b == b'_' || b == b'-')
+    {
+        return Err(ProjectAdminError::BadRequest(
+            "project name must contain only lowercase ASCII letters, digits, '.', '_', or '-'"
+                .to_string(),
+        ));
+    }
+    if RESERVED_NAMES.contains(&raw) {
+        return Err(ProjectAdminError::Conflict(format!(
+            "project name '{raw}' is reserved"
+        )));
+    }
+    Ok(raw.to_string())
+}
+
+fn validate_description(raw: &str) -> Result<String, ProjectAdminError> {
+    if raw.chars().count() > MAX_DESCRIPTION_LEN {
+        return Err(ProjectAdminError::BadRequest(format!(
+            "description exceeds maximum length of {MAX_DESCRIPTION_LEN} characters"
+        )));
+    }
+    if raw
+        .chars()
+        .any(|c| (c.is_control() && c != '\n' && c != '\t') || c == '\x7f')
+    {
+        return Err(ProjectAdminError::BadRequest(
+            "description contains disallowed control characters".to_string(),
+        ));
+    }
+    Ok(raw.to_string())
+}
+
+fn now_rfc3339() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_rfc3339(secs)
+}
+
+fn check_if_match(if_match: Option<&str>, current_rev: u64) -> Result<(), ProjectAdminError> {
+    let Some(raw) = if_match else {
+        return Ok(());
+    };
+    let trimmed = raw.trim();
+    if trimmed == "*" {
+        return Ok(());
+    }
+    let unquoted = trimmed
+        .strip_prefix("W/")
+        .unwrap_or(trimmed)
+        .trim()
+        .trim_matches('"');
+    if unquoted != current_rev.to_string() {
+        return Err(ProjectAdminError::PreconditionFailed {
+            expected: unquoted.to_string(),
+            current: current_rev,
+        });
+    }
+    Ok(())
+}
+
+fn validate_document(doc: &ManagedProjectsDocument) -> Result<(), ProjectAdminError> {
+    if doc.schema_version != PROJECTS_SCHEMA_VERSION {
+        return Err(ProjectAdminError::BadRequest(format!(
+            "unsupported projects.managed.toml schema_version {}",
+            doc.schema_version
+        )));
+    }
+    if doc.policies.max_projects == 0 {
+        return Err(ProjectAdminError::BadRequest(
+            "policies.max_projects must be >= 1".to_string(),
+        ));
+    }
+    if doc.policies.max_projects_per_user == 0 {
+        return Err(ProjectAdminError::BadRequest(
+            "policies.max_projects_per_user must be >= 1".to_string(),
+        ));
+    }
+    let mut seen = HashSet::new();
+    for p in &doc.projects {
+        let name = validate_project_name(&p.name)?;
+        validate_description(&p.description)?;
+        if !seen.insert(name.clone()) {
+            return Err(ProjectAdminError::Conflict(format!(
+                "duplicate project '{name}' in projects.managed.toml"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn build_live_state(doc: &ManagedProjectsDocument) -> ProjectLiveState {
+    ProjectLiveState {
+        enabled: true,
+        policies: doc.policies.clone(),
+        projects: doc.projects.iter().map(|p| p.name.clone()).collect(),
+    }
+}
+
+fn write_file_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn write_atomic_toml(path: &Path, doc: &ManagedProjectsDocument) -> Result<(), String> {
+    let serialized = toml::to_string_pretty(doc)
+        .map_err(|e| format!("failed to serialize managed projects TOML: {e}"))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+
+    if path.exists() {
+        let mut prev_name = path.as_os_str().to_os_string();
+        prev_name.push(".prev");
+        let prev_path = PathBuf::from(prev_name);
+        if let Ok(existing) = std::fs::read(path) {
+            let _ = write_file_0600(&prev_path, &existing);
+        }
+    }
+
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(format!(".tmp.{}", std::process::id()));
+    let tmp_path = PathBuf::from(tmp_name);
+
+    write_file_0600(&tmp_path, serialized.as_bytes()).map_err(|e| {
+        format!(
+            "failed to write temp projects state {}: {e}",
+            tmp_path.display()
+        )
+    })?;
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        format!(
+            "failed to atomically rename projects state to {}: {e}",
+            path.display()
+        )
+    })?;
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+fn count_repos_by_project(repos: &[String]) -> HashMap<String, usize> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for repo in repos {
+        if let Some((org, _)) = repo.split_once('/')
+            && !org.is_empty()
+        {
+            *counts.entry(org.to_string()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
+pub struct ManagedProjectService {
+    path: PathBuf,
+    project_live: Arc<RwLock<Arc<ProjectLiveState>>>,
+    state: Mutex<ManagedProjectsDocument>,
+}
+
+impl ManagedProjectService {
+    /// Opens an existing `projects.managed.toml` (failing closed if corrupt) or seeds it
+    /// with a backfill of all top-level namespaces already present in storage.
+    pub fn open_or_seed(
+        path: PathBuf,
+        existing_repos: &[String],
+        project_live: Arc<RwLock<Arc<ProjectLiveState>>>,
+    ) -> Result<Self, String> {
+        let doc = if path.exists() {
+            let raw = std::fs::read_to_string(&path).map_err(|e| {
+                format!(
+                    "failed to read managed projects state {}: {e} (check permissions or restore .prev backup)",
+                    path.display()
+                )
+            })?;
+            let parsed: ManagedProjectsDocument = toml::from_str(&raw).map_err(|e| {
+                format!(
+                    "managed projects state {} is corrupt: {e} (restore from {}.prev or remove to re-seed)",
+                    path.display(),
+                    path.display()
+                )
+            })?;
+            validate_document(&parsed).map_err(|e| e.to_string())?;
+            parsed
+        } else {
+            let now = now_rfc3339();
+            let mut orgs: Vec<String> = count_repos_by_project(existing_repos)
+                .into_keys()
+                .filter(|o| validate_project_name(o).is_ok())
+                .collect();
+            orgs.sort();
+            orgs.dedup();
+            let projects: Vec<StoredProject> = orgs
+                .into_iter()
+                .map(|name| StoredProject {
+                    name,
+                    description: String::new(),
+                    created_by: "system:backfill".to_string(),
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                })
+                .collect();
+            let seeded = ManagedProjectsDocument {
+                schema_version: PROJECTS_SCHEMA_VERSION,
+                revision: 1,
+                policies: NamespacePolicies::default(),
+                projects,
+            };
+            validate_document(&seeded).map_err(|e| e.to_string())?;
+            write_atomic_toml(&path, &seeded)?;
+            tracing::info!(
+                path = %path.display(),
+                backfilled_projects = seeded.projects.len(),
+                "seeded managed projects state from existing storage namespaces"
+            );
+            seeded
+        };
+
+        let live = build_live_state(&doc);
+        if let Ok(mut guard) = project_live.write() {
+            *guard = Arc::new(live);
+        }
+
+        Ok(Self {
+            path,
+            project_live,
+            state: Mutex::new(doc),
+        })
+    }
+
+    /// Re-reads and validates `projects.managed.toml` on Unix `SIGHUP` (fail-closed).
+    pub fn reload_from_disk(&self) -> Result<(), String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "managed projects state lock poisoned".to_string())?;
+        let raw = std::fs::read_to_string(&self.path).map_err(|e| {
+            format!(
+                "failed to read managed projects state {}: {e}",
+                self.path.display()
+            )
+        })?;
+        let doc: ManagedProjectsDocument = toml::from_str(&raw).map_err(|e| {
+            format!(
+                "failed to parse managed projects state {}: {e}",
+                self.path.display()
+            )
+        })?;
+        validate_document(&doc).map_err(|e| e.to_string())?;
+        let live = build_live_state(&doc);
+        if let Ok(mut live_guard) = self.project_live.write() {
+            *live_guard = Arc::new(live);
+        }
+        *guard = doc;
+        Ok(())
+    }
+
+    fn lock_state(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, ManagedProjectsDocument>, ProjectAdminError> {
+        self.state
+            .lock()
+            .map_err(|_| ProjectAdminError::Internal("managed projects state lock poisoned".into()))
+    }
+
+    fn commit_locked(
+        &self,
+        candidate: &mut ManagedProjectsDocument,
+    ) -> Result<u64, ProjectAdminError> {
+        validate_document(candidate)?;
+        candidate.revision = candidate.revision.saturating_add(1);
+        let next_live = build_live_state(candidate);
+        write_atomic_toml(&self.path, candidate).map_err(ProjectAdminError::Internal)?;
+        if let Ok(mut guard) = self.project_live.write() {
+            *guard = Arc::new(next_live);
+        }
+        Ok(candidate.revision)
+    }
+
+    fn stored_to_dto(
+        p: &StoredProject,
+        auth: &AuthConfig,
+        repo_counts: &HashMap<String, usize>,
+    ) -> ProjectDto {
+        let (is_private, source) = auth.repo_visibility(&p.name);
+        ProjectDto {
+            name: p.name.clone(),
+            description: p.description.clone(),
+            public_pull: !is_private,
+            visibility_source: source.as_str(),
+            repo_count: repo_counts.get(&p.name).copied().unwrap_or(0),
+            created_by: p.created_by.clone(),
+            created_at: p.created_at.clone(),
+            updated_at: p.updated_at.clone(),
+        }
+    }
+
+    pub fn get_policies(&self) -> Result<(u64, NamespacePolicies), ProjectAdminError> {
+        let doc = self.lock_state()?;
+        Ok((doc.revision, doc.policies.clone()))
+    }
+
+    pub fn update_policies(
+        &self,
+        actor: &str,
+        input: UpdatePoliciesInput,
+        if_match: Option<&str>,
+        auth: &AuthConfig,
+        auth_management_enabled: bool,
+    ) -> Result<(u64, NamespacePolicies), ProjectAdminError> {
+        if input.project_creation_policy != ProjectCreationPolicy::AdminsOnly
+            && !auth_management_enabled
+        {
+            return Err(ProjectAdminError::Conflict(
+                "non-admin project_creation_policy requires admin_api.auth_management_enabled = true"
+                    .to_string(),
+            ));
+        }
+        if input.max_projects == 0 {
+            return Err(ProjectAdminError::BadRequest(
+                "max_projects must be >= 1".to_string(),
+            ));
+        }
+        if input.max_projects_per_user == 0 {
+            return Err(ProjectAdminError::BadRequest(
+                "max_projects_per_user must be >= 1".to_string(),
+            ));
+        }
+
+        let mut groups: Vec<String> = Vec::new();
+        for g in &input.project_creation_groups {
+            let trimmed = g.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !auth.users.groups.iter().any(|eg| eg.name == trimmed) {
+                return Err(ProjectAdminError::BadRequest(format!(
+                    "unknown group '{trimmed}' in project_creation_groups"
+                )));
+            }
+            if !groups.iter().any(|x| x == trimmed) {
+                groups.push(trimmed.to_string());
+            }
+        }
+        groups.sort();
+
+        let next_policies = NamespacePolicies {
+            project_creation_policy: input.project_creation_policy,
+            project_creation_groups: groups,
+            require_explicit_project: input.require_explicit_project,
+            default_project_visibility: input.default_project_visibility,
+            allow_root_level_repos: input.allow_root_level_repos,
+            max_projects: input.max_projects,
+            max_projects_per_user: input.max_projects_per_user,
+        };
+
+        let mut doc = self.lock_state()?;
+        check_if_match(if_match, doc.revision)?;
+
+        let mut candidate = doc.clone();
+        candidate.policies = next_policies.clone();
+        let rev = self.commit_locked(&mut candidate)?;
+        *doc = candidate;
+
+        tracing::info!(
+            event = "admin_project_policy_mutation",
+            actor,
+            action = "update_policies",
+            revision = rev,
+            require_explicit_project = next_policies.require_explicit_project,
+            allow_root_level_repos = next_policies.allow_root_level_repos,
+            "updated managed namespace policies"
+        );
+        Ok((rev, next_policies))
+    }
+
+    pub fn list_projects(
+        &self,
+        auth: &AuthConfig,
+        existing_repos: &[String],
+    ) -> Result<(u64, Vec<ProjectDto>), ProjectAdminError> {
+        let doc = self.lock_state()?;
+        let counts = count_repos_by_project(existing_repos);
+        let mut out: Vec<ProjectDto> = doc
+            .projects
+            .iter()
+            .map(|p| Self::stored_to_dto(p, auth, &counts))
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok((doc.revision, out))
+    }
+
+    pub fn create_project(
+        &self,
+        actor: &str,
+        is_admin: bool,
+        creator_local_username: Option<&str>,
+        input: CreateProjectInput,
+        if_match: Option<&str>,
+        auth_live: &RwLock<Arc<AuthConfig>>,
+        auth_admin: Option<&ManagedAuthService>,
+        proxy_live: &ProxyLiveState,
+        existing_repos: &[String],
+    ) -> Result<(u64, ProjectDto), ProjectAdminError> {
+        let name = validate_project_name(&input.name)?;
+        let description = validate_description(&input.description)?;
+
+        // Bidirectional collision check against active proxy path_prefix routes.
+        if proxy_live
+            .upstreams
+            .iter()
+            .any(|u| u.path_prefix.as_deref() == Some(name.as_str()))
+        {
+            return Err(ProjectAdminError::Conflict(format!(
+                "project name '{name}' collides with an active proxy path_prefix"
+            )));
+        }
+
+        // Anti-squatting guard: reject if any repo already exists under `<name>/`.
+        let repo_counts = count_repos_by_project(existing_repos);
+        if repo_counts.get(&name).copied().unwrap_or(0) > 0 {
+            return Err(ProjectAdminError::Conflict(format!(
+                "namespace '{name}' already contains existing repositories"
+            )));
+        }
+
+        // Anti-squatting guard for non-admin creators: reject if `<name>` already has an
+        // explicit visibility rule in auth.managed.toml.
+        if !is_admin
+            && let Some(aa) = auth_admin
+            && aa.has_explicit_visibility_override(&name)
+        {
+            return Err(ProjectAdminError::Conflict(format!(
+                "namespace '{name}' already has an explicit visibility rule"
+            )));
+        }
+
+        // Lock projects state, check preconditions, duplicates, and quotas.
+        let mut doc = self.lock_state()?;
+        check_if_match(if_match, doc.revision)?;
+
+        if doc.projects.iter().any(|p| p.name == name) {
+            return Err(ProjectAdminError::Conflict(format!(
+                "project '{name}' already exists"
+            )));
+        }
+        if doc.projects.len() >= doc.policies.max_projects {
+            return Err(ProjectAdminError::Conflict(format!(
+                "global project quota ({}) exceeded",
+                doc.policies.max_projects
+            )));
+        }
+        if !is_admin {
+            let owned_count = doc
+                .projects
+                .iter()
+                .filter(|p| p.created_by == actor)
+                .count();
+            if owned_count >= doc.policies.max_projects_per_user {
+                return Err(ProjectAdminError::Conflict(format!(
+                    "per-user project quota ({}) exceeded",
+                    doc.policies.max_projects_per_user
+                )));
+            }
+        }
+
+        // Resolve desired visibility action. When `public_pull` is omitted and writable
+        // auth management is disabled, gracefully inherit static visibility instead of failing.
+        let desired_visibility: Option<bool> = match input.public_pull {
+            Some(explicit) => explicit, // Some(true) / Some(false) / None (explicit null = inherit)
+            None if auth_admin.is_none() => None,
+            None => match doc.policies.default_project_visibility {
+                DefaultProjectVisibility::Private => Some(false),
+                DefaultProjectVisibility::Public => Some(true),
+                DefaultProjectVisibility::Inherit => None,
+            },
+        };
+
+        let grant_user = if !is_admin {
+            Some(creator_local_username.ok_or_else(|| {
+                ProjectAdminError::Forbidden(
+                    "non-admin project creation requires an enabled local managed user account"
+                        .to_string(),
+                )
+            })?)
+        } else {
+            None
+        };
+
+        if (desired_visibility.is_some() || grant_user.is_some()) && auth_admin.is_none() {
+            return Err(ProjectAdminError::Conflict(
+                "explicit project visibility and non-admin project creation require admin_api.auth_management_enabled = true"
+                    .to_string(),
+            ));
+        }
+
+        // Fail-closed commit order: apply visibility + creator grant in auth.managed.toml FIRST,
+        // then commit projects.managed.toml. Roll back auth state if projects commit fails.
+        let touched_auth = desired_visibility.is_some() || grant_user.is_some();
+        if let Some(aa) = auth_admin
+            && touched_auth
+        {
+            aa.apply_project_creation_auth(actor, &name, desired_visibility, grant_user)?;
+        }
+
+        let now = now_rfc3339();
+        let stored = StoredProject {
+            name: name.clone(),
+            description,
+            created_by: actor.to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+
+        let mut candidate = doc.clone();
+        candidate.projects.push(stored.clone());
+        candidate.projects.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let rev = match self.commit_locked(&mut candidate) {
+            Ok(r) => r,
+            Err(err) => {
+                if let Some(aa) = auth_admin
+                    && touched_auth
+                {
+                    let _ = aa.cleanup_project_auth_state(actor, &name);
+                }
+                return Err(err);
+            }
+        };
+        *doc = candidate;
+
+        let auth = auth_live
+            .read()
+            .map(|g| Arc::clone(&*g))
+            .map_err(|_| ProjectAdminError::Internal("auth_live lock poisoned".into()))?;
+        let dto = Self::stored_to_dto(&stored, &auth, &repo_counts);
+
+        tracing::info!(
+            event = "admin_project_mutation",
+            actor,
+            action = "create_project",
+            target = %name,
+            public_pull = dto.public_pull,
+            revision = rev,
+            "created managed project"
+        );
+        Ok((rev, dto))
+    }
+
+    pub fn update_project(
+        &self,
+        actor: &str,
+        name: &str,
+        input: UpdateProjectInput,
+        if_match: Option<&str>,
+        auth_live: &RwLock<Arc<AuthConfig>>,
+        auth_admin: Option<&ManagedAuthService>,
+        existing_repos: &[String],
+    ) -> Result<(u64, ProjectDto), ProjectAdminError> {
+        let new_desc = match input.description {
+            Some(ref d) => Some(validate_description(d)?),
+            None => None,
+        };
+
+        if input.public_pull.is_some() && auth_admin.is_none() {
+            return Err(ProjectAdminError::Conflict(
+                "updating project visibility requires admin_api.auth_management_enabled = true"
+                    .to_string(),
+            ));
+        }
+
+        // Hold projects lock across validation, visibility mutation, and commit
+        // (consistent lock order project_admin -> auth_admin) to eliminate any TOCTOU
+        // race where auth.managed.toml changes before a 412 Precondition Failed.
+        let mut doc = self.lock_state()?;
+        check_if_match(if_match, doc.revision)?;
+        let mut candidate = doc.clone();
+        let Some(p) = candidate.projects.iter_mut().find(|p| p.name == name) else {
+            return Err(ProjectAdminError::NotFound(format!(
+                "project '{name}' not found"
+            )));
+        };
+
+        if let (Some(vis_opt), Some(aa)) = (input.public_pull, auth_admin) {
+            aa.set_visibility_sync(
+                actor,
+                SetVisibilityInput {
+                    prefix: name.to_string(),
+                    public_pull: vis_opt,
+                },
+                None,
+            )?;
+        }
+
+        if let Some(d) = new_desc {
+            p.description = d;
+        }
+        p.updated_at = now_rfc3339();
+        let updated_stored = p.clone();
+
+        let rev = self.commit_locked(&mut candidate)?;
+        *doc = candidate;
+
+        let auth = auth_live
+            .read()
+            .map(|g| Arc::clone(&*g))
+            .map_err(|_| ProjectAdminError::Internal("auth_live lock poisoned".into()))?;
+        let repo_counts = count_repos_by_project(existing_repos);
+        let dto = Self::stored_to_dto(&updated_stored, &auth, &repo_counts);
+
+        tracing::info!(
+            event = "admin_project_mutation",
+            actor,
+            action = "update_project",
+            target = %name,
+            revision = rev,
+            "updated managed project"
+        );
+        Ok((rev, dto))
+    }
+
+    pub fn delete_project(
+        &self,
+        actor: &str,
+        name: &str,
+        if_match: Option<&str>,
+        auth_admin: Option<&ManagedAuthService>,
+        existing_repos: &[String],
+    ) -> Result<u64, ProjectAdminError> {
+        let repo_counts = count_repos_by_project(existing_repos);
+        let count = repo_counts.get(name).copied().unwrap_or(0);
+        if count > 0 {
+            return Err(ProjectAdminError::Conflict(format!(
+                "cannot delete project '{name}': {count} repository(ies) still exist"
+            )));
+        }
+
+        let mut doc = self.lock_state()?;
+        check_if_match(if_match, doc.revision)?;
+
+        let mut candidate = doc.clone();
+        let Some(idx) = candidate.projects.iter().position(|p| p.name == name) else {
+            return Err(ProjectAdminError::NotFound(format!(
+                "project '{name}' not found"
+            )));
+        };
+        candidate.projects.remove(idx);
+
+        let rev = self.commit_locked(&mut candidate)?;
+        *doc = candidate;
+
+        // Ghost-permission & stale-visibility cleanup in auth.managed.toml.
+        if let Some(aa) = auth_admin
+            && let Err(err) = aa.cleanup_project_auth_state(actor, name)
+        {
+            tracing::warn!(
+                error = %err,
+                project = %name,
+                "failed to clean up auth visibility/grants after deleting empty project"
+            );
+        }
+
+        tracing::info!(
+            event = "admin_project_mutation",
+            actor,
+            action = "delete_project",
+            target = %name,
+            revision = rev,
+            "deleted managed project"
+        );
+        Ok(rev)
+    }
+}

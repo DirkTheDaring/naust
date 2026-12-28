@@ -195,6 +195,71 @@ pub async fn meta_orgs(
         .iter()
         .filter_map(|r| repo_org(r).map(|o| o.to_string()))
         .collect();
+
+    // Merge managed projects (including empty ones) while preventing private project
+    // name enumeration: public projects are visible to all; private empty projects are
+    // visible only to admins or callers holding a grant covering `<project>/`.
+    let project_live = state.project_snapshot();
+    if project_live.enabled && !project_live.projects.is_empty() {
+        let auth = state.auth_snapshot();
+        let caller = crate::auth::inspect_caller(&state, &headers);
+        let caller_is_admin = caller.is_admin;
+        let caller_user = caller
+            .subject
+            .as_deref()
+            .and_then(|s| s.strip_prefix("user:").or(Some(s)))
+            .and_then(|uname| {
+                auth.users
+                    .accounts
+                    .iter()
+                    .find(|u| u.name == uname && u.enabled)
+            });
+
+        for proj in &project_live.projects {
+            if orgs.iter().any(|o| o == proj) {
+                continue;
+            }
+            let (is_private, _) = auth.repo_visibility(proj);
+            if !is_private || caller_is_admin {
+                orgs.push(proj.clone());
+                continue;
+            }
+            let probe = format!("{proj}/probe");
+            // Check direct RBAC grants for authenticated human user (handles catalog-only Bearer tokens used by naust-ui).
+            let user_has_grant = caller_user.is_some_and(|u| {
+                let mut grants = u.grants.clone();
+                for gname in &u.groups {
+                    if let Some(g) = auth.users.groups.iter().find(|eg| eg.name == *gname) {
+                        grants.extend(g.grants.clone());
+                    }
+                }
+                crate::registry::CanonicalRepoName::parse(&probe)
+                    .ok()
+                    .is_some_and(|repo_name| {
+                        grants.iter().any(|g| g.repo_pattern.matches(&repo_name))
+                    })
+            });
+            if user_has_grant
+                || crate::auth::authorize_repo_action(
+                    &state,
+                    &headers,
+                    &probe,
+                    crate::security::RepoAction::Pull,
+                )
+                .is_ok()
+                || crate::auth::authorize_repo_action(
+                    &state,
+                    &headers,
+                    &probe,
+                    crate::security::RepoAction::Push,
+                )
+                .is_ok()
+            {
+                orgs.push(proj.clone());
+            }
+        }
+    }
+
     orgs.sort();
     orgs.dedup();
 
@@ -665,6 +730,8 @@ pub async fn meta_whoami(
         "is_admin": caller.is_admin,
         "auth_management_enabled": state.auth_admin.is_some(),
         "proxy_management_enabled": state.proxy_admin.is_some(),
+        "project_management_enabled": state.project_admin.is_some(),
+        "can_create_project": crate::http_api::admin_projects::can_caller_create_project(&state, &headers),
         "audit_log_enabled": state.audit_log.is_some(),
         "scopes": scopes_json,
     });

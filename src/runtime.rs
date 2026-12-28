@@ -715,6 +715,34 @@ where
     };
 
     let oidc_jwks = Arc::new(crate::oidc::OidcJwksCache::new());
+    let project_live = Arc::new(std::sync::RwLock::new(Arc::new(
+        crate::project_admin::ProjectLiveState::default(),
+    )));
+    let project_admin = if config.admin_api.project_management_enabled {
+        let existing_repos = if config.admin_api.project_state_path.exists() {
+            Vec::new()
+        } else {
+            services
+                .catalog_query_service
+                .list_repositories(None)
+                .await
+                .unwrap_or_default()
+        };
+        let svc = crate::project_admin::ManagedProjectService::open_or_seed(
+            config.admin_api.project_state_path.clone(),
+            &existing_repos,
+            project_live.clone(),
+        )
+        .map_err(|msg| {
+            crate::storage::StorageError::backend(format!(
+                "managed projects state initialization failed: {msg}"
+            ))
+        })?;
+        Some(Arc::new(svc))
+    } else {
+        None
+    };
+
     let (audit_log, audit_log_writer) = if config.audit_log.enabled {
         let (svc, writer) = crate::audit_log::AuditLogService::open(&config.audit_log)
             .map_err(|msg| {
@@ -736,6 +764,8 @@ where
         auth_admin,
         proxy_live,
         proxy_admin,
+        project_live,
+        project_admin,
         audit_log,
         token_svc: Arc::new(crate::token_service::TokenService::new_live(
             auth_live,
@@ -854,6 +884,38 @@ pub(crate) fn build_test_app_state(
     } else {
         None
     };
+    let project_live = Arc::new(std::sync::RwLock::new(Arc::new(
+        crate::project_admin::ProjectLiveState::default(),
+    )));
+    let project_admin = if cfg.admin_api.project_management_enabled {
+        let existing_repos = if cfg.admin_api.project_state_path.exists() {
+            Vec::new()
+        } else {
+            // In sync test helper, inspect fs_root/v2/repositories directly for backfill.
+            let mut found = Vec::new();
+            let repo_base = cfg.fs_root.join("v2").join("repositories");
+            if let Ok(entries) = std::fs::read_dir(&repo_base) {
+                for entry in entries.flatten() {
+                    if entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                        && let Some(org) = entry.file_name().to_str()
+                    {
+                        found.push(format!("{org}/_seed"));
+                    }
+                }
+            }
+            found
+        };
+        Some(Arc::new(
+            crate::project_admin::ManagedProjectService::open_or_seed(
+                cfg.admin_api.project_state_path.clone(),
+                &existing_repos,
+                project_live.clone(),
+            )
+            .expect("managed projects store in test"),
+        ))
+    } else {
+        None
+    };
     let audit_log = if cfg.audit_log.enabled {
         let (svc, writer) = crate::audit_log::AuditLogService::open(&cfg.audit_log)
             .expect("audit log store in test");
@@ -875,6 +937,8 @@ pub(crate) fn build_test_app_state(
         auth_admin,
         proxy_live,
         proxy_admin,
+        project_live,
+        project_admin,
         audit_log,
         token_svc: Arc::new(crate::token_service::TokenService::new_live(
             auth_live,

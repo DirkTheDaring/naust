@@ -645,6 +645,11 @@ pub fn reload_auth_from_config_paths(state: &AppState) -> Result<(), String> {
             {
                 tracing::warn!(error = %err, "managed proxy reload failed on SIGHUP; keeping previous valid proxy state");
             }
+            if let Some(ref managed_projects) = state.project_admin
+                && let Err(err) = managed_projects.reload_from_disk()
+            {
+                tracing::warn!(error = %err, "managed projects reload failed on SIGHUP; keeping previous valid project state");
+            }
             tracing::info!(
                 users = users_count,
                 robots = robots_count,

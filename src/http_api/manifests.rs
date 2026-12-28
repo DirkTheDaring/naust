@@ -251,6 +251,11 @@ pub(crate) async fn manifest_put(
     body: Body,
     audit_ctx: &AuditRequestContext,
 ) -> Response {
+    if let Err(resp) = crate::http_api::admin_projects::enforce_namespace_push_policy(&state, name)
+    {
+        return resp;
+    }
+
     // Limit concurrency so memory usage stays bounded under load.
     let _permit = match state.buffered_body_sem.clone().acquire_owned().await {
         Ok(p) => p,

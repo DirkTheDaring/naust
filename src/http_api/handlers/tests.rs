@@ -25,6 +25,8 @@ fn with_admin_creds(mut cfg: Config) -> Config {
         auth_state_path: PathBuf::new(),
         proxy_management_enabled: false,
         proxy_state_path: PathBuf::new(),
+        project_management_enabled: false,
+        project_state_path: PathBuf::new(),
     };
     cfg
 }
@@ -673,6 +675,8 @@ fn minimal_config_for_token_tests() -> Config {
             auth_state_path: PathBuf::new(),
             proxy_management_enabled: false,
             proxy_state_path: PathBuf::new(),
+            project_management_enabled: false,
+            project_state_path: PathBuf::new(),
         },
         resource_profile: crate::config::ResourceProfile::AiScale,
         memory_budget_bytes: None,

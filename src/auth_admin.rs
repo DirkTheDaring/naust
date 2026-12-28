@@ -1423,6 +1423,15 @@ impl ManagedAuthService {
         input: SetVisibilityInput,
         if_match: Option<&str>,
     ) -> Result<(u64, String, bool, VisibilitySource), AuthAdminError> {
+        self.set_visibility_sync(actor, input, if_match)
+    }
+
+    pub fn set_visibility_sync(
+        &self,
+        actor: &str,
+        input: SetVisibilityInput,
+        if_match: Option<&str>,
+    ) -> Result<(u64, String, bool, VisibilitySource), AuthAdminError> {
         let prefix = normalize_visibility_prefix(&input.prefix)?;
 
         let mut doc = self.lock_state()?;
@@ -1465,5 +1474,170 @@ impl ManagedAuthService {
         );
 
         Ok((rev, prefix, !is_private, source))
+    }
+
+    /// Returns `true` if `prefix` already has an explicit visibility rule (public or private)
+    /// in `auth.managed.toml`. Used by anti-squatting guards on self-service project creation.
+    pub fn has_explicit_visibility_override(&self, raw_prefix: &str) -> bool {
+        let Ok(prefix) = normalize_visibility_prefix(raw_prefix) else {
+            return false;
+        };
+        let Ok(doc) = self.state.lock() else {
+            return false;
+        };
+        doc.private_name_prefixes
+            .iter()
+            .chain(doc.public_name_prefixes.iter())
+            .any(|p| p.trim().trim_matches('/').to_ascii_lowercase() == prefix)
+    }
+
+    /// Returns `true` if `username` exists as an enabled local managed user.
+    pub fn has_enabled_user(&self, username: &str) -> bool {
+        let Ok(doc) = self.state.lock() else {
+            return false;
+        };
+        doc.users
+            .iter()
+            .any(|u| u.name == username && u.enabled)
+    }
+
+    /// Fail-closed atomic helper for project creation: sets optional `<project>` visibility
+    /// and (for non-admin creators) grants `pull`/`push`/`delete` on `<project>/` in a single
+    /// atomic commit BEFORE `projects.managed.toml` is written.
+    pub fn apply_project_creation_auth(
+        &self,
+        actor: &str,
+        project: &str,
+        public_pull: Option<bool>,
+        grant_creator_username: Option<&str>,
+    ) -> Result<(), AuthAdminError> {
+        let prefix = normalize_visibility_prefix(project)?;
+        let mut doc = self.lock_state()?;
+        let mut candidate = doc.clone();
+
+        if let Some(is_public) = public_pull {
+            candidate
+                .private_name_prefixes
+                .retain(|p| p.trim().trim_matches('/').to_ascii_lowercase() != prefix);
+            candidate
+                .public_name_prefixes
+                .retain(|p| p.trim().trim_matches('/').to_ascii_lowercase() != prefix);
+            if is_public {
+                candidate.public_name_prefixes.push(prefix.clone());
+            } else {
+                candidate.private_name_prefixes.push(prefix.clone());
+            }
+            candidate.private_name_prefixes.sort();
+            candidate.public_name_prefixes.sort();
+        }
+
+        if let Some(username) = grant_creator_username {
+            let Some(user) = candidate
+                .users
+                .iter_mut()
+                .find(|u| u.name == username && u.enabled)
+            else {
+                return Err(AuthAdminError::Conflict(format!(
+                    "user '{username}' is not an enabled managed user"
+                )));
+            };
+            let grant_prefix = format!("{prefix}/");
+            let actions = vec![
+                "pull".to_string(),
+                "push".to_string(),
+                "delete".to_string(),
+            ];
+            if let Some(existing) = user
+                .grants
+                .iter_mut()
+                .find(|g| g.repo_prefix == grant_prefix)
+            {
+                existing.actions = actions;
+            } else {
+                user.grants.push(StoredGrant {
+                    repo_prefix: grant_prefix,
+                    actions,
+                });
+            }
+            user.updated_at = now_rfc3339();
+        }
+
+        if public_pull.is_some() || grant_creator_username.is_some() {
+            let rev = self.commit_locked(&mut candidate)?;
+            *doc = candidate;
+            tracing::info!(
+                event = "admin_rbac_mutation",
+                actor,
+                action = "project_creation_auth",
+                target = %prefix,
+                grant_creator = grant_creator_username.unwrap_or(""),
+                revision = rev,
+                "applied visibility/creator grant for new project"
+            );
+        }
+        Ok(())
+    }
+
+    /// Ghost-permission cleanup on empty project deletion (or rollback on failed project commit):
+    /// clears explicit `<project>` visibility override and detaches exact `<project>/` direct
+    /// grants from non-admin users in a single atomic commit.
+    pub fn cleanup_project_auth_state(
+        &self,
+        actor: &str,
+        project: &str,
+    ) -> Result<(), AuthAdminError> {
+        let prefix = normalize_visibility_prefix(project)?;
+        let grant_prefix = format!("{prefix}/");
+        let admin_groups = self.current_admin_groups();
+
+        let mut doc = self.lock_state()?;
+        let mut candidate = doc.clone();
+        let mut changed = false;
+
+        let before_priv = candidate.private_name_prefixes.len();
+        candidate
+            .private_name_prefixes
+            .retain(|p| p.trim().trim_matches('/').to_ascii_lowercase() != prefix);
+        if candidate.private_name_prefixes.len() != before_priv {
+            changed = true;
+        }
+
+        let before_pub = candidate.public_name_prefixes.len();
+        candidate
+            .public_name_prefixes
+            .retain(|p| p.trim().trim_matches('/').to_ascii_lowercase() != prefix);
+        if candidate.public_name_prefixes.len() != before_pub {
+            changed = true;
+        }
+
+        for user in &mut candidate.users {
+            let is_admin_user = user
+                .groups
+                .iter()
+                .any(|g| admin_groups.iter().any(|ag| ag == g));
+            if is_admin_user {
+                continue;
+            }
+            let before_grants = user.grants.len();
+            user.grants.retain(|g| g.repo_prefix != grant_prefix);
+            if user.grants.len() != before_grants {
+                user.updated_at = now_rfc3339();
+                changed = true;
+            }
+        }
+
+        if changed {
+            let rev = self.commit_locked(&mut candidate)?;
+            *doc = candidate;
+            tracing::info!(
+                event = "admin_rbac_mutation",
+                actor,
+                action = "cleanup_project_auth",
+                target = %prefix,
+                revision = rev,
+                "cleaned up visibility and direct non-admin grants for deleted project"
+            );
+        }
+        Ok(())
     }
 }

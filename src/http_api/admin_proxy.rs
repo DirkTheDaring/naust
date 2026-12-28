@@ -197,6 +197,16 @@ pub async fn create_upstream(
         Ok(v) => v,
         Err(r) => return r,
     };
+    if let Some(ref raw_p) = input.path_prefix {
+        let norm = raw_p.trim().trim_matches('/').to_ascii_lowercase();
+        if !norm.is_empty() && state.project_snapshot().contains_project(&norm) {
+            return oci_error(
+                StatusCode::CONFLICT,
+                "CONFLICT",
+                &format!("path_prefix '{norm}' collides with an existing managed project"),
+            );
+        }
+    }
     match svc.create_upstream(&actor, input, if_match_header(&headers)) {
         Ok((rev, upstream)) => {
             record_proxy_audit(
@@ -228,6 +238,16 @@ pub async fn update_upstream(
         Ok(v) => v,
         Err(r) => return r,
     };
+    if let Some(Some(ref raw_p)) = input.path_prefix {
+        let norm = raw_p.trim().trim_matches('/').to_ascii_lowercase();
+        if !norm.is_empty() && state.project_snapshot().contains_project(&norm) {
+            return oci_error(
+                StatusCode::CONFLICT,
+                "CONFLICT",
+                &format!("path_prefix '{norm}' collides with an existing managed project"),
+            );
+        }
+    }
     match svc.update_upstream(&actor, &id, input, if_match_header(&headers)) {
         Ok((rev, upstream)) => {
             record_proxy_audit(

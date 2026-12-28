@@ -70,6 +70,14 @@ pub enum AuditOperation {
     AdminGcQuarantine,
     #[serde(rename = "admin.gc_delete")]
     AdminGcDelete,
+    #[serde(rename = "admin.project_create")]
+    AdminProjectCreate,
+    #[serde(rename = "admin.project_update")]
+    AdminProjectUpdate,
+    #[serde(rename = "admin.project_delete")]
+    AdminProjectDelete,
+    #[serde(rename = "admin.policy_update")]
+    AdminPolicyUpdate,
 }
 
 impl AuditOperation {
@@ -97,6 +105,10 @@ impl AuditOperation {
         Self::AdminGcPlan,
         Self::AdminGcQuarantine,
         Self::AdminGcDelete,
+        Self::AdminProjectCreate,
+        Self::AdminProjectUpdate,
+        Self::AdminProjectDelete,
+        Self::AdminPolicyUpdate,
     ];
 
     pub const fn index(self) -> usize {
@@ -128,6 +140,10 @@ impl AuditOperation {
             Self::AdminGcPlan => "admin.gc_plan",
             Self::AdminGcQuarantine => "admin.gc_quarantine",
             Self::AdminGcDelete => "admin.gc_delete",
+            Self::AdminProjectCreate => "admin.project_create",
+            Self::AdminProjectUpdate => "admin.project_update",
+            Self::AdminProjectDelete => "admin.project_delete",
+            Self::AdminPolicyUpdate => "admin.policy_update",
         }
     }
 

@@ -76,6 +76,8 @@ Authorization: Bearer <naust-token>
   "is_admin": true,
   "auth_management_enabled": true,
   "proxy_management_enabled": true,
+  "project_management_enabled": true,
+  "can_create_project": true,
   "audit_log_enabled": true,
   "scopes": [
     { "type": "registry", "name": "admin", "actions": ["*"] },
@@ -93,6 +95,8 @@ Authorization: Bearer <naust-token>
 - `is_admin`: `true` when the presented credential holds `registry:admin:*` (Bearer), belongs to an enabled admin user (Basic), or matches `[admin_api]` credentials.
 - `auth_management_enabled`: `true` when `[admin_api] auth_management_enabled = true` is enabled on Naust (use this to show editable RBAC tabs vs. a read-only TOML mode badge).
 - `proxy_management_enabled`: `true` when `[admin_api] proxy_management_enabled = true` is enabled on Naust (use this to show editable Proxy Cache tabs).
+- `project_management_enabled`: `true` when `[admin_api] project_management_enabled = true` is enabled on Naust (explicit projects & namespace policies).
+- `can_create_project`: `true` when the caller is currently permitted to call `POST /_meta/projects` under `project_creation_policy`.
 - `audit_log_enabled`: `true` when `[audit_log] enabled = true` is enabled on Naust (use this to show global and per-project Activity / Audit Log views).
 - If unauthenticated: `authenticated: false`, `subject: null`, `auth_method: "anonymous"`, `is_admin: false`, `scopes: []`.
 
@@ -437,6 +441,7 @@ Common status codes:
 | **Test Upstream Connection** | `POST /_admin/proxy/upstreams/test` |
 | **Proxy Policy Overrides & Purge** | `GET /_admin/proxy/repos` · `PUT /_admin/proxy/repos` · `POST /_admin/proxy/upstreams/{id}/purge` |
 | **Activity / Audit Log (Global & Project)** | `GET /_admin/audit?n=25[&before_id=...][&org=...][&op=...][&repo=...][&actor=...][&q=...][&from=...&to=...]` |
+| **Managed Projects & Policies** | `GET /_admin/projects?n=25&q=...` · `POST /_meta/projects` · `PATCH /_admin/projects/{name}` · `DELETE /_admin/projects/{name}` · `GET /_admin/policies` · `PUT /_admin/policies` |
 
 ---
 
@@ -482,7 +487,42 @@ Enabled via `[audit_log] enabled = true` (check `"audit_log_enabled"` in `GET /_
   `Link: </_admin/audit?n=25&before_id=1018&org=acme&op=pull>; rel="next"` (preserves all active filter params).
 - **Captured operations:**
   - Artifact (`category: "artifact"`): `pull` (`GET` `200 OK` only — excludes `HEAD` and `304`), `push` (`PUT` `201`), `delete_tag`, `delete_manifest`.
-  - Admin (`category: "admin"`): `admin.user_{create,update,delete}`, `admin.group_{create,update,delete}`, `admin.robot_{create,update,rotate,delete}`, `admin.visibility_update`, `admin.proxy_{create,update,delete,purge,repos_update}`, `admin.gc_{plan,quarantine,delete}`.
+  - Admin (`category: "admin"`): `admin.user_{create,update,delete}`, `admin.group_{create,update,delete}`, `admin.robot_{create,update,rotate,delete}`, `admin.visibility_update`, `admin.proxy_{create,update,delete,purge,repos_update}`, `admin.gc_{plan,quarantine,delete}`, `admin.project_{create,update,delete}`, `admin.policy_update`.
 - **Prometheus metrics (`/metrics`, when enabled):**
   - `naust_audit_events_recorded_total{operation="..."}`
   - `naust_audit_events_dropped_total`
+
+---
+
+## 9. Managed Projects & Namespace Policies (`/_admin/projects`, `/_meta/projects`, `/_admin/policies`)
+
+Enabled via `[admin_api] project_management_enabled = true` (backed by atomic `/var/lib/naust/projects.managed.toml`, seeded on first boot from existing storage namespaces). When disabled, these endpoints return `404 Not Found` (`UNSUPPORTED`).
+
+### 9.1 Namespace Policies (`GET /_admin/policies`, `PUT /_admin/policies`)
+- **Auth:** Admin actor (`authorize_admin_actor`). Supports `ETag` / `If-Match` (`412 Precondition Failed` on stale revision) and `Cache-Control: no-store`.
+- **Payload (`200 OK`):**
+```json
+{
+  "revision": 1,
+  "policies": {
+    "project_creation_policy": "admins_only",
+    "project_creation_groups": [],
+    "require_explicit_project": false,
+    "default_project_visibility": "private",
+    "allow_root_level_repos": true,
+    "max_projects": 1000,
+    "max_projects_per_user": 20
+  }
+}
+```
+- `project_creation_policy`: `"admins_only"` | `"groups"` | `"authenticated"` (`"groups"` and `"authenticated"` require `auth_management_enabled = true`).
+- `require_explicit_project`: when `true`, pushes to `<project>/<repo>` fail with `404 NAME_UNKNOWN` if `<project>` is not registered (even for `*` admins; unauthenticated pushes still get `401`).
+- `allow_root_level_repos`: when `false`, single-segment pushes fail with `400 NAME_INVALID`.
+
+### 9.2 Projects CRUD (`/_admin/projects`, `/_meta/projects`)
+| Method & Path | Auth & Body | Response |
+|---|---|---|
+| `GET /_admin/projects?n=&last=&q=` | Admin-only; paginated (`Link: rel="next"`) | `200 OK` `{ "revision", "projects": [{ "name", "description", "public_pull", "visibility_source", "repo_count", "created_by", "created_at", "updated_at" }] }` |
+| `POST /_meta/projects` | Policy-gated (`can_create_project == true`; robots & repo-scoped tokens rejected `403`); `{ "name", "description", "public_pull": true \| false \| null }` | `201 Created` `{ "revision", "project": { ... } }` (`409` on duplicate, existing repos under `<name>/`, proxy `path_prefix` collision, or quota exceeded). Non-admin creators are automatically granted `pull`/`push`/`delete` on `<name>/`. |
+| `PATCH /_admin/projects/{name}` | Admin-only, `If-Match`; `{ "description", "public_pull": true \| false \| null }` | `200 OK` `{ "revision", "project": { ... } }` |
+| `DELETE /_admin/projects/{name}` | Admin-only, `If-Match` | `204 No Content` (`409` if `repo_count > 0`; clears `<name>` visibility override & exact `<name>/` direct non-admin grants on delete) |

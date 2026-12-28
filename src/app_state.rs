@@ -160,6 +160,10 @@ pub struct AppState {
     pub proxy_live: Arc<std::sync::RwLock<Arc<crate::proxy_admin::ProxyLiveState>>>,
     /// Managed pull-through proxy facade (atomic TOML store, enabled via admin_api.proxy_management_enabled).
     pub proxy_admin: Option<Arc<crate::proxy_admin::ManagedProxyService>>,
+    /// Live-reloadable managed projects & namespace policies snapshot.
+    pub project_live: Arc<std::sync::RwLock<Arc<crate::project_admin::ProjectLiveState>>>,
+    /// Managed projects & policies facade (atomic TOML store, enabled via admin_api.project_management_enabled).
+    pub project_admin: Option<Arc<crate::project_admin::ManagedProjectService>>,
     /// Persistent OCI & admin activity log (redb 5, enabled via audit_log.enabled).
     pub audit_log: Option<Arc<crate::audit_log::AuditLogService>>,
     /// Token issuance facade (R4/KI-26): the /token handler delegates here.
@@ -213,6 +217,13 @@ impl AppState {
             .read()
             .map(|g| Arc::clone(&*g))
             .unwrap_or_else(|_| Arc::new(crate::proxy_admin::ProxyLiveState::default()))
+    }
+
+    pub fn project_snapshot(&self) -> Arc<crate::project_admin::ProjectLiveState> {
+        self.project_live
+            .read()
+            .map(|g| Arc::clone(&*g))
+            .unwrap_or_else(|_| Arc::new(crate::project_admin::ProjectLiveState::default()))
     }
 
     pub fn resolve_proxy_for_request(

@@ -134,6 +134,11 @@ pub(crate) async fn upload_create(
         return resp;
     }
 
+    if let Err(resp) = crate::http_api::admin_projects::enforce_namespace_push_policy(&state, name)
+    {
+        return resp;
+    }
+
     let req_content_len = headers
         .get(http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())

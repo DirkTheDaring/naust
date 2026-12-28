@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod admin_audit;
+pub mod admin_projects;
 pub mod admin_proxy;
 pub mod admin_rbac;
 pub mod auth_token;
