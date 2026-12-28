@@ -135,20 +135,6 @@ struct CachedToken {
 
 pub use crate::manifest_refs::ManifestRefs;
 
-fn same_registrable_domain(a: &str, b: &str) -> bool {
-    let a = a.trim().trim_end_matches('.').to_ascii_lowercase();
-    let b = b.trim().trim_end_matches('.').to_ascii_lowercase();
-    let tail = |s: &str| -> Option<String> {
-        let parts: Vec<&str> = s.split('.').collect();
-        if parts.len() >= 2 {
-            Some(format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]))
-        } else {
-            None
-        }
-    };
-    matches!((tail(&a), tail(&b)), (Some(ta), Some(tb)) if ta == tb)
-}
-
 impl Proxy {
     pub fn new(cfg: &ProxyConfig) -> Result<Option<Self>, ProxyError> {
         if !cfg.enabled {
@@ -252,6 +238,7 @@ impl Proxy {
         username: Option<&str>,
         password: Option<&str>,
         block_private_networks: bool,
+        token_realm_hosts: &[String],
     ) -> UpstreamTestResult {
         let started = std::time::Instant::now();
         let fail = |msg: String, status_code: Option<u16>, reachable: bool| UpstreamTestResult {
@@ -363,18 +350,22 @@ impl Proxy {
                         .query_pairs_mut()
                         .append_pair("service", &challenge.service);
                 }
-                // ADR-024: only send Basic credentials to the same host or a
-                // subdomain sharing the upstream's registrable base domain (e.g.
-                // auth.docker.io for registry-1.docker.io).
+                // ADR-015 / ADR-024: only send Basic credentials to the exact upstream
+                // host, Docker Hub's official `auth.docker.io` realm, or an explicitly
+                // allowlisted `token_realm_hosts` entry (never a naive 2-label suffix match).
                 let has_credentials = matches!(
                     (username, password),
                     (Some(u), Some(p)) if !u.trim().is_empty() && !p.trim().is_empty()
                 );
                 let realm_trusted_for_creds = realm_host.eq_ignore_ascii_case(host)
-                    || same_registrable_domain(host, &realm_host);
+                    || (host.eq_ignore_ascii_case("registry-1.docker.io")
+                        && realm_host.eq_ignore_ascii_case("auth.docker.io"))
+                    || token_realm_hosts
+                        .iter()
+                        .any(|h| h.eq_ignore_ascii_case(&realm_host));
                 if has_credentials && !realm_trusted_for_creds {
                     return fail(
-                        "bearer token realm host does not match upstream domain; credentials not sent"
+                        "bearer token realm host is not in trusted token_realm_hosts; credentials not sent"
                             .to_string(),
                         Some(401),
                         true,

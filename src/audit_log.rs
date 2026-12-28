@@ -808,22 +808,30 @@ pub fn derive_org(repo_or_prefix: &str) -> Option<String> {
     }
 }
 
-/// Extracts client IP using peer `SocketAddr` by default, or leftmost valid
-/// `X-Forwarded-For` / `X-Real-IP` only when `trust_proxy_headers = true`.
+/// Extracts client IP using peer `SocketAddr` by default.
+///
+/// When `trust_proxy_headers = true` AND the peer IP is trusted (loopback, in
+/// `trusted_proxies`, or `None` in unit tests):
+/// 1. Prefer `X-Real-IP` (overwritten by reverse proxies like Traefik with the true client IP).
+/// 2. Otherwise walk `X-Forwarded-For` from **right to left** (`rsplit(',')`), skipping
+///    loopback / `trusted_proxies` hops and returning the rightmost untrusted IP — never the
+///    attacker-controlled leftmost value.
 pub fn extract_source_ip(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
     trust_proxy_headers: bool,
+    trusted_proxies: &[ipnet::IpNet],
 ) -> Option<String> {
-    if trust_proxy_headers {
-        if let Some(xff) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            && let Some(first) = xff.split(',').next().map(str::trim)
-            && let Ok(ip) = first.parse::<IpAddr>()
-        {
-            return Some(ip.to_string());
-        }
+    let is_trusted_hop = |ip: IpAddr| -> bool {
+        ip.is_loopback() || trusted_proxies.iter().any(|net| net.contains(&ip))
+    };
+
+    let peer_is_trusted = match peer_ip {
+        Some(ip) => is_trusted_hop(ip),
+        None => true, // unit tests without ConnectInfo
+    };
+
+    if trust_proxy_headers && peer_is_trusted {
         if let Some(xri) = headers
             .get("x-real-ip")
             .and_then(|v| v.to_str().ok())
@@ -831,6 +839,23 @@ pub fn extract_source_ip(
             && let Ok(ip) = xri.parse::<IpAddr>()
         {
             return Some(ip.to_string());
+        }
+        if let Some(xff) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+        {
+            let mut last_valid: Option<IpAddr> = None;
+            for part in xff.rsplit(',').map(str::trim) {
+                if let Ok(ip) = part.parse::<IpAddr>() {
+                    last_valid = Some(ip);
+                    if !is_trusted_hop(ip) {
+                        return Some(ip.to_string());
+                    }
+                }
+            }
+            if let Some(ip) = last_valid {
+                return Some(ip.to_string());
+            }
         }
     }
     peer_ip.map(|ip| ip.to_string())
@@ -887,16 +912,35 @@ mod tests {
     #[test]
     fn extract_source_ip_respects_trust_proxy_headers() {
         let mut headers = HeaderMap::new();
-        headers.insert("x-forwarded-for", "203.0.113.5, 10.0.0.1".parse().unwrap());
-        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+        // Attacker sent spoofed 1.2.3.4; Traefik appended real client 203.0.113.5, then proxy 10.0.0.1.
+        headers.insert(
+            "x-forwarded-for",
+            "1.2.3.4, 203.0.113.5, 10.0.0.1".parse().unwrap(),
+        );
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let untrusted_peer: IpAddr = "198.51.100.99".parse().unwrap();
+        let trusted: Vec<ipnet::IpNet> = vec!["10.0.0.0/8".parse().unwrap()];
 
+        // Disabled -> peer IP
         assert_eq!(
-            extract_source_ip(&headers, Some(peer), false).as_deref(),
+            extract_source_ip(&headers, Some(loopback), false, &trusted).as_deref(),
             Some("127.0.0.1")
         );
+        // Enabled + loopback peer -> rightmost untrusted IP (203.0.113.5, NOT spoofed 1.2.3.4!)
         assert_eq!(
-            extract_source_ip(&headers, Some(peer), true).as_deref(),
+            extract_source_ip(&headers, Some(loopback), true, &trusted).as_deref(),
             Some("203.0.113.5")
+        );
+        // Enabled + untrusted direct peer -> ignore forged XFF, return real peer IP!
+        assert_eq!(
+            extract_source_ip(&headers, Some(untrusted_peer), true, &trusted).as_deref(),
+            Some("198.51.100.99")
+        );
+        // X-Real-IP takes precedence over XFF when peer is trusted
+        headers.insert("x-real-ip", "198.51.100.42".parse().unwrap());
+        assert_eq!(
+            extract_source_ip(&headers, Some(loopback), true, &trusted).as_deref(),
+            Some("198.51.100.42")
         );
     }
 

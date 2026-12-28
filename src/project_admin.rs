@@ -739,6 +739,18 @@ impl ManagedProjectService {
             },
         };
 
+        // Prevent non-admin creators from bypassing a private/inherit default policy
+        // to expose public projects anonymously.
+        if !is_admin
+            && desired_visibility == Some(true)
+            && doc.policies.default_project_visibility != DefaultProjectVisibility::Public
+        {
+            return Err(ProjectAdminError::Forbidden(
+                "non-admin users cannot create public projects unless default_project_visibility is 'public'"
+                    .to_string(),
+            ));
+        }
+
         let grant_user = if !is_admin {
             Some(creator_local_username.ok_or_else(|| {
                 ProjectAdminError::Forbidden(

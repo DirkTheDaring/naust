@@ -122,6 +122,7 @@ pub async fn v2_dispatch(
         &headers,
         extract_peer_ip(&extensions),
         state.config.audit_log.trust_proxy_headers,
+        &state.config.trusted_proxies,
     );
     let audit_ctx = AuditRequestContext {
         actor,

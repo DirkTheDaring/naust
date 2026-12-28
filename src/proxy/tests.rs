@@ -246,7 +246,7 @@ use std::net::IpAddr;
 
         // GHCR-style anonymous probe: /token returns 403 without a repo scope -> ok for anonymous.
         let ghcr_url = spawn_mock_registry(StatusCode::FORBIDDEN).await;
-        let anon_ghcr = Proxy::test_upstream_connection(&ghcr_url, None, None, false).await;
+        let anon_ghcr = Proxy::test_upstream_connection(&ghcr_url, None, None, false, &[]).await;
         assert!(anon_ghcr.reachable);
         assert!(anon_ghcr.auth_ok, "expected auth_ok=true for anonymous 403 scoped token endpoint: {anon_ghcr:?}");
         assert_eq!(anon_ghcr.status_code, Some(403));
@@ -254,7 +254,7 @@ use std::net::IpAddr;
 
         // Quay-style anonymous probe: /token returns 401 without a repo scope -> ok for anonymous.
         let quay_url = spawn_mock_registry(StatusCode::UNAUTHORIZED).await;
-        let anon_quay = Proxy::test_upstream_connection(&quay_url, None, None, false).await;
+        let anon_quay = Proxy::test_upstream_connection(&quay_url, None, None, false, &[]).await;
         assert!(anon_quay.reachable);
         assert!(anon_quay.auth_ok, "expected auth_ok=true for anonymous 401 scoped token endpoint: {anon_quay:?}");
         assert_eq!(anon_quay.status_code, Some(401));
@@ -262,7 +262,8 @@ use std::net::IpAddr;
 
         // With explicit credentials, 401 or 403 MUST still fail auth_ok!
         let auth_fail =
-            Proxy::test_upstream_connection(&quay_url, Some("user"), Some("bad-pass"), false).await;
+            Proxy::test_upstream_connection(&quay_url, Some("user"), Some("bad-pass"), false, &[])
+                .await;
         assert!(auth_fail.reachable);
         assert!(!auth_fail.auth_ok, "invalid credentials must fail auth_ok");
         assert_eq!(auth_fail.status_code, Some(401));
@@ -270,7 +271,7 @@ use std::net::IpAddr;
 
         // 500 on token endpoint MUST fail even anonymously.
         let err_url = spawn_mock_registry(StatusCode::INTERNAL_SERVER_ERROR).await;
-        let anon_err = Proxy::test_upstream_connection(&err_url, None, None, false).await;
+        let anon_err = Proxy::test_upstream_connection(&err_url, None, None, false, &[]).await;
         assert!(anon_err.reachable);
         assert!(!anon_err.auth_ok, "500 from token endpoint must fail auth_ok");
         assert_eq!(anon_err.status_code, Some(500));

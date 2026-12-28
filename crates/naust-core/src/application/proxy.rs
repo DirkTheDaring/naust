@@ -28,8 +28,11 @@ impl ProxyTarget {
             None,
             consistency.clone(),
         ));
+        let mut signing_key = Vec::with_capacity(32);
+        signing_key.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+        signing_key.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
         let upload_cfg = BlobUploadCoordinatorConfig {
-            signing_key: vec![0u8; 32],
+            signing_key,
             max_upload_bytes: 0,
             abort_on_digest_mismatch: true,
             disallow_monolithic_uploads: false,

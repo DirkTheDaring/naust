@@ -197,6 +197,7 @@ fn record_admin_audit(
         headers,
         crate::http_api::handlers::extract_peer_ip(extensions),
         state.config.audit_log.trust_proxy_headers,
+        &state.config.trusted_proxies,
     );
     state.record_audit(ev);
 }

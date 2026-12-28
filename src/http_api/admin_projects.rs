@@ -116,6 +116,7 @@ fn record_project_audit(
         headers,
         extract_peer_ip(extensions),
         state.config.audit_log.trust_proxy_headers,
+        &state.config.trusted_proxies,
     );
     state.record_audit(ev);
 }
@@ -135,7 +136,7 @@ struct ProjectCreatorAuth {
 ///   (narrow `repository:*:pull` tokens are rejected) and must not be revoked.
 /// - Non-admin human users MUST be enabled local users in `ManagedAuthService` (when
 ///   `auth_management_enabled = true`) so creator grants can be persisted atomically.
-fn authorize_project_creator(
+async fn authorize_project_creator(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<ProjectCreatorAuth, Response> {
@@ -185,29 +186,41 @@ fn authorize_project_creator(
     } else if auth.auth_strategy != crate::config::AuthStrategy::Token
         && let Some(Authorization(basic)) = headers.typed_get::<Authorization<Basic>>()
     {
-        // Verify Basic Auth strictly against enabled human user accounts (never robots)
-        // to prevent robot/user name-collision impersonation.
-        let uname = basic.username();
-        let clean = uname.strip_prefix("user:").unwrap_or(uname);
-        let verified_human = !uname.starts_with("robot:")
-            && auth.users.enabled
-            && auth.users.accounts.iter().any(|u| {
-                u.enabled
-                    && u.name == clean
-                    && naust_auth::robot_secrets::verify_robot_secret(
-                        basic.password(),
-                        &u.secret_hash,
-                    )
-            });
+        // Offload Argon2id verification to Tokio's blocking pool so Basic Auth
+        // bursts cannot stall async worker threads; verify strictly against
+        // enabled human user accounts (never robots).
+        let uname = basic.username().to_string();
+        let pass = basic.password().to_string();
+        let auth_clone = Arc::clone(&auth);
+        let (verified_human, clean_name, verified_any) =
+            tokio::task::spawn_blocking(move || {
+                let clean = uname.strip_prefix("user:").unwrap_or(&uname).to_string();
+                let human = !uname.starts_with("robot:")
+                    && auth_clone.users.enabled
+                    && auth_clone.users.accounts.iter().any(|u| {
+                        u.enabled
+                            && u.name == clean
+                            && naust_auth::robot_secrets::verify_robot_secret(
+                                &pass,
+                                &u.secret_hash,
+                            )
+                    });
+                let any = human
+                    || naust_auth::policy::verify_any_basic_credentials(
+                        &auth_clone,
+                        &uname,
+                        &pass,
+                    );
+                (human, clean, any)
+            })
+            .await
+            .unwrap_or((false, String::new(), false));
+
         if verified_human {
             is_authenticated_any = true;
             bearer_has_project_or_catalog_scope = true;
-            authenticated_human_username = Some(clean.to_string());
-        } else if naust_auth::policy::verify_any_basic_credentials(
-            &auth,
-            basic.username(),
-            basic.password(),
-        ) {
+            authenticated_human_username = Some(clean_name);
+        } else if verified_any {
             // Valid non-human credential (e.g. robot): authenticated, but NOT eligible -> 403.
             is_authenticated_any = true;
             bearer_has_project_or_catalog_scope = true;
@@ -293,11 +306,11 @@ fn authorize_project_creator(
 }
 
 /// Evaluates `"can_create_project"` for `GET /_meta/whoami`.
-pub(crate) fn can_caller_create_project(state: &AppState, headers: &HeaderMap) -> bool {
+pub(crate) async fn can_caller_create_project(state: &AppState, headers: &HeaderMap) -> bool {
     if state.project_admin.is_none() {
         return false;
     }
-    authorize_project_creator(state, headers).is_ok()
+    authorize_project_creator(state, headers).await.is_ok()
 }
 
 /// Enforces `allow_root_level_repos` and `require_explicit_project` on `/v2/*` push
@@ -481,7 +494,7 @@ pub async fn create_project(
             "project management API is disabled",
         );
     };
-    let creator = match authorize_project_creator(&state, &headers) {
+    let creator = match authorize_project_creator(&state, &headers).await {
         Ok(c) => c,
         Err(r) => return r,
     };
@@ -977,6 +990,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(narrow_create.status(), StatusCode::FORBIDDEN);
+
+        // 8a. Non-admin Alice CANNOT bypass default_project_visibility="private" with public_pull=true (403)
+        let alice_pub_bypass = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/_meta/projects")
+                    .header(header::AUTHORIZATION, &alice_auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"alicepub","public_pull":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alice_pub_bypass.status(), StatusCode::FORBIDDEN);
 
         // 8. Alice (in "creators") creates private empty project "aliceproj" -> 201 Created,
         //    auto-granted pull/push/delete on aliceproj/

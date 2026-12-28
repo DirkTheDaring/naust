@@ -1362,49 +1362,49 @@ impl ManagedProxyService {
         &self,
         input: TestUpstreamInput,
     ) -> Result<UpstreamTestResult, ProxyAdminError> {
-        let (username, password, effective_redirect_policy) = if let Some(ref uid) =
-            input.upstream_id
-        {
-            let doc = self.lock_state()?;
-            let stored = doc
-                .upstreams
-                .iter()
-                .find(|u| u.id == *uid)
-                .ok_or_else(|| ProxyAdminError::NotFound(format!("upstream '{uid}' not found")))?;
-            // ADR-024: prevent credential exfiltration by only reusing stored
-            // credentials when the tested base_url matches the stored upstream host.
-            let stored_host = url::Url::parse(&stored.base_url)
-                .ok()
-                .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()));
-            let req_host = url::Url::parse(input.base_url.trim())
-                .ok()
-                .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()));
-            if stored_host != req_host {
-                return Err(ProxyAdminError::BadRequest(
-                    "cannot reuse stored credentials from upstream_id for a different base_url host"
-                        .to_string(),
-                ));
-            }
-            let u = input.username.or_else(|| stored.username.clone());
-            let p = input.password.or_else(|| stored.password.clone());
-            let rp = input
-                .redirect_policy
-                .clone()
-                .unwrap_or_else(|| stored.safety.redirect_policy.clone());
-            (u, p, rp)
-        } else {
-            let rp = input
-                .redirect_policy
-                .clone()
-                .unwrap_or_else(default_redirect_policy_str);
-            (input.username, input.password, rp)
-        };
+        let (username, password, effective_redirect_policy, token_realm_hosts) =
+            if let Some(ref uid) = input.upstream_id {
+                let doc = self.lock_state()?;
+                let stored = doc
+                    .upstreams
+                    .iter()
+                    .find(|u| u.id == *uid)
+                    .ok_or_else(|| ProxyAdminError::NotFound(format!("upstream '{uid}' not found")))?;
+                // ADR-024: prevent credential exfiltration by only reusing stored
+                // credentials when the tested base_url matches the stored upstream host.
+                let stored_host = url::Url::parse(&stored.base_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()));
+                let req_host = url::Url::parse(input.base_url.trim())
+                    .ok()
+                    .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()));
+                if stored_host != req_host {
+                    return Err(ProxyAdminError::BadRequest(
+                        "cannot reuse stored credentials from upstream_id for a different base_url host"
+                            .to_string(),
+                    ));
+                }
+                let u = input.username.or_else(|| stored.username.clone());
+                let p = input.password.or_else(|| stored.password.clone());
+                let rp = input
+                    .redirect_policy
+                    .clone()
+                    .unwrap_or_else(|| stored.safety.redirect_policy.clone());
+                (u, p, rp, stored.safety.token_realm_hosts.clone())
+            } else {
+                let rp = input
+                    .redirect_policy
+                    .clone()
+                    .unwrap_or_else(default_redirect_policy_str);
+                (input.username, input.password, rp, Vec::new())
+            };
 
         let mut res = Proxy::test_upstream_connection(
             &input.base_url,
             username.as_deref(),
             password.as_deref(),
             input.block_private_networks,
+            &token_realm_hosts,
         )
         .await;
         res.warnings = evaluate_upstream_warnings(
