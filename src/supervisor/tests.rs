@@ -1068,3 +1068,72 @@ use sha2::Digest as _;
             "S3 cache must be bounded to the budget, remaining={remaining}"
         );
     }
+
+    #[test]
+    fn reload_auth_from_config_paths_hot_reloads_and_fails_closed() {
+        let temp = TempDir::new().unwrap();
+        let fs_root = temp.path().join("registry");
+        std::fs::create_dir_all(&fs_root).unwrap();
+        let cfg_path = temp.path().join("config.toml");
+
+        let write_cfg = |anonymous_pull: bool, allow_oidc: bool| {
+            std::fs::write(
+                &cfg_path,
+                format!(
+                    r#"
+[server]
+listen_addr = "127.0.0.1:5000"
+
+[auth]
+anonymous_pull = {anonymous_pull}
+
+[auth.oidc]
+enabled = {allow_oidc}
+
+[[token.signing_keys]]
+kid = "default"
+key = "test-runtime-signing-key-12345"
+
+[storage]
+backend = "fs"
+[storage.fs]
+root = "{}"
+"#,
+                    fs_root.display()
+                ),
+            )
+            .unwrap();
+        };
+
+        write_cfg(true, false);
+        let cfg = Arc::new(
+            crate::config::Config::from_env_with_files(std::slice::from_ref(&cfg_path)).unwrap(),
+        );
+        let storage = Arc::new(crate::storage::fs::FsStorage::new(
+            fs_root.clone(),
+            cfg.max_upload_bytes,
+        ));
+        let state = crate::app_state::AppState::new_test(cfg, storage, None);
+
+        assert!(state.auth_snapshot().anonymous_pull);
+        assert!(!state.auth_snapshot().oidc.enabled);
+        assert_eq!(state.auth_metrics.auth_config_reloads_total(), 0);
+
+        // Update config file and hot-reload
+        write_cfg(false, true);
+        super::workers::reload_auth_from_config_paths(&state).expect("hot reload must succeed");
+        assert!(!state.auth_snapshot().anonymous_pull);
+        assert!(state.auth_snapshot().oidc.enabled);
+        assert_eq!(state.auth_metrics.auth_config_reloads_total(), 1);
+        assert_eq!(state.auth_metrics.auth_config_reload_errors_total(), 0);
+
+        // Corrupt the config file: reload must fail closed and retain previous valid snapshot
+        std::fs::write(&cfg_path, "this is not valid toml [[[[").unwrap();
+        let err = super::workers::reload_auth_from_config_paths(&state)
+            .expect_err("corrupt toml must fail reload");
+        assert!(err.contains("keeping previous config"));
+        assert!(!state.auth_snapshot().anonymous_pull);
+        assert!(state.auth_snapshot().oidc.enabled);
+        assert_eq!(state.auth_metrics.auth_config_reloads_total(), 1);
+        assert_eq!(state.auth_metrics.auth_config_reload_errors_total(), 1);
+    }

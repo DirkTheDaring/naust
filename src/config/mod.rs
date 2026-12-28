@@ -50,7 +50,7 @@ pub use proxy::{
 };
 pub use tls::{AcmeConfig, AcmeProvider};
 
-use auth::{resolve_robots_config, resolve_users_config};
+use auth::{resolve_oidc_config, resolve_robots_config, resolve_users_config};
 use env::{
     env_bool_opt, env_socket_addr_opt, env_str_any, env_str_opt, env_u64_opt, env_usize_opt,
     parse_cidrs_opt,
@@ -281,6 +281,12 @@ pub struct Config {
     // Harbor-lite Phase 2: human users + groups for token minting.
     pub users: UsersConfig,
 
+    // Horizon 3: stateless OIDC / JWKS federation.
+    pub oidc: naust_auth::oidc::OidcConfig,
+
+    // Source TOML config paths (for SIGHUP live RBAC reload).
+    pub config_paths: Vec<PathBuf>,
+
     pub proxy: ProxyConfig,
 }
 
@@ -340,6 +346,7 @@ impl From<&Config> for naust_auth::AuthConfig {
             push_allow_repos: cfg.push_allow_repos.clone(),
             robots: cfg.robots.clone(),
             users: cfg.users.clone(),
+            oidc: cfg.oidc.clone(),
             token_service: cfg.token_service.clone(),
             token_signing_keys: cfg.token_signing_keys.clone(),
             token_ttl_secs: cfg.token_ttl_secs,
@@ -1667,6 +1674,8 @@ impl Config {
         let robots = resolve_robots_config(&file_cfg)?;
 
         let users = resolve_users_config(&file_cfg)?;
+        let oidc = resolve_oidc_config(&file_cfg)?;
+        let config_paths_owned = config_paths.to_vec();
 
         let proxy_enabled = env_bool_opt(&["REGISTRY__PROXY__ENABLED", "PROXY_ENABLED"])?
             .or(file_cfg.proxy.enabled)
@@ -2142,6 +2151,8 @@ impl Config {
 
             robots,
             users,
+            oidc,
+            config_paths: config_paths_owned,
 
             proxy,
         })

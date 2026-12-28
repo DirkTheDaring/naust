@@ -404,6 +404,49 @@ pub(super) struct FileAuth {
 
     #[serde(default)]
     pub(super) groups: Vec<FileAuthGroup>,
+
+    #[serde(default)]
+    pub(super) oidc: FileOidc,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(super) struct FileOidc {
+    #[serde(default)]
+    pub(super) enabled: Option<bool>,
+
+    #[serde(default)]
+    pub(super) issuers: Vec<FileOidcIssuer>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(super) struct FileOidcIssuer {
+    pub(super) name: String,
+    pub(super) issuer: String,
+    pub(super) jwks_uri: String,
+
+    #[serde(default)]
+    pub(super) audiences: Vec<String>,
+
+    #[serde(default)]
+    pub(super) rules: Vec<FileOidcRule>,
+
+    #[serde(default)]
+    pub(super) max_ttl_secs: Option<u64>,
+
+    #[serde(default)]
+    pub(super) leeway_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(super) struct FileOidcRule {
+    pub(super) claim: String,
+    pub(super) value: String,
+
+    #[serde(default)]
+    pub(super) grants: Vec<FileRobotGrant>,
+
+    #[serde(default)]
+    pub(super) allow_catalog: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

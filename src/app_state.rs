@@ -18,6 +18,10 @@ pub struct AuthMetrics {
     token_issued_total: AtomicU64,
     token_denied_total: AtomicU64,
     token_internal_error_total: AtomicU64,
+    oidc_token_exchanges_total: AtomicU64,
+    oidc_token_denied_total: AtomicU64,
+    auth_config_reloads_total: AtomicU64,
+    auth_config_reload_errors_total: AtomicU64,
 }
 
 impl AuthMetrics {
@@ -33,6 +37,22 @@ impl AuthMetrics {
         self.token_internal_error_total.load(Ordering::Relaxed)
     }
 
+    pub fn oidc_token_exchanges_total(&self) -> u64 {
+        self.oidc_token_exchanges_total.load(Ordering::Relaxed)
+    }
+
+    pub fn oidc_token_denied_total(&self) -> u64 {
+        self.oidc_token_denied_total.load(Ordering::Relaxed)
+    }
+
+    pub fn auth_config_reloads_total(&self) -> u64 {
+        self.auth_config_reloads_total.load(Ordering::Relaxed)
+    }
+
+    pub fn auth_config_reload_errors_total(&self) -> u64 {
+        self.auth_config_reload_errors_total.load(Ordering::Relaxed)
+    }
+
     pub fn inc_token_issued(&self) -> u64 {
         self.token_issued_total.fetch_add(1, Ordering::Relaxed) + 1
     }
@@ -43,6 +63,28 @@ impl AuthMetrics {
 
     pub fn inc_token_internal_error(&self) -> u64 {
         self.token_internal_error_total
+            .fetch_add(1, Ordering::Relaxed)
+            + 1
+    }
+
+    pub fn inc_oidc_token_exchanges(&self) -> u64 {
+        self.oidc_token_exchanges_total
+            .fetch_add(1, Ordering::Relaxed)
+            + 1
+    }
+
+    pub fn inc_oidc_token_denied(&self) -> u64 {
+        self.oidc_token_denied_total.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn inc_auth_config_reloads(&self) -> u64 {
+        self.auth_config_reloads_total
+            .fetch_add(1, Ordering::Relaxed)
+            + 1
+    }
+
+    pub fn inc_auth_config_reload_errors(&self) -> u64 {
+        self.auth_config_reload_errors_total
             .fetch_add(1, Ordering::Relaxed)
             + 1
     }
@@ -57,6 +99,8 @@ pub struct AppState {
     /// not `config`, for transfer knobs.
     pub transfer_policy: Arc<crate::http_api::policy::HttpTransferPolicy>,
     pub auth: Arc<naust_auth::AuthConfig>,
+    /// Live-reloadable RBAC/auth configuration snapshot (Horizon 3, updated on SIGHUP).
+    pub auth_live: Arc<std::sync::RwLock<Arc<naust_auth::AuthConfig>>>,
     pub auth_metrics: Arc<AuthMetrics>,
     pub ref_index: Option<Arc<dyn crate::ref_index_port::RefIndexPort>>,
     pub gc_service: Option<Arc<gc_service::GcService>>,
@@ -95,6 +139,19 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub fn auth_snapshot(&self) -> Arc<naust_auth::AuthConfig> {
+        self.auth_live
+            .read()
+            .map(|g| Arc::clone(&*g))
+            .unwrap_or_else(|_| Arc::clone(&self.auth))
+    }
+
+    pub fn reload_auth(&self, new_auth: Arc<naust_auth::AuthConfig>) {
+        if let Ok(mut guard) = self.auth_live.write() {
+            *guard = new_auth;
+        }
+    }
+
     pub fn proxy_context_for_request(&self, headers: &HeaderMap) -> Option<ProxyTarget> {
         // Multi-upstream mode: choose the upstream by request host.
         if !self.config.proxy.upstreams.is_empty() {

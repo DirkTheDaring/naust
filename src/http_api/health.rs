@@ -4,6 +4,7 @@
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
+use std::sync::atomic::Ordering;
 
 use crate::app_state::{AppState, AuthMetrics};
 
@@ -12,22 +13,33 @@ pub async fn healthz() -> impl IntoResponse {
 }
 
 pub async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
-    let body = render_metrics(
+    let body = render_metrics_full(
         &state.auth_metrics,
-        state
-            .active_non_upload_requests
-            .load(std::sync::atomic::Ordering::Relaxed),
-        state
-            .active_upload_requests
-            .load(std::sync::atomic::Ordering::Relaxed),
+        state.active_non_upload_requests.load(Ordering::Relaxed),
+        state.active_upload_requests.load(Ordering::Relaxed),
+        state.is_high_pressure.load(Ordering::Relaxed),
+        state.gc_service.is_some(),
+        state.ref_index.is_some(),
     );
     (StatusCode::OK, prometheus_headers(), body)
 }
 
+#[allow(dead_code)]
 pub(crate) fn render_metrics(
     metrics: &AuthMetrics,
     active_non_upload: u64,
     active_upload: u64,
+) -> String {
+    render_metrics_full(metrics, active_non_upload, active_upload, false, false, false)
+}
+
+pub(crate) fn render_metrics_full(
+    metrics: &AuthMetrics,
+    active_non_upload: u64,
+    active_upload: u64,
+    high_pressure: bool,
+    gc_enabled: bool,
+    ref_index_enabled: bool,
 ) -> String {
     format!(
         "\
@@ -40,17 +52,45 @@ naust_token_denied_total {denied}\n\
 # HELP naust_token_internal_error_total Token requests that failed while minting.\n\
 # TYPE naust_token_internal_error_total counter\n\
 naust_token_internal_error_total {errors}\n\
+# HELP naust_oidc_token_exchanges_total Federated OIDC JWTs exchanged for Naust bearer tokens.\n\
+# TYPE naust_oidc_token_exchanges_total counter\n\
+naust_oidc_token_exchanges_total {oidc_exchanges}\n\
+# HELP naust_oidc_token_denied_total Federated OIDC token exchange requests denied.\n\
+# TYPE naust_oidc_token_denied_total counter\n\
+naust_oidc_token_denied_total {oidc_denied}\n\
+# HELP naust_auth_config_reloads_total Successful live RBAC/auth configuration reloads.\n\
+# TYPE naust_auth_config_reloads_total counter\n\
+naust_auth_config_reloads_total {auth_reloads}\n\
+# HELP naust_auth_config_reload_errors_total Failed live RBAC/auth configuration reloads.\n\
+# TYPE naust_auth_config_reload_errors_total counter\n\
+naust_auth_config_reload_errors_total {auth_reload_errors}\n\
 # HELP naust_active_non_upload_requests Non-upload HTTP requests currently in flight.\n\
 # TYPE naust_active_non_upload_requests gauge\n\
 naust_active_non_upload_requests {active_non_upload}\n\
 # HELP naust_active_upload_requests Upload HTTP requests currently in flight.\n\
 # TYPE naust_active_upload_requests gauge\n\
-naust_active_upload_requests {active_upload}\n",
+naust_active_upload_requests {active_upload}\n\
+# HELP naust_high_pressure_mode Whether adaptive Slowloris high-pressure defense is active (0 or 1).\n\
+# TYPE naust_high_pressure_mode gauge\n\
+naust_high_pressure_mode {high_pressure}\n\
+# HELP naust_gc_enabled Whether online blob garbage collection is enabled (0 or 1).\n\
+# TYPE naust_gc_enabled gauge\n\
+naust_gc_enabled {gc_enabled}\n\
+# HELP naust_ref_index_enabled Whether the redb reference index is enabled (0 or 1).\n\
+# TYPE naust_ref_index_enabled gauge\n\
+naust_ref_index_enabled {ref_index_enabled}\n",
         issued = metrics.token_issued_total(),
         denied = metrics.token_denied_total(),
         errors = metrics.token_internal_error_total(),
+        oidc_exchanges = metrics.oidc_token_exchanges_total(),
+        oidc_denied = metrics.oidc_token_denied_total(),
+        auth_reloads = metrics.auth_config_reloads_total(),
+        auth_reload_errors = metrics.auth_config_reload_errors_total(),
         active_non_upload = active_non_upload,
         active_upload = active_upload,
+        high_pressure = u8::from(high_pressure),
+        gc_enabled = u8::from(gc_enabled),
+        ref_index_enabled = u8::from(ref_index_enabled),
     )
 }
 
@@ -81,12 +121,21 @@ mod tests {
         metrics.inc_token_issued();
         metrics.inc_token_denied();
         metrics.inc_token_denied();
-        let body = render_metrics(&metrics, 3, 1);
+        metrics.inc_oidc_token_exchanges();
+        metrics.inc_auth_config_reloads();
+        let body = render_metrics_full(&metrics, 3, 1, true, true, true);
         assert!(body.contains("naust_token_issued_total 1\n"));
         assert!(body.contains("naust_token_denied_total 2\n"));
         assert!(body.contains("naust_token_internal_error_total 0\n"));
+        assert!(body.contains("naust_oidc_token_exchanges_total 1\n"));
+        assert!(body.contains("naust_oidc_token_denied_total 0\n"));
+        assert!(body.contains("naust_auth_config_reloads_total 1\n"));
+        assert!(body.contains("naust_auth_config_reload_errors_total 0\n"));
         assert!(body.contains("naust_active_non_upload_requests 3\n"));
         assert!(body.contains("naust_active_upload_requests 1\n"));
+        assert!(body.contains("naust_high_pressure_mode 1\n"));
+        assert!(body.contains("naust_gc_enabled 1\n"));
+        assert!(body.contains("naust_ref_index_enabled 1\n"));
         assert!(!body.contains("repository"));
     }
 }

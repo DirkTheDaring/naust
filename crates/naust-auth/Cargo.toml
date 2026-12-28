@@ -10,6 +10,7 @@ description = "Pure authentication, token issuance/verification, password hashin
 argon2 = "0.6"
 base64.workspace = true
 hmac.workspace = true
+jsonwebtoken.workspace = true
 naust-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true

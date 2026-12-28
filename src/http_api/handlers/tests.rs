@@ -564,6 +564,8 @@ fn minimal_config_for_token_tests() -> Config {
         tls_acme: None,
         auth_strategy: crate::config::AuthStrategy::Token,
         anonymous_pull: true,
+        oidc: naust_auth::oidc::OidcConfig::default(),
+        config_paths: Vec::new(),
         private_name_prefixes: crate::config::default_private_name_prefixes(),
         star_grants_catalog: true,
         push_username: None,

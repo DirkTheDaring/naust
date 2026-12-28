@@ -5,6 +5,99 @@ use super::{
     ConfigError, GroupConfig, RobotAccountConfig, RobotsConfig, UserAccountConfig, UsersConfig,
 };
 
+pub(super) fn resolve_oidc_config(
+    file_cfg: &FileConfig,
+) -> Result<naust_auth::oidc::OidcConfig, ConfigError> {
+    let enabled = file_cfg.auth.oidc.enabled.unwrap_or(false);
+    if !enabled {
+        return Ok(naust_auth::oidc::OidcConfig {
+            enabled: false,
+            issuers: Vec::new(),
+        });
+    }
+
+    let mut seen_names = std::collections::HashSet::new();
+    let mut issuers = Vec::new();
+    for raw in &file_cfg.auth.oidc.issuers {
+        let name = raw.name.trim().to_string();
+        if name.is_empty() {
+            return Err(ConfigError::MissingRequired {
+                field: "auth.oidc.issuers[].name",
+            });
+        }
+        if !seen_names.insert(name.clone()) {
+            return Err(ConfigError::InvalidValue {
+                field: "auth.oidc.issuers[].name",
+                message: format!("duplicate OIDC issuer name '{name}'"),
+            });
+        }
+
+        let issuer = raw.issuer.trim().to_string();
+        if issuer.is_empty() {
+            return Err(ConfigError::MissingRequired {
+                field: "auth.oidc.issuers[].issuer",
+            });
+        }
+
+        let jwks_uri = raw.jwks_uri.trim().to_string();
+        if !jwks_uri.starts_with("https://") && !jwks_uri.starts_with("http://127.0.0.1") && !jwks_uri.starts_with("http://localhost") {
+            return Err(ConfigError::InvalidValue {
+                field: "auth.oidc.issuers[].jwks_uri",
+                message: format!("jwks_uri for issuer '{name}' must use https:// (or loopback http:// for local testing)"),
+            });
+        }
+
+        let mut rules = Vec::new();
+        for rule in &raw.rules {
+            let claim = rule.claim.trim().to_string();
+            let value = rule.value.trim().to_string();
+            if claim.is_empty() || value.is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    field: "auth.oidc.issuers[].rules",
+                    message: format!("OIDC rule for issuer '{name}' requires non-empty claim and value"),
+                });
+            }
+            let mut grants = Vec::new();
+            for g in &rule.grants {
+                let pat = crate::rbac::RbacRepoPattern::parse(&g.repo_prefix).map_err(|e| {
+                    ConfigError::InvalidValue {
+                        field: "auth.oidc.issuers[].rules[].grants[].repo_prefix",
+                        message: format!("invalid repo pattern '{}': {e}", g.repo_prefix),
+                    }
+                })?;
+                grants.push(crate::rbac::Grant {
+                    repo_pattern: pat,
+                    actions: g.actions.clone(),
+                });
+            }
+            if !grants.is_empty() {
+                crate::rbac::validate_grants(&grants).map_err(|e| ConfigError::InvalidValue {
+                    field: "auth.oidc.issuers[].rules[].grants",
+                    message: format!("invalid grant in OIDC issuer '{name}': {e}"),
+                })?;
+            }
+            rules.push(naust_auth::oidc::OidcClaimRule {
+                claim,
+                value,
+                grants,
+                allow_catalog: rule.allow_catalog.unwrap_or(false),
+            });
+        }
+
+        issuers.push(naust_auth::oidc::OidcIssuerConfig {
+            name,
+            issuer,
+            jwks_uri,
+            audiences: raw.audiences.clone(),
+            rules,
+            max_ttl_secs: raw.max_ttl_secs,
+            leeway_secs: raw.leeway_secs.unwrap_or(60),
+        });
+    }
+
+    Ok(naust_auth::oidc::OidcConfig { enabled, issuers })
+}
+
 pub fn default_private_name_prefixes() -> Vec<String> {
     ["private", "secret", "protected", "restricted"]
         .into_iter()

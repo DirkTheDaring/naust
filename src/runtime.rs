@@ -627,13 +627,17 @@ where
 
     let auth = Arc::new(naust_auth::AuthConfig::from(config.as_ref()));
     let auth_metrics = Arc::new(AuthMetrics::default());
+    let auth_live = Arc::new(std::sync::RwLock::new(auth.clone()));
+    let oidc_jwks = Arc::new(crate::oidc::OidcJwksCache::new());
     let state = AppState {
         transfer_policy: Arc::new(crate::http_api::policy::HttpTransferPolicy::from(
             config.as_ref(),
         )),
         auth: auth.clone(),
-        token_svc: Arc::new(crate::token_service::TokenService::new(
-            auth,
+        auth_live: auth_live.clone(),
+        token_svc: Arc::new(crate::token_service::TokenService::new_live(
+            auth_live,
+            oidc_jwks,
             auth_metrics.clone(),
         )),
         config: config.clone(),
@@ -719,13 +723,17 @@ pub(crate) fn build_test_app_state(
     ));
     let auth = Arc::new(naust_auth::AuthConfig::from(cfg.as_ref()));
     let auth_metrics = Arc::new(AuthMetrics::default());
+    let auth_live = Arc::new(std::sync::RwLock::new(auth.clone()));
+    let oidc_jwks = Arc::new(crate::oidc::OidcJwksCache::new());
     AppState {
         transfer_policy: Arc::new(crate::http_api::policy::HttpTransferPolicy::from(
             cfg.as_ref(),
         )),
         auth: auth.clone(),
-        token_svc: Arc::new(crate::token_service::TokenService::new(
-            auth,
+        auth_live: auth_live.clone(),
+        token_svc: Arc::new(crate::token_service::TokenService::new_live(
+            auth_live,
+            oidc_jwks,
             auth_metrics.clone(),
         )),
         config: cfg,

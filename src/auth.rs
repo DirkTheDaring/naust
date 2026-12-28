@@ -72,6 +72,7 @@ pub(crate) fn extract_repo_from_v2_path(path: &str) -> Option<String> {
 pub(crate) use crate::registry::access_pattern::push_repository_allowed;
 
 fn append_www_authenticate_headers(state: &AppState, headers: &mut HeaderMap, scope: Option<&str>) {
+    let auth = state.auth_snapshot();
     let realm = state
         .config
         .public_url
@@ -81,21 +82,21 @@ fn append_www_authenticate_headers(state: &AppState, headers: &mut HeaderMap, sc
 
     let mut bearer = format!(
         "Bearer realm=\"{realm}/token\",service=\"{}\"",
-        state.config.token_service
+        auth.token_service
     );
     if let Some(scope) = scope {
         bearer.push_str(&format!(",scope=\"{scope}\""));
     }
 
-    if (state.config.auth_strategy == crate::config::AuthStrategy::Token
-        || state.config.auth_strategy == crate::config::AuthStrategy::Both)
+    if (auth.auth_strategy == crate::config::AuthStrategy::Token
+        || auth.auth_strategy == crate::config::AuthStrategy::Both)
         && let Ok(v) = http::HeaderValue::from_str(&bearer)
     {
         headers.append(http::header::WWW_AUTHENTICATE, v);
     }
 
-    if state.config.auth_strategy == crate::config::AuthStrategy::Basic
-        || state.config.auth_strategy == crate::config::AuthStrategy::Both
+    if auth.auth_strategy == crate::config::AuthStrategy::Basic
+        || auth.auth_strategy == crate::config::AuthStrategy::Both
     {
         headers.append(
             http::header::WWW_AUTHENTICATE,
@@ -140,12 +141,13 @@ pub(crate) fn authorize_repo_action(
     repo: &str,
     action: security::RepoAction,
 ) -> Result<(), Response> {
+    let auth = state.auth_snapshot();
     if let Some(token) = bearer_token_from_headers(headers) {
         if let Ok(claims) = security::verify_bearer_token_bound_with_keys(
-            &state.config.token_signing_keys,
+            &auth.token_signing_keys,
             token,
-            &state.config.token_service,
-            state.config.token_ttl_secs,
+            &auth.token_service,
+            auth.token_ttl_secs,
         ) && security::token_allows_repo_action(&claims, repo, action)
         {
             return Ok(());
@@ -157,14 +159,14 @@ pub(crate) fn authorize_repo_action(
         ));
     }
 
-    if state.config.auth_strategy != crate::config::AuthStrategy::Token
+    if auth.auth_strategy != crate::config::AuthStrategy::Token
         && let Some(Authorization(basic)) = headers.typed_get::<Authorization<Basic>>()
     {
         let Ok(canonical_target) = crate::registry::CanonicalRepoName::parse(repo) else {
             return Err(errors::name_invalid().into_response());
         };
-        if verify_direct_basic_access(
-            &state.config,
+        if naust_auth::policy::verify_direct_basic_access(
+            &auth,
             basic.username(),
             basic.password(),
             &canonical_target,
@@ -180,11 +182,12 @@ pub(crate) fn authorize_repo_action(
     }
 
     let requires_auth = (action != security::RepoAction::Pull
-        || !state.config.anonymous_pull
-        || state.config.is_repo_private(repo))
-        && (state.config.push_username.is_some()
-            || state.config.robots.enabled
-            || state.config.users.enabled);
+        || !auth.anonymous_pull
+        || auth.is_repo_private(repo))
+        && (auth.push_username.is_some()
+            || auth.robots.enabled
+            || auth.users.enabled
+            || auth.oidc.enabled);
 
     if requires_auth {
         return Err(unauthorized_registry_challenge(
@@ -198,13 +201,14 @@ pub(crate) fn authorize_repo_action(
 }
 
 pub(crate) fn allows_repo_pull(state: &AppState, headers: &HeaderMap, repo: &str) -> bool {
-    let is_private = state.config.is_repo_private(repo);
+    let auth = state.auth_snapshot();
+    let is_private = auth.is_repo_private(repo);
     if let Some(token) = bearer_token_from_headers(headers) {
         if let Ok(claims) = security::verify_bearer_token_bound_with_keys(
-            &state.config.token_signing_keys,
+            &auth.token_signing_keys,
             token,
-            &state.config.token_service,
-            state.config.token_ttl_secs,
+            &auth.token_service,
+            auth.token_ttl_secs,
         ) {
             security::token_allows_repo_action(&claims, repo, security::RepoAction::Pull)
         } else {
@@ -212,8 +216,8 @@ pub(crate) fn allows_repo_pull(state: &AppState, headers: &HeaderMap, repo: &str
         }
     } else if let Some(Authorization(basic)) = headers.typed_get::<Authorization<Basic>>() {
         if let Ok(canonical_src) = crate::registry::CanonicalRepoName::parse(repo) {
-            verify_direct_basic_access(
-                &state.config,
+            naust_auth::policy::verify_direct_basic_access(
+                &auth,
                 basic.username(),
                 basic.password(),
                 &canonical_src,
@@ -223,16 +227,17 @@ pub(crate) fn allows_repo_pull(state: &AppState, headers: &HeaderMap, repo: &str
             false
         }
     } else {
-        !is_private && state.config.anonymous_pull
+        !is_private && auth.anonymous_pull
     }
 }
 
 pub(crate) use naust_auth::policy::CatalogAccess;
 
 pub(crate) fn authorize_catalog(state: &AppState, headers: &HeaderMap) -> CatalogAccess {
+    let auth = state.auth_snapshot();
     if catalog_shows_private_names(state, headers) {
         CatalogAccess::Full
-    } else if state.auth.catalog_auth_required() {
+    } else if auth.catalog_auth_required() {
         CatalogAccess::Denied
     } else {
         CatalogAccess::PublicOnly
@@ -240,12 +245,13 @@ pub(crate) fn authorize_catalog(state: &AppState, headers: &HeaderMap) -> Catalo
 }
 
 fn catalog_shows_private_names(state: &AppState, headers: &HeaderMap) -> bool {
+    let auth = state.auth_snapshot();
     if let Some(token) = bearer_token_from_headers(headers)
         && let Ok(claims) = security::verify_bearer_token_bound_with_keys(
-            &state.config.token_signing_keys,
+            &auth.token_signing_keys,
             token,
-            &state.config.token_service,
-            state.config.token_ttl_secs,
+            &auth.token_service,
+            auth.token_ttl_secs,
         )
         && bearer_claims_are_authenticated(&claims)
         && security::token_allows_catalog_action(&claims)
@@ -253,9 +259,9 @@ fn catalog_shows_private_names(state: &AppState, headers: &HeaderMap) -> bool {
         return true;
     }
 
-    if state.config.auth_strategy != crate::config::AuthStrategy::Token
+    if auth.auth_strategy != crate::config::AuthStrategy::Token
         && let Some(Authorization(basic)) = headers.typed_get::<Authorization<Basic>>()
-        && naust_auth::policy::basic_allows_catalog(&state.auth, basic.username(), basic.password())
+        && naust_auth::policy::basic_allows_catalog(&auth, basic.username(), basic.password())
     {
         return true;
     }
@@ -269,44 +275,34 @@ pub(crate) fn basic_allows_catalog(cfg: &crate::config::Config, user: &str, pass
 }
 
 pub(crate) fn is_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
+    let auth = state.auth_snapshot();
     // Bearer: accept any valid, unexpired token minted by this registry.
     if let Some(token) = bearer_token_from_headers(headers)
         && let Ok(claims) = security::verify_bearer_token_bound_with_keys(
-            &state.config.token_signing_keys,
+            &auth.token_signing_keys,
             token,
-            &state.config.token_service,
-            state.config.token_ttl_secs,
+            &auth.token_service,
+            auth.token_ttl_secs,
         )
         && bearer_claims_are_authenticated(&claims)
     {
         return true;
     }
 
-    if state.config.auth_strategy == crate::config::AuthStrategy::Token {
+    if auth.auth_strategy == crate::config::AuthStrategy::Token {
         return false;
     }
 
     // Basic: accept configured push credentials, user credentials, or robot credentials.
     if let Some(Authorization(basic)) = headers.typed_get::<Authorization<Basic>>() {
         return naust_auth::policy::verify_any_basic_credentials(
-            &state.auth,
+            &auth,
             basic.username(),
             basic.password(),
         );
     }
 
     false
-}
-
-pub(crate) fn verify_direct_basic_access(
-    cfg: &crate::config::Config,
-    user: &str,
-    pass: &str,
-    repo: &crate::registry::CanonicalRepoName,
-    action: &str,
-) -> bool {
-    let auth_cfg = naust_auth::AuthConfig::from(cfg);
-    naust_auth::policy::verify_direct_basic_access(&auth_cfg, user, pass, repo, action)
 }
 
 pub async fn require_auth_middleware(
@@ -354,12 +350,13 @@ pub async fn require_auth_middleware(
         _ => {}
     }
 
+    let auth = state.auth_snapshot();
     let repo = route.repository().map(|r| r.as_str().to_string());
     let is_private_repo = repo
         .as_deref()
-        .map(|r| state.config.is_repo_private(r))
+        .map(|r| auth.is_repo_private(r))
         .unwrap_or(false);
-    let pull_needs_auth = !state.config.anonymous_pull || is_private_repo;
+    let pull_needs_auth = !auth.anonymous_pull || is_private_repo;
 
     // Catalog visibility is only `authorize_catalog` (ADR-015). A catalog-scoped
     // bearer with an empty subject is not enough to pass this gate.
@@ -390,10 +387,10 @@ pub async fn require_auth_middleware(
     // Prefer Bearer for container clients; they typically expect token flows.
     if let Some(token) = bearer_token_from_headers(request.headers()) {
         match security::verify_bearer_token_bound_with_keys(
-            &state.config.token_signing_keys,
+            &auth.token_signing_keys,
             token,
-            &state.config.token_service,
-            state.config.token_ttl_secs,
+            &auth.token_service,
+            auth.token_ttl_secs,
         ) {
             Ok(claims) => {
                 if !security::token_allows_repo_action(&claims, repo_name, required_action) {
@@ -406,7 +403,7 @@ pub async fn require_auth_middleware(
 
                 if (required_action == security::RepoAction::Push
                     || required_action == security::RepoAction::Delete)
-                    && let Some(allowlist) = state.config.push_allow_repos.as_deref()
+                    && let Some(allowlist) = auth.push_allow_repos.as_deref()
                     && !push_repository_allowed(allowlist, canonical_repo)
                 {
                     return errors::denied("push or delete not allowed for this repository")
@@ -425,12 +422,12 @@ pub async fn require_auth_middleware(
     }
 
     // If token-only mode is enabled, do not accept Basic for directly authenticating data requests.
-    if state.config.auth_strategy != crate::config::AuthStrategy::Token
+    if auth.auth_strategy != crate::config::AuthStrategy::Token
         && let Some(Authorization(basic)) = request.headers().typed_get::<Authorization<Basic>>()
     {
         let action_str = required_action.as_str();
-        if verify_direct_basic_access(
-            &state.config,
+        if naust_auth::policy::verify_direct_basic_access(
+            &auth,
             basic.username(),
             basic.password(),
             canonical_repo,

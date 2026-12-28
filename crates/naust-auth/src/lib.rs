@@ -1,4 +1,5 @@
 pub mod error;
+pub mod oidc;
 pub mod policy;
 pub mod rbac;
 pub mod robot_secrets;

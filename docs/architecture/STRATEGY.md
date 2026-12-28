@@ -112,7 +112,8 @@ These six invariants are architectural law — any change that weakens them requ
 
 ### 5.4 Identity & Authentication Strategy
 - **Default mode:** Zero-ops static TOML users/groups/robots (Argon2id) + self-minted HMAC-SHA256 bearer tokens.
-- **Planned enterprise expansion:** Stateless **OIDC/JWKS token verification** inside `crates/naust-auth` (for GitHub Actions, GitLab CI, Kubernetes workload identity, Keycloak) so teams can federate auth without adding a user database.
+- **Enterprise federation:** Stateless **OIDC/JWKS token verification** in `crates/naust-auth` (`oidc.rs`, asymmetric-only RS/ES/EdDSA) paired with server-side JWKS caching (`src/oidc.rs`) and `/token` bearer exchange — enabling GitHub Actions, GitLab CI, Kubernetes workload identity, and Keycloak federation without a user database.
+- **Live auth reload:** Unix `SIGHUP` reloads RBAC, OIDC, and token signing key configuration into a live `RwLock<Arc<AuthConfig>>` snapshot without restart (fail-closed: keeps the previous valid snapshot on error).
 
 ### 5.5 Operational & Observability Strategy
 - Primary packaging targets: Linux OCI containers, `systemd` units, `.deb`, and `.rpm` ([ADR-017](../adr/adr-017-ship-what-ci-can-prove.md)).
@@ -127,7 +128,7 @@ These six invariants are architectural law — any change that weakens them requ
 |---|---|---|---|
 | **Horizon 1: Structural Clarity** *(Done)* | Eliminate remaining monoliths and keep docs/workspace aligned | 1. Unified Cargo workspace (`crates/naust-*`) *(Done)*<br>2. `RefIndexPort` + `ManifestRefLookup` + clean ADR index *(Done)*<br>3. Decompose `src/proxy.rs` into `src/proxy/{mod,patterns,egress,cache_index,tests}.rs` *(Done)*<br>4. Keep `docs/architecture/README.md` synced to workspace *(Done)* | All workspace & integration tests green |
 | **Horizon 2: Durability Modernization** *(Done)* | Eliminate unmaintained `sled 0.34` dependency | 1. Migrate `BlobRefIndex` (`RefIndexPort`) to `redb 5` *(Done)*<br>2. Migrate proxy cache index (`src/proxy/cache_index.rs`) to `redb 5` *(Done)*<br>3. Remove `sled` from `Cargo.toml` and `Cargo.lock` *(Done)* | `sled` removed from `Cargo.lock`; crash/adversarial GC & lifecycle suites 100% green |
-| **Horizon 3: Enterprise Self-Hosting** *(Later)* | High-leverage operational features without breaking zero-ops | 1. Stateless OIDC/JWKS verifier in `crates/naust-auth`<br>2. Live RBAC config reload (SIGHUP / watch, matching TLS reload)<br>3. Expanded Prometheus metrics for GC/pin/upload health | Federated CI pulls/pushes work without static robot secrets; zero external DBs added |
+| **Horizon 3: Enterprise Self-Hosting** *(Done)* | High-leverage operational features without breaking zero-ops | 1. Stateless OIDC/JWKS verifier in `crates/naust-auth` + JWKS cache & `/token` exchange *(Done)*<br>2. Live RBAC/OIDC/signing-key config reload on Unix `SIGHUP` (fail-closed) *(Done)*<br>3. Expanded Prometheus metrics for OIDC exchanges/denials, auth reloads/errors, high-pressure mode, GC, and ref-index *(Done)* | Federated CI pulls/pushes work without static robot secrets; zero external DBs added |
 
 ---
 

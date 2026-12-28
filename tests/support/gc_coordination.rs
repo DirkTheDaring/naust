@@ -1142,6 +1142,8 @@ pub fn test_config(fs_root: PathBuf, ref_index_path: PathBuf) -> Config {
         push_implies_delete: false,
         auth_strategy: AuthStrategy::Token,
         anonymous_pull: true,
+        oidc: naust_auth::oidc::OidcConfig::default(),
+        config_paths: Vec::new(),
         private_name_prefixes: naust::config::default_private_name_prefixes(),
         star_grants_catalog: true,
         storage_backend: StorageBackend::Filesystem,

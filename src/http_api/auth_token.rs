@@ -83,12 +83,13 @@ pub async fn token(
     let basic = headers
         .typed_get::<Authorization<Basic>>()
         .map(|Authorization(b)| (b.username().to_string(), b.password().to_string()));
+    let bearer_oidc = crate::auth::bearer_token_from_headers(&headers);
 
-    // … delegate (R4/KI-26: the token bypass is closed — issuance lives in
-    // TokenService) …
+    // … delegate (R4/KI-26 + Horizon 3 OIDC exchange: issuance lives in TokenService) …
     let outcome = state
         .token_svc
-        .issue(service_param.as_deref(), &scopes_raw, basic);
+        .issue_async(service_param.as_deref(), &scopes_raw, basic, bearer_oidc)
+        .await;
 
     // … format.
     match outcome {

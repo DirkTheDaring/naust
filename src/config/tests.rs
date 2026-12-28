@@ -1413,3 +1413,69 @@ tag_listing_max_payload_bytes = 10
             },
         );
     }
+
+    #[test]
+    fn oidc_config_toml_parses_and_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oidc.toml");
+        std::fs::write(
+            &path,
+            r#"
+[auth.oidc]
+enabled = true
+
+[[auth.oidc.issuers]]
+name = "github"
+issuer = "https://token.actions.githubusercontent.com"
+jwks_uri = "https://token.actions.githubusercontent.com/.well-known/jwks"
+audiences = ["registry.example.com"]
+max_ttl_secs = 600
+
+[[auth.oidc.issuers.rules]]
+claim = "repository_owner"
+value = "my-org"
+allow_catalog = true
+
+[[auth.oidc.issuers.rules.grants]]
+repo_prefix = "my-org/"
+actions = ["pull", "push"]
+"#,
+        )
+        .unwrap();
+
+        let cfg = Config::from_env_with_files(&[path.clone()]).expect("valid oidc config");
+        assert!(cfg.oidc.enabled);
+        assert_eq!(cfg.oidc.issuers.len(), 1);
+        assert_eq!(cfg.oidc.issuers[0].name, "github");
+        assert_eq!(cfg.oidc.issuers[0].max_ttl_secs, Some(600));
+        assert_eq!(cfg.oidc.issuers[0].rules.len(), 1);
+        assert_eq!(cfg.oidc.issuers[0].rules[0].claim, "repository_owner");
+        assert_eq!(cfg.oidc.issuers[0].rules[0].value, "my-org");
+        assert!(cfg.oidc.issuers[0].rules[0].allow_catalog);
+        assert_eq!(cfg.oidc.issuers[0].rules[0].grants.len(), 1);
+        assert_eq!(cfg.config_paths, vec![path]);
+
+        // Reject non-HTTPS non-loopback jwks_uri
+        let bad_path = dir.path().join("oidc_bad.toml");
+        std::fs::write(
+            &bad_path,
+            r#"
+[auth.oidc]
+enabled = true
+
+[[auth.oidc.issuers]]
+name = "insecure"
+issuer = "https://idp.example.com"
+jwks_uri = "http://idp.example.com/jwks"
+"#,
+        )
+        .unwrap();
+        let err = Config::from_env_with_files(&[bad_path]).expect_err("must reject http jwks_uri");
+        assert!(matches!(
+            err,
+            ConfigError::InvalidValue {
+                field: "auth.oidc.issuers[].jwks_uri",
+                ..
+            }
+        ));
+    }

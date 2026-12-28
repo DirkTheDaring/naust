@@ -13,8 +13,8 @@ mod workers;
 pub use router::build_router;
 pub(crate) use tls_bootstrap::try_acme_renewal;
 pub use workers::{
-    spawn_blob_gc_scheduler, spawn_fd_diagnostics_logger, spawn_proxy_gc, spawn_proxy_scrub,
-    spawn_upload_reaper,
+    reload_auth_from_config_paths, spawn_auth_reload_listener, spawn_blob_gc_scheduler,
+    spawn_fd_diagnostics_logger, spawn_proxy_gc, spawn_proxy_scrub, spawn_upload_reaper,
 };
 
 use tls_bootstrap::maybe_generate_tls_certs;
@@ -114,6 +114,7 @@ pub async fn run_server_supervisor(
     spawn_proxy_gc(&supervisor, state.clone()).await;
     spawn_proxy_scrub(&supervisor, state.clone()).await;
     spawn_fd_diagnostics_logger(&supervisor, state.clone()).await;
+    spawn_auth_reload_listener(&supervisor, state.clone()).await;
 
     injector.record_event("workers_spawned").await;
     if let Err(e) = injector.on_phase(StartupPhase::WorkersSpawned).await {

@@ -60,6 +60,7 @@ pub struct AuthConfig {
     pub push_allow_repos: Option<Vec<naust_types::RepositoryAccessPattern>>,
     pub robots: RobotsConfig,
     pub users: UsersConfig,
+    pub oidc: crate::oidc::OidcConfig,
     pub token_service: String,
     pub token_signing_keys: Vec<TokenSigningKey>,
     pub token_ttl_secs: u64,

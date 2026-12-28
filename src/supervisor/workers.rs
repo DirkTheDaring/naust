@@ -554,3 +554,79 @@ pub async fn spawn_blob_gc_scheduler(
         .await;
 }
 
+/// Reloads auth/RBAC/OIDC configuration from the server's configured file paths
+/// (plus environment overrides) and swaps the live `AuthConfig` snapshot.
+///
+/// Fail-closed: if reading or validating the config fails, the previously active
+/// `AuthConfig` remains in force and `auth_config_reload_errors_total` is incremented.
+pub fn reload_auth_from_config_paths(state: &AppState) -> Result<(), String> {
+    let reloaded = if state.config.config_paths.is_empty() {
+        Config::from_env()
+    } else {
+        Config::from_env_with_files(&state.config.config_paths)
+    };
+
+    match reloaded {
+        Ok(cfg) => {
+            let new_auth = Arc::new(naust_auth::AuthConfig::from(&cfg));
+            let users_count = new_auth.users.accounts.len();
+            let robots_count = new_auth.robots.accounts.len();
+            let oidc_issuers = new_auth.oidc.issuers.len();
+            state.reload_auth(new_auth);
+            state.auth_metrics.inc_auth_config_reloads();
+            tracing::info!(
+                users = users_count,
+                robots = robots_count,
+                oidc_issuers,
+                "auth config reloaded cleanly"
+            );
+            Ok(())
+        }
+        Err(err) => {
+            state.auth_metrics.inc_auth_config_reload_errors();
+            let msg = format!("auth config reload failed (keeping previous config): {err}");
+            tracing::warn!(error = %err, "auth config reload failed; keeping previous valid auth config");
+            Err(msg)
+        }
+    }
+}
+
+/// Spawns a supervised Unix `SIGHUP` listener that hot-reloads auth/RBAC/OIDC
+/// configuration without restarting the server or dropping active connections.
+pub async fn spawn_auth_reload_listener(supervisor: &TaskSupervisor, state: AppState) {
+    #[cfg(unix)]
+    {
+        supervisor
+            .spawn(
+                "auth_reload_listener",
+                TaskClassification::LongLivedTask,
+                move |token| async move {
+                    use tokio::signal::unix::{SignalKind, signal};
+                    let mut sighup = match signal(SignalKind::hangup()) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to install SIGHUP handler for live auth reload");
+                            return;
+                        }
+                    };
+                    loop {
+                        tokio::select! {
+                            _ = token.cancelled() => break,
+                            recv = sighup.recv() => {
+                                if recv.is_none() {
+                                    break;
+                                }
+                                let _ = reload_auth_from_config_paths(&state);
+                            }
+                        }
+                    }
+                },
+            )
+            .await;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (supervisor, state);
+    }
+}
+

@@ -34,6 +34,7 @@ fs2 = "0.4"
 futures-util = "0.3"
 hex = "0.4"
 hmac = "0.13"
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 libc = "0.2"
 redb = "5"
 regex = "1"
@@ -71,6 +72,7 @@ headers = "0.4"
 hex.workspace = true
 http = "1"
 ipnet = "2"
+jsonwebtoken.workspace = true
 base64.workspace = true
 clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "stream", "query"] }
