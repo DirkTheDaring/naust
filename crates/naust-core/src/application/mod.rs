@@ -10,7 +10,10 @@ pub mod tags;
 
 pub use blob::BlobMutationService;
 pub use blob_read::{BlobGetResult, BlobHeadResult, BlobReadService};
-pub use catalog::{CatalogPage, CatalogQueryParams, CatalogQueryService};
+pub use catalog::{
+    CatalogPage, CatalogQueryParams, CatalogQueryService, EnrichedTagEntry, EnrichedTagPage,
+    MAX_ENRICHED_TAGS_PAGE,
+};
 pub use errors::{
     BlobMutationError, BlobReadError, CatalogQueryError, ManifestMutationError, ManifestReadError,
     ReferrersQueryError, TagQueryError,

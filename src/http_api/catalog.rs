@@ -198,6 +198,11 @@ pub async fn meta_orgs(
     orgs.sort();
     orgs.dedup();
 
+    let search_q = normalized_search_query(&query);
+    if let Some(ref q) = search_q {
+        orgs.retain(|o| o.to_ascii_lowercase().contains(q.as_str()));
+    }
+
     let total = orgs.len();
     let n_opt = query.get("n").and_then(|s| s.parse::<usize>().ok());
     let n = n_opt.unwrap_or(usize::MAX);
@@ -236,7 +241,11 @@ pub async fn meta_orgs(
         )
     {
         let last_org = url_encode_component(last_org);
-        let link = format!("</_meta/orgs?n={n_raw}&last={last_org}>; rel=\"next\"");
+        let mut link = format!("</_meta/orgs?n={n_raw}&last={last_org}");
+        if let Some(ref q) = search_q {
+            link.push_str(&format!("&q={}", url_encode_component(q)));
+        }
+        link.push_str(">; rel=\"next\"");
         if let Ok(v) = http::HeaderValue::from_str(&link) {
             resp_headers.insert(http::header::LINK, v);
         }
@@ -356,7 +365,16 @@ pub async fn meta_repo(
         Err(_) => return errors::internal_error().into_response(),
     };
 
-    let payload = repo_meta_from_timestamps(&name, ts);
+    let tag_count = match state.tag_query_service.list_tags(&name, None).await {
+        Ok(tags) => tags.len(),
+        Err(crate::application::TagQueryError::NotFound) => 0,
+        Err(_) => return errors::internal_error().into_response(),
+    };
+
+    let mut payload = repo_meta_from_timestamps(&name, ts);
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("tag_count".to_string(), serde_json::json!(tag_count));
+    }
     let bytes = match serde_json::to_vec(&payload) {
         Ok(b) => b,
         Err(_) => return errors::internal_error().into_response(),
@@ -386,6 +404,10 @@ pub async fn meta_catalog(
     if let Some(org) = query.get("org") {
         let prefix = format!("{org}/");
         repos.retain(|r| r == org || r.starts_with(&prefix));
+    }
+    let search_q = normalized_search_query(&query);
+    if let Some(ref q) = search_q {
+        repos.retain(|r| r.to_ascii_lowercase().contains(q.as_str()));
     }
     repos.sort();
 
@@ -486,6 +508,15 @@ pub async fn meta_catalog(
             let org = url_encode_component(org);
             link.push_str(&format!("&org={org}"));
         }
+        if let Some(ref q) = search_q {
+            link.push_str(&format!("&q={}", url_encode_component(q)));
+        }
+        if include_tags && !include_platforms {
+            link.push_str("&include_tags=true");
+        }
+        if include_platforms {
+            link.push_str("&include_platforms=true");
+        }
         link.push_str(">; rel=\"next\"");
         if let Ok(v) = http::HeaderValue::from_str(&link) {
             resp_headers.insert(http::header::LINK, v);
@@ -493,4 +524,501 @@ pub async fn meta_catalog(
     }
 
     (StatusCode::OK, resp_headers, Body::from(bytes)).into_response()
+}
+
+fn normalized_search_query(query: &HashMap<String, String>) -> Option<String> {
+    let raw = query.get("q")?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let capped: String = raw.chars().take(256).collect();
+    Some(capped.to_ascii_lowercase())
+}
+
+/// Paginated, enriched tag listing for UI tables (`GET /_meta/tags/{*name}`).
+///
+/// Enforces repository pull authorization (`RepoAction::Pull`) so users with
+/// repository-scoped tokens (without catalog access) can inspect tags while
+/// private repositories remain protected (ADR-024).
+pub async fn meta_repo_tags(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if crate::registry::CanonicalRepoName::parse(&name).is_err() {
+        return errors::name_invalid().into_response();
+    }
+
+    if let Err(resp) = crate::auth::authorize_repo_action(
+        &state,
+        &headers,
+        &name,
+        crate::security::RepoAction::Pull,
+    ) {
+        return resp;
+    }
+
+    let n = query
+        .get("n")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(25)
+        .clamp(1, crate::application::MAX_ENRICHED_TAGS_PAGE);
+    let last = query.get("last").map(|s| s.as_str());
+    let include_platforms = query_bool(&query, "include_platforms");
+
+    let page = match state
+        .catalog_query_service
+        .list_enriched_tags_page(&name, n, last, include_platforms, None)
+        .await
+    {
+        Ok(p) => p,
+        Err(crate::application::CatalogQueryError::Storage(StorageError::NotFound)) => {
+            return errors::name_unknown().into_response();
+        }
+        Err(crate::application::CatalogQueryError::Storage(StorageError::InvalidRepoName(_))) => {
+            return errors::name_invalid().into_response();
+        }
+        Err(_) => return errors::internal_error().into_response(),
+    };
+
+    let payload = serde_json::json!({
+        "repo": page.repo,
+        "total": page.total,
+        "tags": page.tags,
+    });
+    let bytes = match serde_json::to_vec(&payload) {
+        Ok(b) => b,
+        Err(_) => return errors::internal_error().into_response(),
+    };
+
+    let mut resp_headers = registry_headers();
+    resp_headers.insert("Content-Type", "application/json".parse().unwrap());
+    resp_headers.insert("Content-Length", bytes.len().to_string().parse().unwrap());
+    resp_headers.insert(http::header::CACHE_CONTROL, "no-store".parse().unwrap());
+    if page.has_more
+        && let Some(ref next_last) = page.next_last
+    {
+        let mut link = format!(
+            "</_meta/tags/{name}?n={n}&last={}",
+            url_encode_component(next_last)
+        );
+        if include_platforms {
+            link.push_str("&include_platforms=true");
+        }
+        link.push_str(">; rel=\"next\"");
+        if let Ok(v) = http::HeaderValue::from_str(&link) {
+            resp_headers.insert(http::header::LINK, v);
+        }
+    }
+
+    (StatusCode::OK, resp_headers, Body::from(bytes)).into_response()
+}
+
+/// Caller identity and UI capability check (`GET /_meta/whoami`).
+///
+/// Always returns `200 OK` (with `Cache-Control: no-store`) describing only
+/// what the presented credentials prove — never leaking RBAC policy tables.
+/// When `?repo=<name>` is passed, evaluates `pull`/`push`/`delete` against the
+/// presented credentials for conditional UI rendering.
+pub async fn meta_whoami(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let caller = crate::auth::inspect_caller(&state, &headers);
+    let scopes_json: Vec<serde_json::Value> = caller
+        .scopes
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "type": s.typ,
+                "name": s.name,
+                "actions": s.actions,
+            })
+        })
+        .collect();
+
+    let mut payload = serde_json::json!({
+        "authenticated": caller.authenticated,
+        "subject": caller.subject,
+        "auth_method": caller.auth_method,
+        "anonymous_pull": caller.anonymous_pull,
+        "can_catalog": caller.can_catalog,
+        "scopes": scopes_json,
+    });
+
+    if let Some(repo) = query.get("repo") {
+        if crate::registry::CanonicalRepoName::parse(repo).is_err() {
+            return errors::name_invalid().into_response();
+        }
+        let pull = crate::auth::authorize_repo_action(
+            &state,
+            &headers,
+            repo,
+            crate::security::RepoAction::Pull,
+        )
+        .is_ok();
+        let push = crate::auth::authorize_repo_action(
+            &state,
+            &headers,
+            repo,
+            crate::security::RepoAction::Push,
+        )
+        .is_ok();
+        let delete = crate::auth::authorize_repo_action(
+            &state,
+            &headers,
+            repo,
+            crate::security::RepoAction::Delete,
+        )
+        .is_ok();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "repo_actions".to_string(),
+                serde_json::json!({
+                    "repo": repo,
+                    "pull": pull,
+                    "push": push,
+                    "delete": delete,
+                }),
+            );
+        }
+    }
+
+    let bytes = match serde_json::to_vec(&payload) {
+        Ok(b) => b,
+        Err(_) => return errors::internal_error().into_response(),
+    };
+
+    let mut resp_headers = registry_headers();
+    resp_headers.insert("Content-Type", "application/json".parse().unwrap());
+    resp_headers.insert("Content-Length", bytes.len().to_string().parse().unwrap());
+    resp_headers.insert(http::header::CACHE_CONTROL, "no-store".parse().unwrap());
+
+    (StatusCode::OK, resp_headers, Body::from(bytes)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::security::{TokenScope, issue_bearer_token_with_key};
+    use axum::body::Body;
+    use http::{Request, StatusCode};
+    use sha2::Digest as _;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tower::ServiceExt as _;
+
+    fn now_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    async fn setup_meta_app() -> (axum::Router, Arc<crate::config::Config>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let fs_root = dir.path().join("registry");
+        std::fs::create_dir_all(&fs_root).unwrap();
+        let mut cfg = crate::config::Config::from_env().unwrap();
+        cfg.fs_root = fs_root.clone();
+        cfg.anonymous_pull = true;
+        cfg.users.enabled = true;
+        cfg.private_name_prefixes = vec!["secret".to_string()];
+        cfg.token_service = "registry.local".to_string();
+        cfg.token_signing_key = "meta-test-signing-key-12345".to_string();
+        cfg.token_signing_keys = vec![crate::security::TokenSigningKey {
+            kid: "k1".to_string(),
+            key: cfg.token_signing_key.clone(),
+        }];
+        cfg.token_signing_key_ephemeral = false;
+        let cfg = Arc::new(cfg);
+
+        let storage = Arc::new(crate::storage::fs::FsStorage::new(
+            fs_root,
+            cfg.max_upload_bytes,
+        ));
+        let wiring = crate::storage::ports::StorageWiring::from_backend(storage.clone());
+
+        let manifest_json = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "size": 2,
+                "digest": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+            },
+            "layers": []
+        });
+        let manifest_bytes = bytes::Bytes::from(serde_json::to_vec(&manifest_json).unwrap());
+        let mut hasher = sha2::Sha256::new();
+        sha2::Digest::update(&mut hasher, &manifest_bytes);
+        let digest = crate::registry::digest::Digest::parse(&format!(
+            "sha256:{}",
+            hex::encode(sha2::Digest::finalize(hasher))
+        ))
+        .unwrap();
+
+        for (repo, tags) in [
+            ("acme/team/app", vec!["v1", "v2", "v3"]),
+            ("library/alpine", vec!["latest"]),
+            ("secret/internal", vec!["prod"]),
+        ] {
+            wiring
+                .manifest_lifecycle()
+                .put_manifest(repo, &digest, manifest_bytes.clone())
+                .await
+                .unwrap();
+            for t in tags {
+                wiring
+                    .manifest_lifecycle()
+                    .set_tag(repo, t, &digest)
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let state = crate::app_state::AppState::new_test(cfg.clone(), storage, None);
+        let app = crate::supervisor::build_router(state);
+        (app, cfg, dir)
+    }
+
+    #[tokio::test]
+    async fn meta_tags_paginates_multi_segment_repo_and_enforces_pull_auth() {
+        let (app, cfg, _dir) = setup_meta_app().await;
+
+        // 1. Public multi-segment repo: page 1 (n=2)
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_meta/tags/acme/team/app?n=2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let link = res
+            .headers()
+            .get(http::header::LINK)
+            .expect("must include Link header")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(link.contains("/_meta/tags/acme/team/app?n=2&last=v2"));
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["repo"], "acme/team/app");
+        assert_eq!(body["total"], 3);
+        assert_eq!(body["tags"].as_array().unwrap().len(), 2);
+        assert_eq!(body["tags"][0]["tag"], "v1");
+        assert_eq!(body["tags"][1]["tag"], "v2");
+        assert!(body["tags"][0]["size_bytes"].as_u64().unwrap() > 0);
+        assert!(body["tags"][0].get("platforms").is_none());
+
+        // 2. Page 2 with include_platforms=true
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_meta/tags/acme/team/app?n=2&last=v2&include_platforms=true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(res.headers().get(http::header::LINK).is_none());
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["tags"].as_array().unwrap().len(), 1);
+        assert_eq!(body["tags"][0]["tag"], "v3");
+        assert_eq!(body["tags"][0]["kind"], "manifest");
+
+        // 3. Private repo requires repository pull token (anonymous -> 401)
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_meta/tags/secret/internal")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // 4. Repository-scoped pull token (without catalog scope!) succeeds
+        let now = now_secs();
+        let pull_tok = issue_bearer_token_with_key(
+            &cfg.token_signing_keys[0],
+            &cfg.token_service,
+            Some("ci-bot"),
+            &[TokenScope {
+                typ: "repository".to_string(),
+                name: "secret/internal".to_string(),
+                actions: vec!["pull".to_string()],
+            }],
+            now,
+            now + 300,
+        )
+        .unwrap();
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_meta/tags/secret/internal")
+                    .header(http::header::AUTHORIZATION, format!("Bearer {pull_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn meta_whoami_and_search_and_repo_tag_count() {
+        let (app, cfg, _dir) = setup_meta_app().await;
+
+        // 1. Anonymous whoami
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_meta/whoami?repo=acme/team/app")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["authenticated"], false);
+        assert_eq!(body["auth_method"], "anonymous");
+        assert_eq!(body["repo_actions"]["pull"], true);
+        assert_eq!(body["repo_actions"]["delete"], false);
+
+        // 2. Authenticated bearer whoami with delete scope on secret/internal
+        let now = now_secs();
+        let tok = issue_bearer_token_with_key(
+            &cfg.token_signing_keys[0],
+            &cfg.token_service,
+            Some("alice"),
+            &[TokenScope {
+                typ: "repository".to_string(),
+                name: "secret/internal".to_string(),
+                actions: vec!["pull".to_string(), "delete".to_string()],
+            }],
+            now,
+            now + 300,
+        )
+        .unwrap();
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_meta/whoami?repo=secret/internal")
+                    .header(http::header::AUTHORIZATION, format!("Bearer {tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["authenticated"], true);
+        assert_eq!(body["subject"], "alice");
+        assert_eq!(body["auth_method"], "bearer");
+        assert_eq!(body["repo_actions"]["pull"], true);
+        assert_eq!(body["repo_actions"]["push"], false);
+        assert_eq!(body["repo_actions"]["delete"], true);
+
+        // 3. Search ?q=secret as anonymous is challenged (401) when users are enabled
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_meta/catalog?q=secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        // 4. With catalog token: search ?q=a finds matching repos case-insensitively and preserves q in Link
+        let cat_tok = issue_bearer_token_with_key(
+            &cfg.token_signing_keys[0],
+            &cfg.token_service,
+            Some("alice"),
+            &[TokenScope {
+                typ: "registry".to_string(),
+                name: "catalog".to_string(),
+                actions: vec!["*".to_string()],
+            }],
+            now,
+            now + 300,
+        )
+        .unwrap();
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_meta/catalog?q=a&n=1")
+                    .header(http::header::AUTHORIZATION, format!("Bearer {cat_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let link = res
+            .headers()
+            .get(http::header::LINK)
+            .expect("must have next link")
+            .to_str()
+            .unwrap();
+        assert!(link.contains("&q=a"));
+
+        // 5. /_meta/repos/{*name} includes tag_count
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_meta/repos/acme/team/app")
+                    .header(http::header::AUTHORIZATION, format!("Bearer {cat_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["tag_count"], 3);
+    }
 }

@@ -2,7 +2,7 @@
 
 - **Role:** canonical description of what `naust` implements — components, responsibilities, boundaries, and important flows. Supersedes the archived living inventory (`../outdated/architecture/current-state.md`) and any archived note that disagrees.
 - **Updated:** 2026-12-28 — reflects the unified Cargo workspace (`crates/naust-*`), `naust-types`, `naust-auth` (with stateless OIDC/JWKS), `redb 5` local indexes, `SIGHUP` live auth reload, `/readyz` + expanded `/metrics`, and decomposed `src/supervisor/`, `src/config/`, and `src/proxy/` ([ADR-023](../adr/adr-023-crate-graph-and-domain-ports.md), [ADR-024](../adr/adr-024-security-and-trust-boundaries.md), [ADR-025](../adr/adr-025-redb-oidc-and-live-auth-reload.md)).
-- Related: **north-star strategy [`STRATEGY.md`](STRATEGY.md)** · decisions [`../adr/README.md`](../adr/README.md) · requirements [`../requirements.md`](../requirements.md) · remaining work [`../technical-debt.md`](../technical-debt.md) · data model [`data-model.md`](data-model.md) · operations [`../operations.md`](../operations.md).
+- Related: **north-star strategy [`STRATEGY.md`](STRATEGY.md)** · **UI implementer API [`../ui-api.md`](../ui-api.md)** · decisions [`../adr/README.md`](../adr/README.md) · requirements [`../requirements.md`](../requirements.md) · remaining work [`../technical-debt.md`](../technical-debt.md) · data model [`data-model.md`](data-model.md) · operations [`../operations.md`](../operations.md).
 
 ## 1. What the process is
 

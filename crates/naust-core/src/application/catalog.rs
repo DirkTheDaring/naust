@@ -3,6 +3,29 @@ use super::proxy::ProxyTarget;
 use crate::storage::ports::{BlobCasReader, ManifestReader, RepositoryCatalogReader, TagReader};
 use std::sync::Arc;
 
+pub const MAX_ENRICHED_TAGS_PAGE: usize = 100;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct EnrichedTagEntry {
+    pub tag: String,
+    pub digest: String,
+    pub media_type: String,
+    pub size_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platforms: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnrichedTagPage {
+    pub repo: String,
+    pub tags: Vec<EnrichedTagEntry>,
+    pub total: usize,
+    pub has_more: bool,
+    pub next_last: Option<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CatalogQueryParams {
     pub n: Option<usize>,
@@ -227,8 +250,126 @@ impl CatalogQueryService {
             "tag": tag,
             "digest": digest.as_str(),
             "media_type": meta.media_type,
+            "size_bytes": meta.size,
             "kind": kind,
             "platforms": platforms,
         }))
+    }
+
+    /// Paginated, enriched tag listing for UI metadata (`/_meta/tags/{*name}`).
+    ///
+    /// Clamps page size to `1..=MAX_ENRICHED_TAGS_PAGE` and resolves manifest
+    /// metadata (and optionally platforms) concurrently for the current page only.
+    pub async fn list_enriched_tags_page(
+        &self,
+        repo: &str,
+        n: usize,
+        last: Option<&str>,
+        include_platforms: bool,
+        proxy_target: Option<&ProxyTarget>,
+    ) -> Result<EnrichedTagPage, CatalogQueryError> {
+        use futures_util::StreamExt as _;
+
+        crate::registry::canonical_name::CanonicalRepoName::parse(repo).map_err(|_| {
+            CatalogQueryError::Storage(crate::storage::StorageError::InvalidRepoName(
+                repo.to_string(),
+            ))
+        })?;
+
+        let tag_reader: &dyn TagReader = proxy_target
+            .map(|t| t.cache_storage.as_tag_reader())
+            .unwrap_or(self.tag_reader.as_ref());
+        let manifest_reader: &dyn ManifestReader = proxy_target
+            .map(|t| t.cache_storage.as_manifest_reader())
+            .unwrap_or(self.manifest_reader.as_ref());
+
+        let mut all_tags = tag_reader
+            .list_tags(repo)
+            .await
+            .map_err(CatalogQueryError::Storage)?;
+        all_tags.sort();
+
+        let total = all_tags.len();
+        let page_size = n.clamp(1, MAX_ENRICHED_TAGS_PAGE);
+        let start_idx = match last {
+            Some(cursor) => all_tags
+                .iter()
+                .position(|t| t.as_str() > cursor)
+                .unwrap_or(total),
+            None => 0,
+        };
+        let end_idx = start_idx.saturating_add(page_size).min(total);
+        let page_tags: Vec<String> = all_tags
+            .into_iter()
+            .skip(start_idx)
+            .take(end_idx.saturating_sub(start_idx))
+            .collect();
+        let has_more = end_idx < total;
+        let next_last = if has_more {
+            page_tags.last().cloned()
+        } else {
+            None
+        };
+
+        let entries: Vec<EnrichedTagEntry> = futures_util::stream::iter(page_tags)
+            .map(|tag| async move {
+                if include_platforms {
+                    match self
+                        .tag_platforms_for_repo(repo, &tag, proxy_target)
+                        .await
+                    {
+                        Ok(val) => Some(EnrichedTagEntry {
+                            tag,
+                            digest: val
+                                .get("digest")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string(),
+                            media_type: val
+                                .get("media_type")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or_default()
+                                .to_string(),
+                            size_bytes: val
+                                .get("size_bytes")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0),
+                            kind: val
+                                .get("kind")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string()),
+                            platforms: val.get("platforms").and_then(|v| v.as_array()).map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                                    .collect()
+                            }),
+                        }),
+                        Err(_) => None,
+                    }
+                } else {
+                    let digest = tag_reader.resolve_tag(repo, &tag).await.ok()?;
+                    let meta = manifest_reader.head_manifest(repo, &digest).await.ok()?;
+                    Some(EnrichedTagEntry {
+                        tag,
+                        digest: digest.as_str().to_string(),
+                        media_type: meta.media_type,
+                        size_bytes: meta.size,
+                        kind: None,
+                        platforms: None,
+                    })
+                }
+            })
+            .buffered(16)
+            .filter_map(|opt| async move { opt })
+            .collect()
+            .await;
+
+        Ok(EnrichedTagPage {
+            repo: repo.to_string(),
+            tags: entries,
+            total,
+            has_more,
+            next_last,
+        })
     }
 }

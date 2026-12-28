@@ -305,6 +305,69 @@ pub(crate) fn is_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
     false
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct CallerIdentity {
+    pub authenticated: bool,
+    pub subject: Option<String>,
+    pub auth_method: &'static str,
+    pub anonymous_pull: bool,
+    pub can_catalog: bool,
+    pub scopes: Vec<security::TokenScope>,
+}
+
+/// Inspects the presented HTTP credentials against the live `AuthConfig` snapshot
+/// without disclosing policy tables or confirming non-presented accounts.
+pub(crate) fn inspect_caller(state: &AppState, headers: &HeaderMap) -> CallerIdentity {
+    let auth = state.auth_snapshot();
+    let can_catalog = matches!(authorize_catalog(state, headers), CatalogAccess::Full);
+
+    if let Some(token) = bearer_token_from_headers(headers)
+        && let Ok(claims) = security::verify_bearer_token_bound_with_keys(
+            &auth.token_signing_keys,
+            token,
+            &auth.token_service,
+            auth.token_ttl_secs,
+        )
+    {
+        let authenticated = bearer_claims_are_authenticated(&claims);
+        return CallerIdentity {
+            authenticated,
+            subject: claims.sub,
+            auth_method: if authenticated { "bearer" } else { "anonymous" },
+            anonymous_pull: auth.anonymous_pull,
+            can_catalog,
+            scopes: claims.scopes,
+        };
+    }
+
+    if auth.auth_strategy != crate::config::AuthStrategy::Token
+        && let Some(Authorization(basic)) = headers.typed_get::<Authorization<Basic>>()
+        && naust_auth::policy::verify_any_basic_credentials(
+            &auth,
+            basic.username(),
+            basic.password(),
+        )
+    {
+        return CallerIdentity {
+            authenticated: true,
+            subject: Some(basic.username().to_string()),
+            auth_method: "basic",
+            anonymous_pull: auth.anonymous_pull,
+            can_catalog,
+            scopes: Vec::new(),
+        };
+    }
+
+    CallerIdentity {
+        authenticated: false,
+        subject: None,
+        auth_method: "anonymous",
+        anonymous_pull: auth.anonymous_pull,
+        can_catalog,
+        scopes: Vec::new(),
+    }
+}
+
 pub async fn require_auth_middleware(
     State(state): State<AppState>,
     request: Request<Body>,

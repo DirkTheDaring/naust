@@ -1,0 +1,344 @@
+# Naust UI Implementer API Guide
+
+- **Audience:** Implementers of an external UI daemon (e.g., `naust-ui`, a separate Rust BFF/web service) talking to Naust over HTTP/HTTPS.
+- **Applies to:** Naust `v0.9+` (OCI Distribution Spec v1.1 + `/_meta/*` + `/_admin/gc/*` + `/healthz`, `/readyz`, `/metrics`).
+- **Design Principle:** Naust is a zero-JS, zero-CORS OCI registry. The UI daemon acts as a **Backend-for-Frontend (BFF)**: browsers talk to `naust-ui` (HTML/SSR/HTMX or SPA + HttpOnly session cookies), and `naust-ui` talks to `naust` over loopback or a private network using short-lived Naust Bearer tokens.
+
+---
+
+## 1. Connection & Authentication Model
+
+### 1.1 Recommended BFF Topology
+
+```text
+Browser ──(HTTPS + HttpOnly Cookie)──► naust-ui (Rust BFF) ──(HTTP/HTTPS + Bearer JWT)──► naust
+```
+
+- **No CORS needed on Naust:** Because `naust-ui` proxies/aggregates calls server-side, registry credentials and signing tokens never enter browser `localStorage`.
+- **Two ways to obtain a Naust Bearer token (`GET /token`):**
+  1. **User/Robot Basic Auth:** `naust-ui` exchanges a user's username/password (or service robot) at `GET /token` for a short-lived HMAC-SHA256 Bearer token.
+  2. **OIDC Federation (Recommended for SSO):** `naust-ui` runs the OIDC Authorization Code flow with your IdP (Keycloak, Entra ID, Okta, GitHub, etc.), receives the user's OIDC JWT, and exchanges it at `GET /token` with `Authorization: Bearer <oidc-jwt>`.
+
+### 1.2 Minting Scoped Tokens (`GET /token` or `POST /token`)
+
+```http
+GET /token?service=<token_service>&scope=registry:catalog:*&scope=repository:acme/app:pull,delete HTTP/1.1
+Authorization: Basic <base64(user:pass)>
+```
+*(or `Authorization: Bearer <external-oidc-jwt>` when `[auth.oidc]` is enabled on Naust).*
+
+- **Multiple scopes:** Repeat the `scope=` query parameter (`scope=...&scope=...`).
+- **Scope grammar:**
+  - Catalog & `/_meta/orgs`, `/_meta/catalog`, `/_meta/repos/*`: `registry:catalog:*`
+  - Repository actions: `repository:<canonical-repo>:<actions>` where `<actions>` is a comma-separated subset of `pull`, `push`, `delete`.
+  - **Important (ADR-024):** Wildcard repository scopes (`repository:*:pull` or `repository:acme/*:pull`) are rejected. Request exact repository names for per-repo actions, and `registry:catalog:*` for browsing.
+- **Response (`200 OK`):**
+```json
+{
+  "token": "eyJ...",
+  "access_token": "eyJ...",
+  "expires_in": 900,
+  "issued_at": "2026-12-28T12:00:00Z",
+  "access": [
+    { "type": "registry", "name": "catalog", "actions": ["*"] },
+    { "type": "repository", "name": "acme/app", "actions": ["pull", "delete"] }
+  ],
+  "scopes": [
+    { "type": "registry", "name": "catalog", "actions": ["*"] },
+    { "type": "repository", "name": "acme/app", "actions": ["pull", "delete"] }
+  ]
+}
+```
+- **Errors:** `401 Unauthorized` (bad credentials / expired OIDC JWT), `403 Forbidden` (authenticated, but RBAC denies requested scope), `429 Too Many Requests` (token rate limit hit; honor `Retry-After`).
+
+### 1.3 Caller Identity & UI Capability Check (`GET /_meta/whoami`)
+
+Always returns `200 OK` with `Cache-Control: no-store` (never triggers a browser Basic-auth popup). Use it to render user profile headers and conditionally show/hide **Delete** or **Push** buttons.
+
+```http
+GET /_meta/whoami?repo=acme/app HTTP/1.1
+Authorization: Bearer <naust-token>
+```
+
+| Query Param | Required | Description |
+|---|---|---|
+| `repo` | No | Canonical repository name (e.g. `acme/app`). If provided, adds `repo_actions` evaluated against the presented credentials. Returns `400 NAME_INVALID` if malformed. |
+
+**Response (`200 OK`):**
+```json
+{
+  "authenticated": true,
+  "subject": "alice",
+  "auth_method": "bearer",
+  "anonymous_pull": false,
+  "can_catalog": true,
+  "scopes": [
+    { "type": "repository", "name": "acme/app", "actions": ["pull", "delete"] }
+  ],
+  "repo_actions": {
+    "repo": "acme/app",
+    "pull": true,
+    "push": false,
+    "delete": true
+  }
+}
+```
+- `auth_method`: `"bearer"`, `"basic"`, or `"anonymous"`.
+- If unauthenticated: `authenticated: false`, `subject: null`, `auth_method: "anonymous"`, `scopes: []`.
+
+---
+
+## 2. Discovery, Search & Tag Metadata (`/_meta/*`)
+
+All `/_meta/*` endpoints return JSON (`Content-Type: application/json`) and include `Docker-Distribution-Api-Version: registry/2.0`.
+
+### 2.1 List Organizations (`GET /_meta/orgs`)
+- **Auth:** Catalog visibility (`registry:catalog:*` or public-only when `anonymous_pull = true`).
+- **Query params:**
+  - `n` (optional `usize`): page size.
+  - `last` (optional `string`): cursor (last org from previous page).
+  - `q` (optional `string`, max 256 chars): case-insensitive substring filter applied *after* visibility filtering.
+- **Response (`200 OK`):**
+```json
+{
+  "orgs": ["acme", "library", "platform"]
+}
+```
+- **Pagination header (when more pages exist):**
+  `Link: </_meta/orgs?n=25&last=platform&q=pl>; rel="next"`
+
+### 2.2 List Repositories in an Organization (`GET /_meta/orgs/{org}/repos`)
+- **Auth:** Catalog visibility.
+- **Query params:** `n`, `last`.
+- **Response (`200 OK`):**
+```json
+{
+  "org": "acme",
+  "repositories": [
+    {
+      "name": "acme/app",
+      "org": "acme",
+      "last_change": "2026-12-28T11:30:00Z",
+      "last_push": "2026-12-28T11:30:00Z",
+      "last_manifest_change": "2026-12-28T11:29:58Z"
+    }
+  ]
+}
+```
+
+### 2.3 List / Search All Repositories (`GET /_meta/catalog`)
+- **Auth:** Catalog visibility.
+- **Query params:**
+  - `n` (optional `usize`): page size (recommended: `25`–`50`).
+  - `last` (optional `string`): cursor (last repository `name` from previous page).
+  - `org` (optional `string`): filter to a single org prefix.
+  - `q` (optional `string`, max 256 chars): case-insensitive substring filter applied *after* visibility filtering (private repos are never disclosed to unauthorized callers).
+  - `include_tags` (optional `bool`): include `tag_count` and `tags` array on each repo (use with small `n` only).
+  - `include_platforms` (optional `bool`): implies `include_tags`; adds `tag_details` with platforms. Prefer `/_meta/tags/{*name}` for repo detail pages.
+- **Response (`200 OK`):**
+```json
+{
+  "repositories": [
+    {
+      "name": "acme/app",
+      "org": "acme",
+      "last_change": "2026-12-28T11:30:00Z",
+      "last_push": "2026-12-28T11:30:00Z",
+      "last_manifest_change": "2026-12-28T11:29:58Z"
+    }
+  ]
+}
+```
+- **Pagination header:** `Link: </_meta/catalog?n=25&last=acme/app&q=app>; rel="next"` (preserves `org`, `q`, `include_tags`, `include_platforms`).
+
+### 2.4 Repository Summary (`GET /_meta/repos/{*name}`)
+- **Auth:** Catalog visibility (returns `404 NAME_UNKNOWN` for private repos when caller has `PublicOnly`).
+- **Note:** `{*name}` supports multi-segment repository names such as `acme/team/service`.
+- **Response (`200 OK`):**
+```json
+{
+  "name": "acme/team/service",
+  "org": "acme",
+  "tag_count": 14,
+  "last_change": "2026-12-28T11:30:00Z",
+  "last_push": "2026-12-28T11:30:00Z",
+  "last_manifest_change": "2026-12-28T11:29:58Z"
+}
+```
+
+### 2.5 Paginated Enriched Tag Table (`GET /_meta/tags/{*name}`)
+Eliminates the N+1 problem when rendering a repository's tag table.
+
+- **Auth:** Repository pull permission (`repository:{name}:pull` via Bearer or Basic, or anonymous when public). Does **not** require `registry:catalog:*`.
+- **Headers:** Response includes `Cache-Control: no-store`.
+- **Query params:**
+  - `n` (optional `usize`, default `25`, clamped `1..=100`).
+  - `last` (optional `string`): cursor (last `tag` from previous page).
+  - `include_platforms` (optional `bool`, default `false`): when `false`, performs fast `head_manifest` only; when `true`, resolves `kind` (`"index"` or `"manifest"`) and sorted `platforms` (e.g. `["linux/amd64", "linux/arm64"]`).
+- **Response (`200 OK`):**
+```json
+{
+  "repo": "acme/team/service",
+  "total": 42,
+  "tags": [
+    {
+      "tag": "v1.4.2",
+      "digest": "sha256:4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
+      "media_type": "application/vnd.oci.image.index.v1+json",
+      "size_bytes": 1624,
+      "kind": "index",
+      "platforms": ["linux/amd64", "linux/arm64"]
+    }
+  ]
+}
+```
+*(When `include_platforms=false`, `kind` and `platforms` are omitted.)*
+- **Pagination header:** `Link: </_meta/tags/acme/team/service?n=25&last=v1.4.2&include_platforms=true>; rel="next"`
+- **Errors:** `400 NAME_INVALID`, `401 UNAUTHORIZED`, `404 NAME_UNKNOWN`.
+
+---
+
+## 3. OCI Image, Layer & Artifact Inspection (`/v2/*`)
+
+All `/v2/*` calls below require `repository:{name}:pull` (or anonymous pull on public repos).
+
+### 3.1 Fetch Manifest or Image Index (`GET /v2/{name}/manifests/{reference}`)
+- `{reference}` can be a tag (`v1.4.2`) or digest (`sha256:...`).
+- **Always send an `Accept` header** covering OCI and Docker manifest types:
+  ```http
+  Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json
+  ```
+- Read the canonical digest from the **`Docker-Content-Digest`** response header.
+- **Multi-arch indexes (`manifests[]`):** Render the platform list directly from `manifests[].platform`; when the user clicks a platform, fetch `GET /v2/{name}/manifests/{child_digest}`.
+- **Single image manifests:** Render layer sizes/mediaTypes from `layers[]` and total compressed size = `sum(layers[].size) + config.size`.
+
+### 3.2 Fetch Image Config JSON (`GET /v2/{name}/blobs/{config_digest}`)
+- Use `config.digest` from the image manifest to retrieve the small JSON config blob (typically 1–10 KiB).
+- Contains `architecture`, `os`, `created`, `config.Env`, `config.Labels`, `config.Entrypoint`, `config.Cmd`, `config.ExposedPorts`, and `history[]` (Dockerfile layer commands).
+- **Safety tip for `naust-ui`:** Only fetch blobs referenced as `manifest.config.digest` (and cap reads to e.g. 2 MiB); never stream multi-GB image layers into the UI daemon.
+
+### 3.3 List Signatures, SBOMs & Attestations (`GET /v2/{name}/referrers/{subject_digest}`)
+- OCI Distribution Spec v1.1 referrers API.
+- Optional filter: `?artifactType=application/spdx+json` (or `application/vnd.dev.cosign.artifact.sig.v1+json`).
+- **Response (`200 OK`, `Content-Type: application/vnd.oci.image.index.v1+json`):**
+```json
+{
+  "schemaVersion": 2,
+  "mediaType": "application/vnd.oci.image.index.v1+json",
+  "manifests": [
+    {
+      "mediaType": "application/vnd.oci.image.manifest.v1+json",
+      "digest": "sha256:...",
+      "size": 812,
+      "artifactType": "application/spdx+json",
+      "annotations": { "org.opencontainers.image.created": "2026-12-28T11:30:00Z" }
+    }
+  ]
+}
+```
+
+---
+
+## 4. Mutations (Deletion)
+
+Requires `repository:{name}:delete` (check via `GET /_meta/whoami?repo={name}` before rendering Delete buttons).
+
+### 4.1 Delete a Tag (`DELETE /v2/{name}/tags/reference/{tag}`)
+- Removes the tag pointer while leaving other tags referencing the same manifest intact.
+- **Success:** `202 Accepted`.
+
+### 4.2 Delete a Manifest by Digest (`DELETE /v2/{name}/manifests/{digest}`)
+- Deletes the manifest itself (and invalidates any tags pointing to it).
+- **UX tip:** Warn the user if multiple tags in `/_meta/tags/{name}` share the same `digest`.
+- **Success:** `202 Accepted`.
+
+---
+
+## 5. Operations, Health & Admin GC Dashboard
+
+### 5.1 Unauthenticated Probes & Metrics
+| Endpoint | Auth | Purpose |
+|---|---|---|
+| `GET /healthz` | None | Liveness probe (`200 OK` `{"status":"ok"}`) |
+| `GET /readyz` | None | Readiness probe (`200 OK` `{"status":"ready"}` or `503` `{"status":"not_ready","reason":"ref_index_unhealthy"}`) |
+| `GET /metrics` | None | Prometheus text exposition (`text/plain; version=0.0.4`) |
+
+**Key Prometheus metrics for an Ops UI dashboard:**
+- Auth & OIDC: `naust_token_issued_total`, `naust_token_denied_total`, `naust_oidc_token_exchanges_total`, `naust_oidc_token_denied_total`, `naust_auth_config_reloads_total`, `naust_auth_config_reload_errors_total`
+- Load & Protection: `naust_active_non_upload_requests`, `naust_active_upload_requests`, `naust_high_pressure_mode`
+- Storage & GC: `naust_gc_enabled`, `naust_gc_runs_total`, `naust_gc_blobs_quarantined_total`, `naust_gc_blobs_deleted_total`, `naust_gc_errors_total`, `naust_uploads_reaped_total`, `naust_ref_index_enabled`, `naust_ref_index_healthy`
+
+### 5.2 Admin GC Endpoints (`/_admin/gc/*`)
+Enabled only when `[admin_api] enabled = true` in Naust config. Authenticated with **dedicated Admin Basic Auth** (`Authorization: Basic ...`).
+
+| Endpoint | Request JSON (all fields optional) | Purpose |
+|---|---|---|
+| `GET /_admin/gc/health` | *(none)* | Check GC & ref-index health status |
+| `POST /_admin/gc/plan` | `{"policy":"tag_rooted","min_age_secs":3600,"budgets":{"max_blobs":1000}}` | Dry-run GC plan (zero writes) |
+| `POST /_admin/gc/quarantine` | `{"policy":"tag_rooted","min_age_secs":3600,"budgets":{...}}` | Move eligible blobs to quarantine |
+| `POST /_admin/gc/delete` | `{"policy":"tag_rooted","quarantine_delay_secs":86400,"budgets":{...}}` | Permanently delete quarantined blobs |
+
+**GC Action Response (`200 OK`):**
+```json
+{
+  "run_id": 7,
+  "stats": {
+    "scanned_blobs": 420,
+    "scanned_bytes": 1073741824,
+    "eligible_blobs": 12,
+    "eligible_bytes": 52428800,
+    "quarantined_blobs": 12,
+    "quarantined_bytes": 52428800,
+    "restored_blobs": 0,
+    "restored_bytes": 0,
+    "deleted_blobs": 0,
+    "deleted_bytes": 0
+  }
+}
+```
+*(Returns `409 Conflict` if another GC run is already in progress.)*
+
+---
+
+## 6. Pagination, Caching & Error Contract
+
+### 6.1 Pagination (`Link` Header)
+Paginated endpoints (`/_meta/orgs`, `/_meta/orgs/{org}/repos`, `/_meta/catalog`, `/_meta/tags/{*name}`, `/v2/_catalog`, `/v2/{name}/tags/list`) return a standard RFC 5988 header when more items exist:
+```http
+Link: </_meta/catalog?n=25&last=acme/app&q=app>; rel="next"
+```
+`naust-ui` should either follow the relative path inside `<...>` directly or extract `last` for its own URL query state. Absence of `Link` means the final page has been reached.
+
+### 6.2 Standard Error Envelope
+All OCI and `/_meta/*` error responses use the standard OCI error JSON envelope:
+```json
+{
+  "errors": [
+    { "code": "UNAUTHORIZED", "message": "authentication required" }
+  ]
+}
+```
+Common status codes:
+- `400 Bad Request` (`NAME_INVALID`) — invalid repository name
+- `401 Unauthorized` (`UNAUTHORIZED`) — missing/expired/insufficient token (check `WWW-Authenticate` and re-mint via `/token`)
+- `403 Forbidden` (`DENIED`) — valid identity, denied by RBAC or push allowlist
+- `404 Not Found` (`NAME_UNKNOWN`, `MANIFEST_UNKNOWN`, `BLOB_UNKNOWN`)
+- `429 Too Many Requests` — concurrency or `/token` rate limit exceeded; inspect `Retry-After`
+- `503 Service Unavailable` — `/readyz` unhealthy
+
+### 6.3 Safe Caching in `naust-ui`
+- **Cache aggressively (immutable):** Manifests fetched by `sha256:...` digest, image config blobs fetched by `sha256:...` digest.
+- **Never cache long-term (`no-store`):** `/_meta/whoami`, `/_meta/tags/{*name}`, `/_meta/catalog`, `/_meta/orgs`, `/_meta/repos/{*name}`, `/v2/{name}/referrers/{digest}`, and manifests fetched by mutable tag name.
+
+---
+
+## 7. Quick Reference: UI Screen → API Calls
+
+| UI Screen | Calls Made by `naust-ui` |
+|---|---|
+| **Login / Session Init** | `GET /token?service=...&scope=registry:catalog:*` → `GET /_meta/whoami` |
+| **Org & Repo Explorer + Search** | `GET /_meta/orgs?n=50&q=...` · `GET /_meta/catalog?n=25&org=...&q=...` |
+| **Repository Detail & Tag Table** | `GET /_meta/repos/{name}` · `GET /_meta/whoami?repo={name}` · `GET /_meta/tags/{name}?n=25&include_platforms=true` |
+| **Tag / Manifest / Layer Inspector** | `GET /v2/{name}/manifests/{digest}` · `GET /v2/{name}/blobs/{config_digest}` · `GET /v2/{name}/referrers/{digest}` |
+| **Delete Tag / Manifest** | `GET /token?service=...&scope=repository:{name}:delete` → `DELETE /v2/{name}/tags/reference/{tag}` (or `/manifests/{digest}`) |
+| **Admin Ops & GC Dashboard** | `GET /healthz` · `GET /readyz` · `GET /metrics` · `GET /_admin/gc/health` · `POST /_admin/gc/{plan,quarantine,delete}` |
