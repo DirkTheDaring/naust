@@ -294,12 +294,23 @@ impl Proxy {
                 // ADR-024: only send Basic credentials to the same host or a
                 // subdomain sharing the upstream's registrable base domain (e.g.
                 // auth.docker.io for registry-1.docker.io).
+                let has_credentials = matches!(
+                    (username, password),
+                    (Some(u), Some(p)) if !u.trim().is_empty() && !p.trim().is_empty()
+                );
                 let realm_trusted_for_creds = realm_host.eq_ignore_ascii_case(host)
                     || same_registrable_domain(host, &realm_host);
+                if has_credentials && !realm_trusted_for_creds {
+                    return fail(
+                        "bearer token realm host does not match upstream domain; credentials not sent"
+                            .to_string(),
+                        Some(401),
+                        true,
+                    );
+                }
                 let mut treq = client.get(token_url);
-                if realm_trusted_for_creds
+                if has_credentials
                     && let (Some(u), Some(p)) = (username, password)
-                    && !u.is_empty()
                 {
                     treq = treq.basic_auth(u, Some(p));
                 }
@@ -311,12 +322,35 @@ impl Proxy {
                         latency_ms: started.elapsed().as_millis() as u64,
                         error: None,
                     },
+                    // Registries like ghcr.io (403) and quay.io (401) reject unscoped
+                    // anonymous `/token` probes even though anonymous public pulls with
+                    // `scope=repository:<repo>:pull` succeed. When no credentials were
+                    // provided, a reachable OCI Bearer token endpoint returning 401/403
+                    // confirms the upstream is healthy for anonymous pull-through.
+                    Ok(tr)
+                        if !has_credentials
+                            && matches!(
+                                tr.status(),
+                                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+                            ) =>
+                    {
+                        UpstreamTestResult {
+                            reachable: true,
+                            auth_ok: true,
+                            status_code: Some(tr.status().as_u16()),
+                            latency_ms: started.elapsed().as_millis() as u64,
+                            error: None,
+                        }
+                    }
                     Ok(tr) => UpstreamTestResult {
                         reachable: true,
                         auth_ok: false,
                         status_code: Some(tr.status().as_u16()),
                         latency_ms: started.elapsed().as_millis() as u64,
-                        error: Some(format!("token endpoint returned HTTP {}", tr.status().as_u16())),
+                        error: Some(format!(
+                            "token endpoint returned HTTP {}",
+                            tr.status().as_u16()
+                        )),
                     },
                     Err(e) => fail(format!("token endpoint failed: {e}"), Some(401), true),
                 };
