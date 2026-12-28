@@ -92,6 +92,7 @@ pub struct Proxy {
     token_cache: Arc<Mutex<HashMap<String, CachedToken>>>,
     db: ProxyCacheIndex,
     singleflight: Arc<SingleFlight>,
+    manifest_singleflight: Arc<ManifestSingleFlight>,
 }
 
 const MAX_TOKEN_CACHE_ENTRIES: usize = 1024;
@@ -180,6 +181,7 @@ impl Proxy {
             token_cache: Arc::new(Mutex::new(HashMap::new())),
             db,
             singleflight: Arc::new(SingleFlight::default()),
+            manifest_singleflight: Arc::new(ManifestSingleFlight::default()),
         }))
     }
 
@@ -500,7 +502,7 @@ impl Proxy {
                     .unwrap_or_else(|| default_upstream_repo.clone()),
             ),
             (ProxyMode::Any, None) => (
-                TagPolicy::DigestOnly,
+                TagPolicy::AlwaysRevalidate,
                 EvictionPolicy::Default,
                 default_upstream_repo,
             ),
@@ -704,9 +706,10 @@ impl Proxy {
          ),
         mutation_service: &crate::application::BlobMutationService,
     ) -> Result<(), ProxyError> {
-        // Singleflight per digest to avoid thundering herd.
+        // Singleflight per digest to avoid thundering herd (RAII guard ensures
+        // lock release and map cleanup even if the task is cancelled).
         let key = format!("blob:{}", digest.as_str());
-        let (sf_key, sf_arc, sf_guard) = self.singleflight.lock_key(&key).await;
+        let _sf_guard = self.singleflight.lock_key(&key).await;
 
         let result = async {
             if cache_storage.head_blob(digest).await.is_ok()
@@ -767,10 +770,7 @@ impl Proxy {
             Ok(())
         };
 
-        let out = result.await;
-        drop(sf_guard);
-        self.singleflight.unlock_key(sf_key, sf_arc).await;
-        out
+        result.await
     }
 
     pub async fn fetch_manifest_and_cache(
@@ -782,9 +782,65 @@ impl Proxy {
         if_none_match: Option<String>,
         manifest_service: &crate::application::ManifestMutationService,
     ) -> Result<FetchManifestResult, ProxyError> {
-        // Singleflight per repo+reference.
-        let key = format!("manifest:{}:{}", decision.local_repo.as_str(), reference);
-        let (sf_key, sf_arc, sf_guard) = self.singleflight.lock_key(&key).await;
+        // Leader-follower singleflight per (method, repo, reference[, etag]) so
+        // concurrent pulls coalesce into a single upstream request.
+        let key = if revalidate_only {
+            format!(
+                "manifest:head:{}:{}:{}",
+                decision.local_repo.as_str(),
+                reference,
+                if_none_match.as_deref().unwrap_or("")
+            )
+        } else {
+            format!("manifest:get:{}:{}", decision.local_repo.as_str(), reference)
+        };
+
+        loop {
+            match self.manifest_singleflight.join_or_lead(&key) {
+                ManifestFlightRole::Follower(mut rx) => {
+                    if let Some(res) = rx.borrow().clone() {
+                        return res;
+                    }
+                    if rx.changed().await.is_ok()
+                        && let Some(res) = rx.borrow().clone()
+                    {
+                        return res;
+                    }
+                    // Leader was cancelled before publishing; loop to elect a new leader.
+                    continue;
+                }
+                ManifestFlightRole::Leader(guard) => {
+                    let out = self
+                        .fetch_manifest_and_cache_inner(
+                            decision,
+                            reference,
+                            max_bytes,
+                            revalidate_only,
+                            if_none_match.clone(),
+                            manifest_service,
+                        )
+                        .await;
+                    return guard.finish(out);
+                }
+            }
+        }
+    }
+
+    async fn fetch_manifest_and_cache_inner(
+        &self,
+        decision: &RepoDecision,
+        reference: &str,
+        max_bytes: usize,
+        revalidate_only: bool,
+        if_none_match: Option<String>,
+        manifest_service: &crate::application::ManifestMutationService,
+    ) -> Result<FetchManifestResult, ProxyError> {
+        let _permit = self
+            .upstream_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|e| ProxyError::Internal(e.to_string()))?;
 
         let result = async {
             let mut url = self.upstream_base_url()?;
@@ -858,7 +914,8 @@ impl Proxy {
                 .and_then(|s| Digest::parse(s).ok());
 
             if revalidate_only {
-                return Ok(FetchManifestResult::NotModified {
+                return Ok(FetchManifestResult::HeadOk {
+                    media_type,
                     etag,
                     digest: upstream_digest,
                 });
@@ -942,10 +999,7 @@ impl Proxy {
             })
         };
 
-        let out = result.await;
-        drop(sf_guard);
-        self.singleflight.unlock_key(sf_key, sf_arc).await;
-        out
+        result.await
     }
 
     pub fn get_tag_meta(&self, repo: &str, tag: &str) -> Option<TagMeta> {
@@ -1093,7 +1147,14 @@ impl Proxy {
             }
 
             // Upstreams (notably Docker Hub) may redirect blob downloads to a CDN.
-            if resp.status().is_redirection() {
+            if matches!(
+                resp.status(),
+                reqwest::StatusCode::MOVED_PERMANENTLY
+                    | reqwest::StatusCode::FOUND
+                    | reqwest::StatusCode::SEE_OTHER
+                    | reqwest::StatusCode::TEMPORARY_REDIRECT
+                    | reqwest::StatusCode::PERMANENT_REDIRECT
+            ) {
                 // Never follow redirects for non-idempotent methods.
                 if method != reqwest::Method::GET && method != reqwest::Method::HEAD {
                     return Err(ProxyError::Upstream(format!(
@@ -1281,40 +1342,121 @@ impl Proxy {
 
 #[derive(Default)]
 struct SingleFlight {
-    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+struct BlobFlightGuard {
+    singleflight: Arc<SingleFlight>,
+    key: String,
+    arc: Arc<tokio::sync::Mutex<()>>,
+    _guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for BlobFlightGuard {
+    fn drop(&mut self) {
+        drop(self._guard.take());
+        let mut map = self
+            .singleflight
+            .locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if Arc::strong_count(&self.arc) == 2
+            && let Some(existing) = map.get(&self.key)
+            && Arc::ptr_eq(existing, &self.arc)
+        {
+            map.remove(&self.key);
+        }
+    }
 }
 
 impl SingleFlight {
-    async fn lock_key(
-        &self,
-        key: &str,
-    ) -> (
-        String,
-        Arc<tokio::sync::Mutex<()>>,
-        tokio::sync::OwnedMutexGuard<()>,
-    ) {
+    async fn lock_key(self: &Arc<Self>, key: &str) -> BlobFlightGuard {
         let key_string = key.to_string();
         let arc = {
-            let mut map = self.locks.lock().await;
+            let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
             map.entry(key_string.clone())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
                 .clone()
         };
         let guard = arc.clone().lock_owned().await;
-        (key_string, arc, guard)
+        BlobFlightGuard {
+            singleflight: Arc::clone(self),
+            key: key_string,
+            arc,
+            _guard: Some(guard),
+        }
     }
+}
 
-    async fn unlock_key(&self, key: String, arc: Arc<tokio::sync::Mutex<()>>) {
-        // If no other tasks are waiting/running for this key, drop it from the map.
-        // We remove when the only remaining strong refs should be: map entry + this call.
-        if Arc::strong_count(&arc) == 2 {
-            let mut map = self.locks.lock().await;
-            if let Some(existing) = map.get(&key)
-                && Arc::ptr_eq(existing, &arc)
-            {
-                map.remove(&key);
+type ManifestFlightResult = Result<FetchManifestResult, ProxyError>;
+
+struct ManifestFlightEntry {
+    id: u64,
+    rx: tokio::sync::watch::Receiver<Option<ManifestFlightResult>>,
+}
+
+#[derive(Default)]
+struct ManifestSingleFlight {
+    next_id: std::sync::atomic::AtomicU64,
+    in_flight: std::sync::Mutex<HashMap<String, ManifestFlightEntry>>,
+}
+
+enum ManifestFlightRole {
+    Leader(ManifestLeaderGuard),
+    Follower(tokio::sync::watch::Receiver<Option<ManifestFlightResult>>),
+}
+
+struct ManifestLeaderGuard {
+    sf: Arc<ManifestSingleFlight>,
+    key: String,
+    id: u64,
+    tx: Option<tokio::sync::watch::Sender<Option<ManifestFlightResult>>>,
+}
+
+impl ManifestLeaderGuard {
+    fn finish(mut self, result: ManifestFlightResult) -> ManifestFlightResult {
+        {
+            let mut map = self.sf.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(&self.key).is_some_and(|e| e.id == self.id) {
+                map.remove(&self.key);
             }
         }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result.clone()));
+        }
+        result
+    }
+}
+
+impl Drop for ManifestLeaderGuard {
+    fn drop(&mut self) {
+        if self.tx.is_some() {
+            let mut map = self.sf.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if map.get(&self.key).is_some_and(|e| e.id == self.id) {
+                map.remove(&self.key);
+            }
+            drop(self.tx.take());
+        }
+    }
+}
+
+impl ManifestSingleFlight {
+    fn join_or_lead(self: &Arc<Self>, key: &str) -> ManifestFlightRole {
+        let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get(key) {
+            return ManifestFlightRole::Follower(entry.rx.clone());
+        }
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        map.insert(key.to_string(), ManifestFlightEntry { id, rx });
+        ManifestFlightRole::Leader(ManifestLeaderGuard {
+            sf: Arc::clone(self),
+            key: key.to_string(),
+            id,
+            tx: Some(tx),
+        })
     }
 }
 

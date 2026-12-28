@@ -34,7 +34,7 @@ pub struct TagMeta {
 
 /// Upstream failure taxonomy (moved from `proxy`). Message-only: transport
 /// details never leak library types across the seam.
-#[derive(thiserror::Error, Debug)]
+#[derive(Clone, thiserror::Error, Debug)]
 pub enum ProxyError {
     #[error("proxy disabled")]
     Disabled,
@@ -61,6 +61,7 @@ pub enum ProxyError {
 }
 
 /// Outcome of an upstream manifest fetch/revalidation (moved from `proxy`).
+#[derive(Clone, Debug)]
 pub enum FetchManifestResult {
     Fetched {
         digest: Digest,
