@@ -83,11 +83,7 @@ impl SerializableSha256 {
     }
 
     fn compress_block(&mut self, block: &[u8; 64]) {
-        use sha2::digest::generic_array::GenericArray;
-        use sha2::digest::typenum::U64;
-        let mut ga = GenericArray::<u8, U64>::default();
-        ga.copy_from_slice(block);
-        sha2::compress256(&mut self.state, std::slice::from_ref(&ga));
+        sha2::block_api::compress256(&mut self.state, std::slice::from_ref(block));
     }
 
     fn finalize_hex(&self) -> String {

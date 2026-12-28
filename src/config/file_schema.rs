@@ -750,11 +750,11 @@ pub(super) fn load_config_files(paths: &[PathBuf]) -> Result<LoadedFileConfig, C
             ignored_paths.push(format!("{}: {p}", path.display()));
         }
 
-        let value: Value = contents.parse::<Value>().map_err(|err| ConfigError::Toml {
+        let table: toml::Table = contents.parse::<toml::Table>().map_err(|err| ConfigError::Toml {
             path: Some(path.clone()),
             source: err,
         })?;
-        merge_toml_value(&mut merged, value);
+        merge_toml_value(&mut merged, Value::Table(table));
     }
 
     let cfg: FileConfig = merged
@@ -766,7 +766,7 @@ pub(super) fn load_config_files(paths: &[PathBuf]) -> Result<LoadedFileConfig, C
 
 pub(super) fn parse_toml_config(contents: &str) -> Result<(FileConfig, Vec<String>), toml::de::Error> {
     let mut ignored_paths = Vec::<String>::new();
-    let deser = toml::de::Deserializer::new(contents);
+    let deser = toml::de::Deserializer::parse(contents)?;
     let cfg = serde_ignored::deserialize(deser, |path| {
         ignored_paths.push(path.to_string());
     })?;

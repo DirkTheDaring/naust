@@ -1,4 +1,3 @@
-use argon2::password_hash::{SaltString, rand_core::OsRng};
 use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 
 #[derive(Debug, thiserror::Error)]
@@ -18,10 +17,9 @@ pub fn hash_robot_secret(secret: &str) -> Result<String, RobotSecretError> {
         return Err(RobotSecretError::Empty);
     }
 
-    let salt = SaltString::generate(&mut OsRng);
     let argon2 = Argon2::default();
     argon2
-        .hash_password(secret.as_bytes(), &salt)
+        .hash_password(secret.as_bytes())
         .map(|phc| phc.to_string())
         .map_err(|_| RobotSecretError::HashFailed)
 }

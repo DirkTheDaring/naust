@@ -607,7 +607,7 @@ root = "{}"
             .route("/v2", get(|| async { axum::http::StatusCode::OK }))
             .route("/v2/", get(|| async { axum::http::StatusCode::OK }))
             .route(
-                "/v2/*rest",
+                "/v2/{*rest}",
                 axum::routing::any(|| async { axum::http::StatusCode::OK }),
             )
             .layer(middleware::from_fn_with_state(
@@ -732,7 +732,7 @@ root = "{}"
 
         let app = axum::Router::new()
             .route(
-                "/v2/*rest",
+                "/v2/{*rest}",
                 axum::routing::any(|| async { axum::http::StatusCode::OK }),
             )
             .layer(middleware::from_fn_with_state(

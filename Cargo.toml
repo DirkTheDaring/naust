@@ -7,41 +7,36 @@ license = "MIT"
 repository = "https://github.com/DirkTheDaring/naust"
 
 [dependencies]
-argon2 = "0.5"
 async-trait = "0.1"
 aws-config = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio", "credentials-process", "sso"] }
 aws-sdk-s3 = { version = "1", default-features = false, features = ["behavior-version-latest", "default-https-client", "http-1x", "rt-tokio", "sigv4a"] }
-axum = "0.7"
-axum-server = { version = "0.8", features = ["tls-rustls"] }
-axum-extra = { version = "0.9", features = ["typed-header"] }
+axum = "0.8"
+axum-server = { version = "0.9", features = ["tls-rustls"] }
 futures-util = "0.3"
 bytes = "1"
 fs2 = "0.4"
 headers = "0.4"
 hex = "0.4"
-hmac = "0.12"
 http = "1"
 ipnet = "2"
-base64 = "0.22"
+base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "json", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "stream", "query"] }
 regex = "1"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
-semver = "1"
 sled = "0.34"
 serde = { version = "1", features = ["derive"] }
 serde_ignored = "0.1"
 serde_json = "1"
-sha2 = { version = "0.10", features = ["compress"] }
-subtle = "2"
+sha2 = "0.11"
 libc = "0.2"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting"] }
-toml = "0.8"
+toml = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "fs", "io-util", "time"] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 tower = { version = "0.5", features = ["timeout"] }
-tower-http = { version = "0.6", features = ["trace", "limit", "catch-panic"] }
+tower-http = { version = "0.7", features = ["trace", "limit", "catch-panic"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"

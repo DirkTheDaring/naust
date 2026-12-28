@@ -23,7 +23,7 @@ pub fn build_router(state: AppState) -> Router {
     let v2 = Router::new()
         .route("/v2", get(handlers::v2_redirect))
         .route("/v2/", get(handlers::ping))
-        .route("/v2/*rest", any(handlers::v2_dispatch))
+        .route("/v2/{*rest}", any(handlers::v2_dispatch))
         .layer(v2_body_limit)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -41,11 +41,11 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/_meta/orgs", get(crate::http_api::catalog::meta_orgs))
         .route(
-            "/_meta/orgs/:org/repos",
+            "/_meta/orgs/{org}/repos",
             get(crate::http_api::catalog::meta_org_repos),
         )
         .route(
-            "/_meta/repos/*name",
+            "/_meta/repos/{*name}",
             get(crate::http_api::catalog::meta_repo),
         );
 

@@ -464,7 +464,7 @@ async fn test_blob_read_proxy_miss_verified_publication() {
 
     let d_for_route = digest_str.clone();
     let app = axum::Router::new().route(
-        "/v2/library/proxied/blobs/:digest",
+        "/v2/library/proxied/blobs/{digest}",
         get(move |axum::extract::Path(d): axum::extract::Path<String>| {
             let p = payload;
             let expected_d = d_for_route.clone();
@@ -513,7 +513,7 @@ async fn test_blob_read_proxy_digest_mismatch_fails_closed_zero_membership() {
     let declared_digest = sha256_digest(b"expected-original-content");
 
     let app = axum::Router::new().route(
-        "/v2/library/corrupt/blobs/:digest",
+        "/v2/library/corrupt/blobs/{digest}",
         get(move || async move { (StatusCode::OK, Bytes::from_static(wrong_payload)) }),
     );
     let (upstream_url, _handle) = spawn_mock_upstream(app).await;
@@ -588,7 +588,7 @@ async fn test_blob_read_duplicate_proxy_read_idempotent() {
     let digest_str = digest.to_string();
 
     let app = axum::Router::new().route(
-        "/v2/library/dup/blobs/:digest",
+        "/v2/library/dup/blobs/{digest}",
         get(move |axum::extract::Path(d): axum::extract::Path<String>| {
             let p = payload;
             let exp = digest_str.clone();
@@ -995,7 +995,7 @@ async fn test_manifest_read_digest_mismatch_fails_closed() {
     let wrong_digest = sha256_digest(b"completely-different-expected-payload");
 
     let app = axum::Router::new().route(
-        "/v2/mismatch-repo/manifests/:reference",
+        "/v2/mismatch-repo/manifests/{reference}",
         get(move || {
             let p = wrong_manifest.clone();
             async move { (StatusCode::OK, p) }
@@ -3072,7 +3072,7 @@ async fn test_http_endpoint_proxy_miss_and_proxy_only_routing() {
     let digest_str = digest.to_string();
 
     let app = axum::Router::new().route(
-        "/v2/proxy/http-miss/blobs/:digest",
+        "/v2/proxy/http-miss/blobs/{digest}",
         get(move |axum::extract::Path(d): axum::extract::Path<String>| {
             let p = payload;
             let exp = digest_str.clone();
