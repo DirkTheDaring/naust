@@ -78,6 +78,14 @@ pub enum AuditOperation {
     AdminProjectDelete,
     #[serde(rename = "admin.policy_update")]
     AdminPolicyUpdate,
+    #[serde(rename = "admin.immutability_update")]
+    AdminImmutabilityUpdate,
+    #[serde(rename = "admin.retention_update")]
+    AdminRetentionUpdate,
+    #[serde(rename = "admin.retention_run")]
+    AdminRetentionRun,
+    #[serde(rename = "admin.quota_update")]
+    AdminQuotaUpdate,
 }
 
 impl AuditOperation {
@@ -109,6 +117,10 @@ impl AuditOperation {
         Self::AdminProjectUpdate,
         Self::AdminProjectDelete,
         Self::AdminPolicyUpdate,
+        Self::AdminImmutabilityUpdate,
+        Self::AdminRetentionUpdate,
+        Self::AdminRetentionRun,
+        Self::AdminQuotaUpdate,
     ];
 
     pub const fn index(self) -> usize {
@@ -144,6 +156,10 @@ impl AuditOperation {
             Self::AdminProjectUpdate => "admin.project_update",
             Self::AdminProjectDelete => "admin.project_delete",
             Self::AdminPolicyUpdate => "admin.policy_update",
+            Self::AdminImmutabilityUpdate => "admin.immutability_update",
+            Self::AdminRetentionUpdate => "admin.retention_update",
+            Self::AdminRetentionRun => "admin.retention_run",
+            Self::AdminQuotaUpdate => "admin.quota_update",
         }
     }
 

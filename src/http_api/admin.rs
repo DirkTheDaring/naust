@@ -264,6 +264,9 @@ pub async fn admin_gc_delete(
         .await
     {
         Ok((run_id, stats)) => {
+            if stats.deleted_blobs > 0 {
+                state.lifecycle.invalidate_all_usage();
+            }
             record_gc_audit(
                 &state,
                 &headers,

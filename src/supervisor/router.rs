@@ -197,6 +197,24 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(crate::http_api::admin_projects::delete_project),
         )
         .route(
+            "/_admin/projects/{name}/immutability",
+            get(crate::http_api::admin_lifecycle::get_immutability)
+                .put(crate::http_api::admin_lifecycle::put_immutability),
+        )
+        .route(
+            "/_admin/projects/{name}/retention",
+            get(crate::http_api::admin_lifecycle::get_retention)
+                .put(crate::http_api::admin_lifecycle::put_retention),
+        )
+        .route(
+            "/_admin/projects/{name}/retention/run",
+            post(crate::http_api::admin_lifecycle::run_retention),
+        )
+        .route(
+            "/_admin/projects/{name}/quota/recalculate",
+            post(crate::http_api::admin_lifecycle::recalculate_quota),
+        )
+        .route(
             "/_meta/projects",
             post(crate::http_api::admin_projects::create_project),
         );

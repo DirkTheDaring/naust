@@ -27,6 +27,9 @@ fn with_admin_creds(mut cfg: Config) -> Config {
         proxy_state_path: PathBuf::new(),
         project_management_enabled: false,
         project_state_path: PathBuf::new(),
+        immutability_enabled: false,
+        retention_enabled: false,
+        storage_quotas_enabled: false,
     };
     cfg
 }
@@ -677,6 +680,9 @@ fn minimal_config_for_token_tests() -> Config {
             proxy_state_path: PathBuf::new(),
             project_management_enabled: false,
             project_state_path: PathBuf::new(),
+            immutability_enabled: false,
+            retention_enabled: false,
+            storage_quotas_enabled: false,
         },
         resource_profile: crate::config::ResourceProfile::AiScale,
         memory_budget_bytes: None,

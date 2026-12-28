@@ -53,6 +53,7 @@ pub mod consistency;
 pub use consistency::{ConsistencyCoordinator, GcRevalidationGuard, MutationGuard};
 pub mod fs_root_lock;
 pub mod gc_service;
+pub mod lifecycle;
 pub mod manifest_lifecycle;
 pub mod manifest_refs;
 pub mod membership_migration;

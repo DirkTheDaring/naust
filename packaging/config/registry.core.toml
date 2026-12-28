@@ -65,6 +65,9 @@ proxy_management_enabled = true
 proxy_state_path = "/var/lib/naust/proxy.managed.toml"
 project_management_enabled = true
 project_state_path = "/var/lib/naust/projects.managed.toml"
+immutability_enabled = true
+retention_enabled = true
+storage_quotas_enabled = true
 # Optional dedicated GC admin API (Basic auth):
 # enabled = false
 # username = "admin"

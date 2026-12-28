@@ -52,8 +52,46 @@ pub async fn manifest_by_reference(
                     Ok(d) => d,
                     Err(_) => return errors::digest_invalid().into_response(),
                 };
+                let project_live = state.project_snapshot();
+                match state
+                    .lifecycle
+                    .manifest_delete_blocked_by_immutability(
+                        &project_live,
+                        &state.catalog_query_service,
+                        name,
+                        &digest,
+                    )
+                    .await
+                {
+                    Ok(Some((tag, rule))) => {
+                        return crate::http_api::admin_lifecycle::tag_immutable_error(
+                            &rule.id,
+                            &format!(
+                                "manifest '{}' in repository '{}' is referenced by immutable tag '{}'",
+                                digest.as_str(),
+                                name,
+                                tag
+                            ),
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        tracing::error!(
+                            error = %e,
+                            repo = name,
+                            digest = digest.as_str(),
+                            "failed closed: unable to verify tag immutability before manifest delete"
+                        );
+                        return errors::internal_error().into_response();
+                    }
+                }
                 match state.manifest_service.delete_manifest(name, &digest).await {
                     Ok(_) => {
+                        if let Some((project, _)) =
+                            crate::lifecycle_service::LifecycleService::split_project_repo(name)
+                        {
+                            state.lifecycle.invalidate_project_usage(project);
+                        }
                         let mut ev = crate::audit_log::AuditEventInput::new(
                             crate::audit_log::AuditOperation::DeleteManifest,
                             audit_ctx.actor.clone(),
@@ -77,12 +115,27 @@ pub async fn manifest_by_reference(
                     Err(_) => errors::internal_error().into_response(),
                 }
             } else {
+                let project_live = state.project_snapshot();
+                if let Some(rule) = state
+                    .lifecycle
+                    .matching_immutability_rule(&project_live, name, reference)
+                {
+                    return crate::http_api::admin_lifecycle::tag_immutable_error(
+                        &rule.id,
+                        &format!("tag '{reference}' in repository '{name}' is immutable and cannot be deleted"),
+                    );
+                }
                 match state
                     .manifest_service
                     .delete_tag(name, reference, state.transfer_policy.allow_tag_overwrite)
                     .await
                 {
                     Ok(_) => {
+                        if let Some((project, _)) =
+                            crate::lifecycle_service::LifecycleService::split_project_repo(name)
+                        {
+                            state.lifecycle.invalidate_project_usage(project);
+                        }
                         let mut ev = crate::audit_log::AuditEventInput::new(
                             crate::audit_log::AuditOperation::DeleteTag,
                             audit_ctx.actor.clone(),
@@ -268,7 +321,7 @@ pub(crate) async fn manifest_put(
         .and_then(|s| s.parse::<usize>().ok());
 
     let limit = state
-        .config
+        .transfer_policy
         .max_request_body_bytes
         .min(crate::manifest_lifecycle::MAX_MANIFEST_SIZE);
 
@@ -297,16 +350,62 @@ pub(crate) async fn manifest_put(
         .map(|s| s.to_string());
 
     let payload_size = bytes.len() as u64;
+    let project_live = state.project_snapshot();
+    if state.lifecycle.capabilities().storage_quotas_enabled {
+        use sha2::Digest as _;
+        let computed = Digest::parse(&format!(
+            "sha256:{}",
+            hex::encode(sha2::Sha256::digest(&bytes))
+        ))
+        .ok();
+        let already_stored = match computed.as_ref() {
+            Some(d) => state
+                .catalog_query_service
+                .manifest_reader()
+                .head_manifest(name, d)
+                .await
+                .is_ok(),
+            None => false,
+        };
+        if !already_stored
+            && let Err((project, used, quota)) = state
+                .lifecycle
+                .check_quota_for_push(
+                    &project_live,
+                    &state.catalog_query_service,
+                    name,
+                    payload_size,
+                )
+                .await
+        {
+            return crate::http_api::admin_lifecycle::quota_exceeded_error(&project, used, quota);
+        }
+    }
+
+    let imm_rule = if Digest::parse(reference).is_err() {
+        state
+            .lifecycle
+            .matching_immutability_rule(&project_live, name, reference)
+    } else {
+        None
+    };
+    let allow_overwrite = state.transfer_policy.allow_tag_overwrite && imm_rule.is_none();
+
     let req = crate::application::PublishManifestRequest::new(
         name,
         reference,
         bytes,
         declared_media_type,
-        state.transfer_policy.allow_tag_overwrite,
+        allow_overwrite,
     );
 
     match state.manifest_service.publish_manifest(req).await {
         Ok(published) => {
+            if let Some((project, _)) =
+                crate::lifecycle_service::LifecycleService::split_project_repo(name)
+            {
+                state.lifecycle.invalidate_project_usage(project);
+            }
             let mut ev = crate::audit_log::AuditEventInput::new(
                 crate::audit_log::AuditOperation::Push,
                 audit_ctx.actor.clone(),
@@ -335,6 +434,19 @@ pub(crate) async fn manifest_put(
                 headers.insert("OCI-Subject", subject.as_str().parse().unwrap());
             }
             (StatusCode::CREATED, headers).into_response()
+        }
+        Err(
+            err @ (crate::application::ManifestMutationError::TagAlreadyExists
+            | crate::application::ManifestMutationError::TagImmutable),
+        ) => {
+            if let Some(rule) = imm_rule {
+                crate::http_api::admin_lifecycle::tag_immutable_error(
+                    &rule.id,
+                    &format!("tag '{reference}' in repository '{name}' is immutable and cannot be overwritten"),
+                )
+            } else {
+                manifest_mutation_error_to_response(err)
+            }
         }
         Err(err) => manifest_mutation_error_to_response(err),
     }

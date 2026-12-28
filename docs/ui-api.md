@@ -526,3 +526,117 @@ Enabled via `[admin_api] project_management_enabled = true` (backed by atomic `/
 | `POST /_meta/projects` | Policy-gated (`can_create_project == true`; robots & repo-scoped tokens rejected `403`); `{ "name", "description", "public_pull": true \| false \| null }` | `201 Created` `{ "revision", "project": { ... } }` (`409` on duplicate, existing repos under `<name>/`, proxy `path_prefix` collision, or quota exceeded). Non-admin creators are automatically granted `pull`/`push`/`delete` on `<name>/`. |
 | `PATCH /_admin/projects/{name}` | Admin-only, `If-Match`; `{ "description", "public_pull": true \| false \| null }` | `200 OK` `{ "revision", "project": { ... } }` |
 | `DELETE /_admin/projects/{name}` | Admin-only, `If-Match` | `204 No Content` (`409` if `repo_count > 0`; clears `<name>` visibility override & exact `<name>/` direct non-admin grants on delete) |
+
+---
+
+## 13. Project Lifecycle & Governance APIs (Tag Immutability, Tag Retention, Storage Quotas)
+
+All three capabilities are opt-in under `[admin_api]` and require `project_management_enabled = true`:
+
+```toml
+[admin_api]
+project_management_enabled = true
+immutability_enabled = true
+retention_enabled = true
+storage_quotas_enabled = true
+```
+
+### 13.1 Capability Discovery (`GET /_meta/whoami`)
+
+Additive boolean fields returned by `GET /_meta/whoami`:
+```json
+{
+  "immutability_enabled": true,
+  "retention_enabled": true,
+  "storage_quotas_enabled": true
+}
+```
+When disabled, dedicated endpoints return `404 Not Found` (`UNSUPPORTED`).
+
+### 13.2 Pattern Matching Syntax (Shared by Immutability & Retention)
+- Default syntax is **glob**: `*` matches any chars within one segment (no `/`), `**` matches across `/`, `?` matches one char.
+- Explicit regex syntax uses a **`re:` prefix** (e.g. `re:^release-[0-9]+\.[0-9]+$`), compiled with linear-time Rust `regex` bounded to 64 KiB.
+- Limits: max 64 rules per project per feature, max 256 chars per pattern, unique `id` per rule list.
+
+### 13.3 Tag Immutability Rules (`/_admin/projects/{name}/immutability`)
+
+- **Enforcement:**
+  - `PUT /v2/{repo}/manifests/{tag}`: brand-new immutable tag succeeds once (`201 Created`); subsequent overwrites are atomically rejected with **`412 Precondition Failed`** (`code: "TAG_IMMUTABLE"`).
+  - `DELETE /v2/{repo}/tags/reference/{tag}` and `DELETE /v2/{repo}/manifests/{tag}`: rejected with **`412 Precondition Failed`** (`code: "TAG_IMMUTABLE"`).
+  - `DELETE /v2/{repo}/manifests/{digest}`: rejected with **`412 Precondition Failed`** (`code: "TAG_IMMUTABLE"`) if any tag referencing `digest` matches an enabled immutability rule.
+- `GET /_admin/projects/{name}/immutability` (`authorize_admin_actor`, `ETag`, `Cache-Control: no-store`):
+  ```json
+  {
+    "revision": 4,
+    "project": "acme",
+    "rules": [
+      {
+        "id": "imm-1",
+        "enabled": true,
+        "repo_pattern": "**",
+        "tag_pattern": "v*",
+        "exclude_repo_pattern": null,
+        "exclude_tag_pattern": "*-rc*"
+      }
+    ]
+  }
+  ```
+- `PUT /_admin/projects/{name}/immutability` (`If-Match` honored; `412` on stale revision) — replaces rule list atomically. Emits audit event `admin.immutability_update`.
+
+### 13.4 Tag Retention & Auto-Cleanup (`/_admin/projects/{name}/retention`)
+
+- **Semantics:**
+  - Tags not matched by any enabled retention rule are retained.
+  - Matched tags preserved by any matching rule's keep criteria (`keep_tags`, `keep_last_n`, `keep_days`, `keep_latest_semver` with `allow_prerelease`) are retained; timestamps use backend-neutral `ManifestMeta.last_modified`.
+  - Tags protected by an active Tag Immutability rule are **never** deleted (`action: "immutable"`, counted in `skipped_immutable_tags`).
+  - Optional 5-field UTC cron `schedule` (e.g. `"0 3 * * *"`), evaluated by a supervised background worker. `last_run` is stored in memory (does **not** bump `projects.managed.toml`'s `revision`).
+- `GET /_admin/projects/{name}/retention` (`authorize_admin_actor`, `ETag`, `Cache-Control: no-store`):
+  ```json
+  {
+    "revision": 5,
+    "project": "acme",
+    "enabled": true,
+    "schedule": "0 3 * * *",
+    "rules": [
+      {
+        "id": "ret-1",
+        "enabled": true,
+        "repo_pattern": "**",
+        "tag_pattern": "**",
+        "exclude_repo_pattern": null,
+        "exclude_tag_pattern": null,
+        "keep_last_n": 10,
+        "keep_days": 30,
+        "keep_tags": ["latest"],
+        "keep_latest_semver": 3,
+        "allow_prerelease": false
+      }
+    ],
+    "last_run": {
+      "run_id": 1,
+      "started_at": "2026-12-28T03:00:00Z",
+      "finished_at": "2026-12-28T03:00:01Z",
+      "dry_run": false,
+      "triggered_by": "schedule",
+      "scanned_repos": 4,
+      "retained_tags": 12,
+      "deleted_tags": 5,
+      "skipped_immutable_tags": 2,
+      "error": null
+    }
+  }
+  ```
+- `PUT /_admin/projects/{name}/retention` (`If-Match` honored) — validates cron schedule & rules, saves atomically. Emits `admin.retention_update`.
+- `POST /_admin/projects/{name}/retention/run` — body `{ "dry_run": true | false }`. Rejects concurrent runs on the same project with **`409 Conflict`**. Returns `{ "run_id", "dry_run", "scanned_repos", "retained_tags", "deleted_tags", "skipped_immutable_tags", "truncated", "affected_tags": [{ "repo", "tag", "action": "delete" | "retain" | "immutable", "reason" }] }` (`affected_tags` capped at 500). Emits `admin.retention_run` (and `delete_tag` for each removed tag when `dry_run: false`).
+
+### 13.5 Per-Project Storage Quotas
+
+- **Accounting:** `used_bytes` is the sum of unique blob bytes + manifest bytes referenced by all repositories under `<project>/` (deduplicated within the project via backend-neutral storage ports, cached in memory and invalidated on delete / retention / GC delete).
+- **Additive DTO fields:**
+  - `ManagedProject` (`GET /_admin/projects`, `POST /_meta/projects`, `PATCH /_admin/projects/{name}`): adds `"used_bytes": <u64>` and `"storage_quota_bytes": <u64 | null>`.
+  - `PATCH /_admin/projects/{name}`: accepts `"storage_quota_bytes": <u64 | null>` (omit to keep current, `null` for unlimited). Emits `admin.quota_update` when changed.
+  - `NamespacePolicies` (`GET/PUT /_admin/policies`): adds `"default_project_storage_quota_bytes": <u64 | null>`.
+- **Enforcement on Push:**
+  - `POST /v2/{repo}/blobs/uploads/`: fast-fails with **`413 Payload Too Large`** (`code: "QUOTA_EXCEEDED"`) if `used_bytes >= storage_quota_bytes`.
+  - `PUT /v2/{repo}/blobs/uploads/{uuid}` & `PUT /v2/{repo}/manifests/{ref}`: rejects with **`413 Payload Too Large`** (`code: "QUOTA_EXCEEDED"`) if `used_bytes + incoming_bytes > storage_quota_bytes` (skipping blobs already owned by the repository).
+- **Recalculation:** `POST /_admin/projects/{name}/quota/recalculate` (`authorize_admin_actor`) → `200 OK` `{ "project", "used_bytes", "storage_quota_bytes" }`. Emits `admin.quota_update`.

@@ -121,12 +121,28 @@ pub async fn tag_delete(
         return errors::tag_invalid().into_response();
     }
 
+    let project_live = state.project_snapshot();
+    if let Some(rule) = state
+        .lifecycle
+        .matching_immutability_rule(&project_live, name, tag)
+    {
+        return crate::http_api::admin_lifecycle::tag_immutable_error(
+            &rule.id,
+            &format!("tag '{tag}' in repository '{name}' is immutable and cannot be deleted"),
+        );
+    }
+
     match state
         .manifest_service
         .delete_tag(name, tag, state.transfer_policy.allow_tag_overwrite)
         .await
     {
         Ok(_) => {
+            if let Some((project, _)) =
+                crate::lifecycle_service::LifecycleService::split_project_repo(name)
+            {
+                state.lifecycle.invalidate_project_usage(project);
+            }
             let mut ev = crate::audit_log::AuditEventInput::new(
                 crate::audit_log::AuditOperation::DeleteTag,
                 audit_ctx.actor.clone(),

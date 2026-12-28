@@ -753,6 +753,14 @@ where
         (None, None)
     };
 
+    let lifecycle = Arc::new(crate::lifecycle_service::LifecycleService::new(
+        crate::lifecycle_service::LifecycleCapabilities {
+            immutability_enabled: config.admin_api.immutability_enabled,
+            retention_enabled: config.admin_api.retention_enabled,
+            storage_quotas_enabled: config.admin_api.storage_quotas_enabled,
+        },
+    ));
+
     let state = AppState {
         transfer_policy: Arc::new(crate::http_api::policy::HttpTransferPolicy::from(
             config.as_ref(),
@@ -764,6 +772,7 @@ where
         proxy_admin,
         project_live,
         project_admin,
+        lifecycle,
         audit_log,
         token_svc: Arc::new(crate::token_service::TokenService::new_live(
             auth_live,
@@ -928,6 +937,13 @@ pub(crate) fn build_test_app_state(
     } else {
         None
     };
+    let lifecycle = Arc::new(crate::lifecycle_service::LifecycleService::new(
+        crate::lifecycle_service::LifecycleCapabilities {
+            immutability_enabled: cfg.admin_api.immutability_enabled,
+            retention_enabled: cfg.admin_api.retention_enabled,
+            storage_quotas_enabled: cfg.admin_api.storage_quotas_enabled,
+        },
+    ));
     let oidc_jwks = Arc::new(crate::oidc::OidcJwksCache::new());
     AppState {
         transfer_policy: Arc::new(crate::http_api::policy::HttpTransferPolicy::from(
@@ -940,6 +956,7 @@ pub(crate) fn build_test_app_state(
         proxy_admin,
         project_live,
         project_admin,
+        lifecycle,
         audit_log,
         token_svc: Arc::new(crate::token_service::TokenService::new_live(
             auth_live,

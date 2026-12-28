@@ -164,6 +164,8 @@ pub struct AppState {
     pub project_live: Arc<std::sync::RwLock<Arc<crate::project_admin::ProjectLiveState>>>,
     /// Managed projects & policies facade (atomic TOML store, enabled via admin_api.project_management_enabled).
     pub project_admin: Option<Arc<crate::project_admin::ManagedProjectService>>,
+    /// Project lifecycle & governance orchestrator (immutability, retention, per-project quotas).
+    pub lifecycle: Arc<crate::lifecycle_service::LifecycleService>,
     /// Persistent OCI & admin activity log (redb 5, enabled via audit_log.enabled).
     pub audit_log: Option<Arc<crate::audit_log::AuditLogService>>,
     /// Token issuance facade (R4/KI-26): the /token handler delegates here.

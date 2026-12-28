@@ -107,6 +107,15 @@ pub(super) struct FileAdminApi {
 
     #[serde(default)]
     pub(super) project_state_path: Option<String>,
+
+    #[serde(default)]
+    pub(super) immutability_enabled: Option<bool>,
+
+    #[serde(default)]
+    pub(super) retention_enabled: Option<bool>,
+
+    #[serde(default)]
+    pub(super) storage_quotas_enabled: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

@@ -15,6 +15,10 @@ use crate::auth_admin::{AuthAdminError, ManagedAuthService, SetVisibilityInput};
 use crate::http_api::handlers::format_rfc3339;
 use crate::proxy_admin::ProxyLiveState;
 use naust_auth::AuthConfig;
+use naust_core::lifecycle::{
+    ImmutabilityRule, RetentionPolicyConfig, validate_immutability_rules,
+    validate_retention_policy,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -104,6 +108,8 @@ pub struct NamespacePolicies {
     pub max_projects: usize,
     #[serde(default = "default_max_projects_per_user")]
     pub max_projects_per_user: usize,
+    #[serde(default)]
+    pub default_project_storage_quota_bytes: Option<u64>,
 }
 
 impl Default for NamespacePolicies {
@@ -116,6 +122,7 @@ impl Default for NamespacePolicies {
             allow_root_level_repos: true,
             max_projects: default_max_projects(),
             max_projects_per_user: default_max_projects_per_user(),
+            default_project_storage_quota_bytes: None,
         }
     }
 }
@@ -127,11 +134,24 @@ pub struct ProjectLiveState {
     pub enabled: bool,
     pub policies: NamespacePolicies,
     pub projects: HashSet<String>,
+    pub immutability_by_project: HashMap<String, Vec<ImmutabilityRule>>,
+    pub quotas_by_project: HashMap<String, Option<u64>>,
 }
 
 impl ProjectLiveState {
     pub fn contains_project(&self, name: &str) -> bool {
         self.enabled && self.projects.contains(name)
+    }
+
+    pub fn immutability_rules_for(&self, project: &str) -> &[ImmutabilityRule] {
+        self.immutability_by_project
+            .get(project)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn quota_for(&self, project: &str) -> Option<u64> {
+        self.quotas_by_project.get(project).copied().flatten()
     }
 }
 
@@ -143,6 +163,12 @@ struct StoredProject {
     created_by: String,
     created_at: String,
     updated_at: String,
+    #[serde(default)]
+    storage_quota_bytes: Option<u64>,
+    #[serde(default)]
+    immutability_rules: Vec<ImmutabilityRule>,
+    #[serde(default)]
+    retention: RetentionPolicyConfig,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -172,6 +198,8 @@ pub struct ProjectDto {
     pub public_pull: bool,
     pub visibility_source: &'static str,
     pub repo_count: usize,
+    pub used_bytes: u64,
+    pub storage_quota_bytes: Option<u64>,
     pub created_by: String,
     pub created_at: String,
     pub updated_at: String,
@@ -203,6 +231,10 @@ pub struct UpdateProjectInput {
     pub description: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub public_pull: Option<Option<bool>>,
+    /// `None` = omitted (preserve existing), `Some(None)` = JSON `null` (unlimited),
+    /// `Some(Some(bytes))` = explicit quota limit.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub storage_quota_bytes: Option<Option<u64>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -220,6 +252,8 @@ pub struct UpdatePoliciesInput {
     pub max_projects: usize,
     #[serde(default = "default_max_projects_per_user")]
     pub max_projects_per_user: usize,
+    #[serde(default)]
+    pub default_project_storage_quota_bytes: Option<u64>,
 }
 
 pub fn validate_project_name(raw: &str) -> Result<String, ProjectAdminError> {
@@ -313,6 +347,9 @@ fn validate_document(doc: &ManagedProjectsDocument) -> Result<(), ProjectAdminEr
     for p in &doc.projects {
         let name = validate_project_name(&p.name)?;
         validate_description(&p.description)?;
+        validate_immutability_rules(&p.immutability_rules)
+            .map_err(ProjectAdminError::BadRequest)?;
+        validate_retention_policy(&p.retention).map_err(ProjectAdminError::BadRequest)?;
         if !seen.insert(name.clone()) {
             return Err(ProjectAdminError::Conflict(format!(
                 "duplicate project '{name}' in projects.managed.toml"
@@ -327,6 +364,17 @@ fn build_live_state(doc: &ManagedProjectsDocument) -> ProjectLiveState {
         enabled: true,
         policies: doc.policies.clone(),
         projects: doc.projects.iter().map(|p| p.name.clone()).collect(),
+        immutability_by_project: doc
+            .projects
+            .iter()
+            .filter(|p| !p.immutability_rules.is_empty())
+            .map(|p| (p.name.clone(), p.immutability_rules.clone()))
+            .collect(),
+        quotas_by_project: doc
+            .projects
+            .iter()
+            .map(|p| (p.name.clone(), p.storage_quota_bytes))
+            .collect(),
     }
 }
 
@@ -392,6 +440,9 @@ impl ManagedProjectService {
                     created_by: "system:backfill".to_string(),
                     created_at: now.clone(),
                     updated_at: now.clone(),
+                    storage_quota_bytes: None,
+                    immutability_rules: Vec::new(),
+                    retention: RetentionPolicyConfig::default(),
                 })
                 .collect();
             let seeded = ManagedProjectsDocument {
@@ -483,6 +534,8 @@ impl ManagedProjectService {
             public_pull: !is_private,
             visibility_source: source.as_str(),
             repo_count: repo_counts.get(&p.name).copied().unwrap_or(0),
+            used_bytes: 0,
+            storage_quota_bytes: p.storage_quota_bytes,
             created_by: p.created_by.clone(),
             created_at: p.created_at.clone(),
             updated_at: p.updated_at.clone(),
@@ -546,6 +599,7 @@ impl ManagedProjectService {
             allow_root_level_repos: input.allow_root_level_repos,
             max_projects: input.max_projects,
             max_projects_per_user: input.max_projects_per_user,
+            default_project_storage_quota_bytes: input.default_project_storage_quota_bytes,
         };
 
         let mut doc = self.lock_state()?;
@@ -716,6 +770,9 @@ impl ManagedProjectService {
             created_by: actor.to_string(),
             created_at: now.clone(),
             updated_at: now,
+            storage_quota_bytes: doc.policies.default_project_storage_quota_bytes,
+            immutability_rules: Vec::new(),
+            retention: RetentionPolicyConfig::default(),
         };
 
         let mut candidate = doc.clone();
@@ -801,6 +858,9 @@ impl ManagedProjectService {
         if let Some(d) = new_desc {
             p.description = d;
         }
+        if let Some(quota_opt) = input.storage_quota_bytes {
+            p.storage_quota_bytes = quota_opt;
+        }
         p.updated_at = now_rfc3339();
         let updated_stored = p.clone();
 
@@ -875,5 +935,111 @@ impl ManagedProjectService {
             "deleted managed project"
         );
         Ok(rev)
+    }
+
+    pub fn get_immutability(
+        &self,
+        project: &str,
+    ) -> Result<(u64, Vec<ImmutabilityRule>), ProjectAdminError> {
+        let doc = self.lock_state()?;
+        let Some(p) = doc.projects.iter().find(|p| p.name == project) else {
+            return Err(ProjectAdminError::NotFound(format!(
+                "project '{project}' not found"
+            )));
+        };
+        Ok((doc.revision, p.immutability_rules.clone()))
+    }
+
+    pub fn put_immutability(
+        &self,
+        actor: &str,
+        project: &str,
+        rules: Vec<ImmutabilityRule>,
+        if_match: Option<&str>,
+    ) -> Result<(u64, Vec<ImmutabilityRule>), ProjectAdminError> {
+        validate_immutability_rules(&rules).map_err(ProjectAdminError::BadRequest)?;
+        let mut doc = self.lock_state()?;
+        check_if_match(if_match, doc.revision)?;
+        let mut candidate = doc.clone();
+        let Some(p) = candidate.projects.iter_mut().find(|p| p.name == project) else {
+            return Err(ProjectAdminError::NotFound(format!(
+                "project '{project}' not found"
+            )));
+        };
+        p.immutability_rules = rules.clone();
+        p.updated_at = now_rfc3339();
+        let rev = self.commit_locked(&mut candidate)?;
+        *doc = candidate;
+        tracing::info!(
+            event = "admin_immutability_mutation",
+            actor,
+            project,
+            rule_count = rules.len(),
+            revision = rev,
+            "updated project tag immutability rules"
+        );
+        Ok((rev, rules))
+    }
+
+    pub fn get_retention(
+        &self,
+        project: &str,
+    ) -> Result<(u64, RetentionPolicyConfig), ProjectAdminError> {
+        let doc = self.lock_state()?;
+        let Some(p) = doc.projects.iter().find(|p| p.name == project) else {
+            return Err(ProjectAdminError::NotFound(format!(
+                "project '{project}' not found"
+            )));
+        };
+        Ok((doc.revision, p.retention.clone()))
+    }
+
+    pub fn put_retention(
+        &self,
+        actor: &str,
+        project: &str,
+        mut policy: RetentionPolicyConfig,
+        if_match: Option<&str>,
+    ) -> Result<(u64, RetentionPolicyConfig), ProjectAdminError> {
+        policy.schedule = policy
+            .schedule
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        validate_retention_policy(&policy).map_err(ProjectAdminError::BadRequest)?;
+        let mut doc = self.lock_state()?;
+        check_if_match(if_match, doc.revision)?;
+        let mut candidate = doc.clone();
+        let Some(p) = candidate.projects.iter_mut().find(|p| p.name == project) else {
+            return Err(ProjectAdminError::NotFound(format!(
+                "project '{project}' not found"
+            )));
+        };
+        p.retention = policy.clone();
+        p.updated_at = now_rfc3339();
+        let rev = self.commit_locked(&mut candidate)?;
+        *doc = candidate;
+        tracing::info!(
+            event = "admin_retention_mutation",
+            actor,
+            project,
+            enabled = policy.enabled,
+            rule_count = policy.rules.len(),
+            revision = rev,
+            "updated project tag retention policy"
+        );
+        Ok((rev, policy))
+    }
+
+    /// Returns `(project_name, RetentionPolicyConfig)` for every project with
+    /// an enabled retention policy and non-empty cron schedule.
+    pub fn list_scheduled_retentions(&self) -> Vec<(String, RetentionPolicyConfig)> {
+        let Ok(doc) = self.lock_state() else {
+            return Vec::new();
+        };
+        doc.projects
+            .iter()
+            .filter(|p| p.retention.enabled && p.retention.schedule.is_some())
+            .map(|p| (p.name.clone(), p.retention.clone()))
+            .collect()
     }
 }

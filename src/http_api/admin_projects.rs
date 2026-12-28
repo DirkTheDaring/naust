@@ -400,11 +400,19 @@ pub async fn list_projects(
         None => 0,
     };
     let end_idx = start_idx.saturating_add(n).min(total);
-    let page: Vec<_> = projects
+    let mut page: Vec<_> = projects
         .into_iter()
         .skip(start_idx)
         .take(end_idx.saturating_sub(start_idx))
         .collect();
+    if state.lifecycle.capabilities().storage_quotas_enabled {
+        for p in &mut page {
+            p.used_bytes = state
+                .lifecycle
+                .get_or_compute_usage_bytes(&p.name, &state.catalog_query_service)
+                .await;
+        }
+    }
 
     let mut resp = json_response(
         StatusCode::OK,
@@ -498,6 +506,7 @@ pub async fn update_project(
         Ok(r) => r,
         Err(_) => return errors::internal_error().into_response(),
     };
+    let quota_changed = input.storage_quota_bytes.is_some();
     match svc.update_project(
         &actor,
         &name,
@@ -507,15 +516,28 @@ pub async fn update_project(
         state.auth_admin.as_deref(),
         &repos,
     ) {
-        Ok((rev, project)) => {
+        Ok((rev, mut project)) => {
+            if state.lifecycle.capabilities().storage_quotas_enabled {
+                project.used_bytes = state
+                    .lifecycle
+                    .get_or_compute_usage_bytes(&project.name, &state.catalog_query_service)
+                    .await;
+            }
             record_project_audit(
                 &state,
                 &headers,
                 &extensions,
-                crate::audit_log::AuditOperation::AdminProjectUpdate,
+                if quota_changed {
+                    crate::audit_log::AuditOperation::AdminQuotaUpdate
+                } else {
+                    crate::audit_log::AuditOperation::AdminProjectUpdate
+                },
                 &actor,
                 Some(project.name.clone()),
-                Some(format!("public_pull={}", project.public_pull)),
+                Some(format!(
+                    "public_pull={} storage_quota_bytes={:?}",
+                    project.public_pull, project.storage_quota_bytes
+                )),
             );
             json_response(
                 StatusCode::OK,
@@ -549,6 +571,7 @@ pub async fn delete_project(
         &repos,
     ) {
         Ok(rev) => {
+            state.lifecycle.clear_project_runtime_state(&name);
             record_project_audit(
                 &state,
                 &headers,

@@ -733,6 +733,9 @@ pub async fn meta_whoami(
         "project_management_enabled": state.project_admin.is_some(),
         "can_create_project": crate::http_api::admin_projects::can_caller_create_project(&state, &headers).await,
         "audit_log_enabled": state.audit_log.is_some(),
+        "immutability_enabled": state.lifecycle.capabilities().immutability_enabled,
+        "retention_enabled": state.lifecycle.capabilities().retention_enabled,
+        "storage_quotas_enabled": state.lifecycle.capabilities().storage_quotas_enabled,
         "scopes": scopes_json,
     });
 

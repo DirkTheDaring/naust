@@ -145,6 +145,21 @@ pub(crate) async fn upload_create(
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
 
+    // Per-project storage quota fast-fail on upload initiation.
+    let project_live = state.project_snapshot();
+    if let Err((project, used, quota)) = state
+        .lifecycle
+        .check_quota_for_push(
+            &project_live,
+            &state.catalog_query_service,
+            name,
+            req_content_len,
+        )
+        .await
+    {
+        return crate::http_api::admin_lifecycle::quota_exceeded_error(&project, used, quota);
+    }
+
     // Configured upload limit check
     if state.transfer_policy.max_upload_bytes > 0
         && req_content_len > state.transfer_policy.max_upload_bytes
@@ -171,12 +186,66 @@ pub(crate) async fn upload_create(
             }
         }
 
+        // Per-project storage quota check for authorized cross-project blob mounts.
+        // Only inspect blob size when `from_repo` is authorized AND actually owns
+        // the blob, preventing any cross-tenant CAS blob-existence oracle.
+        if state.lifecycle.capabilities().storage_quotas_enabled
+            && let Some(src_repo) = from_repo
+        {
+            let same_project = (|| {
+                let (dst_proj, _) =
+                    crate::lifecycle_service::LifecycleService::split_project_repo(name)?;
+                let (src_proj, _) =
+                    crate::lifecycle_service::LifecycleService::split_project_repo(src_repo)?;
+                Some(dst_proj == src_proj)
+            })() == Some(true);
+            let already_owned = state
+                .blob_read_service
+                .membership_reader()
+                .get_repo_blob_membership(name, &digest)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            let src_owns_blob = state
+                .blob_read_service
+                .membership_reader()
+                .get_repo_blob_membership(src_repo, &digest)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            if !same_project
+                && !already_owned
+                && src_owns_blob
+                && let Ok(bmeta) = state.catalog_query_service.blob_reader().head_blob(&digest).await
+                && let Err((project, used, quota)) = state
+                    .lifecycle
+                    .check_quota_for_push(
+                        &project_live,
+                        &state.catalog_query_service,
+                        name,
+                        bmeta.size,
+                    )
+                    .await
+            {
+                return crate::http_api::admin_lifecycle::quota_exceeded_error(
+                    &project, used, quota,
+                );
+            }
+        }
+
         match state
             .blob_service
             .cross_mount(name, from_repo, &digest)
             .await
         {
             Ok(crate::application::CrossMountResult::Mounted(fin)) => {
+                if let Some((project, _)) =
+                    crate::lifecycle_service::LifecycleService::split_project_repo(name)
+                {
+                    state.lifecycle.invalidate_project_usage(project);
+                }
                 let mut resp_headers = registry_headers();
                 resp_headers.insert(
                     "Location",
@@ -260,9 +329,51 @@ pub(crate) async fn upload_create(
             }
         };
 
+        let quota_ctx = if state.lifecycle.capabilities().storage_quotas_enabled {
+            let already_owned = state
+                .blob_read_service
+                .membership_reader()
+                .get_repo_blob_membership(name, &digest)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            if already_owned {
+                None
+            } else {
+                state
+                    .lifecycle
+                    .project_quota_status(&project_live, &state.catalog_query_service, name)
+                    .await
+            }
+        } else {
+            None
+        };
+        let quota_tripped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut streamed_bytes: u64 = first_chunk.len() as u64;
+        if let Some((ref proj, used, quota)) = quota_ctx
+            && used.saturating_add(streamed_bytes) > quota
+        {
+            return crate::http_api::admin_lifecycle::quota_exceeded_error(proj, used, quota);
+        }
+        let quota_limit_rem = quota_ctx.as_ref().map(|(_, used, quota)| quota.saturating_sub(*used));
+        let qt_clone = quota_tripped.clone();
+
         let first_stream = futures_util::stream::once(async move { Ok(first_chunk) });
-        let rest = stream.map(|res| {
-            res.map_err(|e| match e {
+        let rest = stream.map(move |res| match res {
+            Ok(chunk) => {
+                streamed_bytes = streamed_bytes.saturating_add(chunk.len() as u64);
+                if let Some(limit) = quota_limit_rem
+                    && streamed_bytes > limit
+                {
+                    qt_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Err(crate::storage::upload_session::UploadStreamError::Io(
+                        std::io::Error::other("project storage quota exceeded"),
+                    ));
+                }
+                Ok(chunk)
+            }
+            Err(e) => Err(match e {
                 crate::http_api::stream_guard::StreamGuardError::IdleTimeout(_) => {
                     crate::storage::upload_session::UploadStreamError::IdleTimeout
                 }
@@ -274,7 +385,7 @@ pub(crate) async fn upload_create(
                         err,
                     ))
                 }
-            })
+            }),
         });
         let body_stream: crate::storage::upload_session::UploadByteStream =
             Box::pin(first_stream.chain(rest));
@@ -284,8 +395,34 @@ pub(crate) async fn upload_create(
             .monolithic_upload(name, &digest, Some(body_stream))
             .await
         {
-            Ok(crate::application::MonolithicUploadResult::AlreadyFinalized(res))
-            | Ok(crate::application::MonolithicUploadResult::Created(res)) => {
+            Err(_) if quota_tripped.load(std::sync::atomic::Ordering::SeqCst) => {
+                if let Some((proj, used, quota)) = quota_ctx {
+                    crate::http_api::admin_lifecycle::quota_exceeded_error(&proj, used, quota)
+                } else {
+                    errors::payload_too_large()
+                }
+            }
+            Ok(crate::application::MonolithicUploadResult::AlreadyFinalized(res)) => {
+                let mut headers = registry_headers();
+                headers.insert(
+                    "Location",
+                    format!("/v2/{name}/blobs/{}", res.digest.as_str())
+                        .parse()
+                        .unwrap(),
+                );
+                headers.insert(
+                    "Docker-Content-Digest",
+                    res.digest.as_str().parse().unwrap(),
+                );
+                headers.insert("Content-Length", res.size.to_string().parse().unwrap());
+                (StatusCode::CREATED, headers).into_response()
+            }
+            Ok(crate::application::MonolithicUploadResult::Created(res)) => {
+                if let Some((project, _)) =
+                    crate::lifecycle_service::LifecycleService::split_project_repo(name)
+                {
+                    state.lifecycle.note_bytes_added(project, res.size);
+                }
                 let mut headers = registry_headers();
                 headers.insert(
                     "Location",
@@ -594,6 +731,66 @@ pub(crate) async fn upload_session(
                 }
             };
 
+            // Per-project storage quota check before finalizing blob upload (plus
+            // streaming byte-limit guard so Transfer-Encoding: chunked without
+            // Content-Length can never bypass storage_quota_bytes).
+            let project_live = state.project_snapshot();
+            let mut put_quota_ctx: Option<(String, u64, u64, u64)> = None;
+            if state.lifecycle.capabilities().storage_quotas_enabled {
+                let already_owned = state
+                    .blob_read_service
+                    .membership_reader()
+                    .get_repo_blob_membership(name, &digest)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if !already_owned {
+                    let staged_bytes = state
+                        .blob_service
+                        .get_upload_status(name, uuid, query.get("_state").map(|s| s.as_str()))
+                        .await
+                        .map(|st| st.offset)
+                        .unwrap_or(0);
+                    let trailing_len = req_headers
+                        .get(http::header::CONTENT_LENGTH)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let incoming = staged_bytes.saturating_add(trailing_len);
+                    if let Err((project, used, quota)) = state
+                        .lifecycle
+                        .check_quota_for_push(
+                            &project_live,
+                            &state.catalog_query_service,
+                            name,
+                            incoming,
+                        )
+                        .await
+                    {
+                        let discarded = discard_rejected_body(
+                            body,
+                            req_headers,
+                            state.transfer_policy.max_request_body_bytes,
+                        )
+                        .await;
+                        return finish_reject(
+                            crate::http_api::admin_lifecycle::quota_exceeded_error(
+                                &project, used, quota,
+                            ),
+                            discarded,
+                        );
+                    }
+                    if let Some((proj, used, quota)) = state
+                        .lifecycle
+                        .project_quota_status(&project_live, &state.catalog_query_service, name)
+                        .await
+                    {
+                        put_quota_ctx = Some((proj, used, quota, staged_bytes));
+                    }
+                }
+            }
+
             let range = parse_content_range(req_headers);
             let (idle_timeout, min_rate) = state.current_stream_guard_params();
             let audit_only = state.transfer_policy.slow_connection_policy
@@ -606,6 +803,7 @@ pub(crate) async fn upload_session(
                 min_rate,
                 audit_only,
             );
+            let put_quota_tripped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let first = stream.next().await;
             let trailing_stream: Option<crate::storage::upload_session::UploadByteStream> =
                 if let Some(first_res) = first {
@@ -621,9 +819,37 @@ pub(crate) async fn upload_session(
                     if chunk.is_empty() {
                         None
                     } else {
+                        let mut streamed_bytes: u64 = chunk.len() as u64;
+                        if let Some((ref proj, used, quota, staged)) = put_quota_ctx
+                            && used.saturating_add(staged).saturating_add(streamed_bytes) > quota
+                        {
+                            return crate::http_api::admin_lifecycle::quota_exceeded_error(
+                                proj, used, quota,
+                            );
+                        }
+                        let quota_limit_rem = put_quota_ctx
+                            .as_ref()
+                            .map(|(_, used, quota, staged)| {
+                                quota.saturating_sub(*used).saturating_sub(*staged)
+                            });
+                        let qt_clone = put_quota_tripped.clone();
                         let first_stream = futures_util::stream::once(async move { Ok(chunk) });
-                        let rest = stream.map(|res| {
-                            res.map_err(|e| match e {
+                        let rest = stream.map(move |res| match res {
+                            Ok(c) => {
+                                streamed_bytes = streamed_bytes.saturating_add(c.len() as u64);
+                                if let Some(limit) = quota_limit_rem
+                                    && streamed_bytes > limit
+                                {
+                                    qt_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    return Err(
+                                        crate::storage::upload_session::UploadStreamError::Io(
+                                            std::io::Error::other("project storage quota exceeded"),
+                                        ),
+                                    );
+                                }
+                                Ok(c)
+                            }
+                            Err(e) => Err(match e {
                                 crate::http_api::stream_guard::StreamGuardError::IdleTimeout(_) => {
                                     crate::storage::upload_session::UploadStreamError::IdleTimeout
                                 }
@@ -635,7 +861,7 @@ pub(crate) async fn upload_session(
                                         std::io::Error::other(err),
                                     )
                                 }
-                            })
+                            }),
                         });
                         Some(Box::pin(first_stream.chain(rest)))
                     }
@@ -655,7 +881,19 @@ pub(crate) async fn upload_session(
                 )
                 .await
             {
+                Err(_) if put_quota_tripped.load(std::sync::atomic::Ordering::SeqCst) => {
+                    if let Some((proj, used, quota, _)) = put_quota_ctx {
+                        crate::http_api::admin_lifecycle::quota_exceeded_error(&proj, used, quota)
+                    } else {
+                        errors::payload_too_large()
+                    }
+                }
                 Ok(fin) => {
+                    if let Some((project, _)) =
+                        crate::lifecycle_service::LifecycleService::split_project_repo(name)
+                    {
+                        state.lifecycle.note_bytes_added(project, fin.size);
+                    }
                     let mut headers = registry_headers();
                     headers.insert(
                         "Location",

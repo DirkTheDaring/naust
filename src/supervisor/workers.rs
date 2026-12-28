@@ -706,3 +706,90 @@ pub async fn spawn_auth_reload_listener(supervisor: &TaskSupervisor, state: AppS
     }
 }
 
+/// Spawns a supervised background worker that evaluates per-project UTC cron
+/// retention schedules once per minute and executes live retention runs.
+pub async fn spawn_retention_scheduler(supervisor: &TaskSupervisor, state: AppState) {
+    if !state.lifecycle.capabilities().retention_enabled || state.project_admin.is_none() {
+        return;
+    }
+    supervisor
+        .spawn(
+            "retention_scheduler",
+            TaskClassification::LongLivedTask,
+            move |token| async move {
+                let mut last_minute_key: i64 = -1;
+                let mut ticker = tokio::time::interval(Duration::from_secs(30));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = token.cancelled() => break,
+                        _ = ticker.tick() => {
+                            let now = time::OffsetDateTime::now_utc();
+                            let minute_key = now.unix_timestamp() / 60;
+                            if minute_key == last_minute_key {
+                                continue;
+                            }
+                            last_minute_key = minute_key;
+                            let Some(project_admin) = state.project_admin.as_ref() else {
+                                continue;
+                            };
+                            let scheduled = project_admin.list_scheduled_retentions();
+                            for (project, policy) in scheduled {
+                                if token.is_cancelled() {
+                                    break;
+                                }
+                                let Some(ref expr) = policy.schedule else {
+                                    continue;
+                                };
+                                let Ok(cron) = naust_core::lifecycle::CronSchedule::parse(expr) else {
+                                    continue;
+                                };
+                                if !cron.matches_utc(now) {
+                                    continue;
+                                }
+                                match state
+                                    .lifecycle
+                                    .run_retention(
+                                        &project,
+                                        false,
+                                        "schedule",
+                                        project_admin,
+                                        &state.catalog_query_service,
+                                        &state.manifest_service,
+                                        state.audit_log.as_deref(),
+                                    )
+                                    .await
+                                {
+                                    Ok(res) => {
+                                        tracing::info!(
+                                            project = %project,
+                                            run_id = res.run_id,
+                                            deleted = res.deleted_tags,
+                                            retained = res.retained_tags,
+                                            immutable = res.skipped_immutable_tags,
+                                            "scheduled tag retention completed"
+                                        );
+                                    }
+                                    Err(crate::lifecycle_service::LifecycleError::Conflict(_)) => {
+                                        tracing::debug!(
+                                            project = %project,
+                                            "skipping scheduled retention tick: run already in progress"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            project = %project,
+                                            error = %err,
+                                            "scheduled tag retention failed"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+}
+

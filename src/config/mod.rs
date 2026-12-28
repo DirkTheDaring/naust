@@ -327,6 +327,9 @@ pub struct AdminApiConfig {
     pub proxy_state_path: PathBuf,
     pub project_management_enabled: bool,
     pub project_state_path: PathBuf,
+    pub immutability_enabled: bool,
+    pub retention_enabled: bool,
+    pub storage_quotas_enabled: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1216,6 +1219,25 @@ impl Config {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("./data/projects.managed.toml"));
+
+        let admin_api_immutability_enabled = env_bool_opt(&[
+            "REGISTRY__ADMIN_API__IMMUTABILITY_ENABLED",
+            "ADMIN_API_IMMUTABILITY_ENABLED",
+        ])?
+        .or(file_cfg.admin_api.immutability_enabled)
+        .unwrap_or(false);
+        let admin_api_retention_enabled = env_bool_opt(&[
+            "REGISTRY__ADMIN_API__RETENTION_ENABLED",
+            "ADMIN_API_RETENTION_ENABLED",
+        ])?
+        .or(file_cfg.admin_api.retention_enabled)
+        .unwrap_or(false);
+        let admin_api_storage_quotas_enabled = env_bool_opt(&[
+            "REGISTRY__ADMIN_API__STORAGE_QUOTAS_ENABLED",
+            "ADMIN_API_STORAGE_QUOTAS_ENABLED",
+        ])?
+        .or(file_cfg.admin_api.storage_quotas_enabled)
+        .unwrap_or(false);
 
         let s3_endpoint = env_str_opt(&["REGISTRY__STORAGE__S3__ENDPOINT", "STORAGE_S3_ENDPOINT"])
             .or_else(|| file_cfg.storage.s3.endpoint.clone());
@@ -2136,6 +2158,16 @@ impl Config {
             }
         }
 
+        if (admin_api_immutability_enabled
+            || admin_api_retention_enabled
+            || admin_api_storage_quotas_enabled)
+            && !admin_api_project_management_enabled
+        {
+            return Err(ConfigError::Conflict {
+                message: "Project lifecycle features (immutability_enabled, retention_enabled, storage_quotas_enabled) require admin_api.project_management_enabled = true.".into(),
+            });
+        }
+
         if upload_receipt_lifetime_secs < upload_gc_max_age_secs {
             return Err(ConfigError::InvalidValue {
                 field: "uploads.receipt_lifetime_secs",
@@ -2307,6 +2339,9 @@ impl Config {
                 proxy_state_path: admin_api_proxy_state_path,
                 project_management_enabled: admin_api_project_management_enabled,
                 project_state_path: admin_api_project_state_path,
+                immutability_enabled: admin_api_immutability_enabled,
+                retention_enabled: admin_api_retention_enabled,
+                storage_quotas_enabled: admin_api_storage_quotas_enabled,
             },
             resource_profile,
             memory_budget_bytes,
