@@ -24,6 +24,7 @@ pub async fn manifest_by_reference(
     route_mode: V2RouteMode,
     proxy_ctx: Option<ProxyContext>,
     request_host: Option<&str>,
+    audit_ctx: &AuditRequestContext,
 ) -> Response {
     if !is_valid_repo_name(name) {
         return errors::name_invalid().into_response();
@@ -52,7 +53,18 @@ pub async fn manifest_by_reference(
                     Err(_) => return errors::digest_invalid().into_response(),
                 };
                 match state.manifest_service.delete_manifest(name, &digest).await {
-                    Ok(_) => (StatusCode::ACCEPTED, registry_headers()).into_response(),
+                    Ok(_) => {
+                        let mut ev = crate::audit_log::AuditEventInput::new(
+                            crate::audit_log::AuditOperation::DeleteManifest,
+                            audit_ctx.actor.clone(),
+                        );
+                        ev.org = crate::audit_log::derive_org(name);
+                        ev.repo = Some(name.to_string());
+                        ev.digest = Some(digest.as_str());
+                        ev.source_ip = audit_ctx.source_ip.clone();
+                        state.record_audit(ev);
+                        (StatusCode::ACCEPTED, registry_headers()).into_response()
+                    }
                     Err(crate::application::ManifestMutationError::ManifestNotFound) => {
                         errors::manifest_unknown().into_response()
                     }
@@ -70,7 +82,18 @@ pub async fn manifest_by_reference(
                     .delete_tag(name, reference, state.transfer_policy.allow_tag_overwrite)
                     .await
                 {
-                    Ok(_) => (StatusCode::ACCEPTED, registry_headers()).into_response(),
+                    Ok(_) => {
+                        let mut ev = crate::audit_log::AuditEventInput::new(
+                            crate::audit_log::AuditOperation::DeleteTag,
+                            audit_ctx.actor.clone(),
+                        );
+                        ev.org = crate::audit_log::derive_org(name);
+                        ev.repo = Some(name.to_string());
+                        ev.reference = Some(reference.to_string());
+                        ev.source_ip = audit_ctx.source_ip.clone();
+                        state.record_audit(ev);
+                        (StatusCode::ACCEPTED, registry_headers()).into_response()
+                    }
                     Err(crate::application::ManifestMutationError::TagNotFound) => {
                         errors::manifest_unknown().into_response()
                     }
@@ -168,6 +191,23 @@ pub async fn manifest_by_reference(
                             return (StatusCode::NOT_MODIFIED, resp_headers).into_response();
                         }
                     }
+                    let mut ev = crate::audit_log::AuditEventInput::new(
+                        crate::audit_log::AuditOperation::Pull,
+                        audit_ctx.actor.clone(),
+                    );
+                    ev.org = crate::audit_log::derive_org(name);
+                    ev.repo = Some(name.to_string());
+                    ev.reference = Some(reference.to_string());
+                    ev.digest = Some(out.digest.as_str());
+                    ev.size_bytes = Some(out.size);
+                    ev.cache_hit = out.cache_hit;
+                    ev.via_proxy = if out.cache_hit.is_some() {
+                        audit_ctx.via_proxy.clone()
+                    } else {
+                        None
+                    };
+                    ev.source_ip = audit_ctx.source_ip.clone();
+                    state.record_audit(ev);
                     (StatusCode::OK, resp_headers, Body::from(out.payload)).into_response()
                 }
                 Err(
@@ -209,6 +249,7 @@ pub(crate) async fn manifest_put(
     name: &str,
     reference: &str,
     body: Body,
+    audit_ctx: &AuditRequestContext,
 ) -> Response {
     // Limit concurrency so memory usage stays bounded under load.
     let _permit = match state.buffered_body_sem.clone().acquire_owned().await {
@@ -250,6 +291,7 @@ pub(crate) async fn manifest_put(
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
+    let payload_size = bytes.len() as u64;
     let req = crate::application::PublishManifestRequest::new(
         name,
         reference,
@@ -260,6 +302,18 @@ pub(crate) async fn manifest_put(
 
     match state.manifest_service.publish_manifest(req).await {
         Ok(published) => {
+            let mut ev = crate::audit_log::AuditEventInput::new(
+                crate::audit_log::AuditOperation::Push,
+                audit_ctx.actor.clone(),
+            );
+            ev.org = crate::audit_log::derive_org(name);
+            ev.repo = Some(name.to_string());
+            ev.reference = Some(reference.to_string());
+            ev.digest = Some(published.digest.as_str());
+            ev.size_bytes = Some(payload_size);
+            ev.source_ip = audit_ctx.source_ip.clone();
+            state.record_audit(ev);
+
             let mut headers = registry_headers();
             headers.insert(
                 "Docker-Content-Digest",

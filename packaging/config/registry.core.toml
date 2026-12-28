@@ -68,5 +68,16 @@ proxy_state_path = "/var/lib/naust/proxy.managed.toml"
 # username = "admin"
 # password = "<GENERATE-A-STRONG-PASSWORD>"
 
+[audit_log]
+# Persistent OCI & admin activity log (redb 5) queried via /_admin/audit.
+enabled = true
+path = "/var/lib/naust/audit.redb"
+max_events = 100000
+retention_days = 90
+channel_capacity = 4096
+# Set true when deployed behind a trusted reverse proxy (e.g. Traefik) so
+# X-Forwarded-For / X-Real-IP is recorded as source_ip.
+trust_proxy_headers = false
+
 [limits]
 # trusted_proxies = ["<YOUR-REVERSE-PROXY-CIDR>"]

@@ -104,7 +104,13 @@ pub async fn tags_list(
     }
 }
 
-pub async fn tag_delete(state: AppState, method: Method, name: &str, tag: &str) -> Response {
+pub async fn tag_delete(
+    state: AppState,
+    method: Method,
+    name: &str,
+    tag: &str,
+    audit_ctx: &crate::http_api::handlers::AuditRequestContext,
+) -> Response {
     if method != Method::DELETE {
         return errors::method_not_allowed("DELETE");
     }
@@ -120,7 +126,18 @@ pub async fn tag_delete(state: AppState, method: Method, name: &str, tag: &str) 
         .delete_tag(name, tag, state.config.allow_tag_overwrite)
         .await
     {
-        Ok(_) => (StatusCode::ACCEPTED, registry_headers()).into_response(),
+        Ok(_) => {
+            let mut ev = crate::audit_log::AuditEventInput::new(
+                crate::audit_log::AuditOperation::DeleteTag,
+                audit_ctx.actor.clone(),
+            );
+            ev.org = crate::audit_log::derive_org(name);
+            ev.repo = Some(name.to_string());
+            ev.reference = Some(tag.to_string());
+            ev.source_ip = audit_ctx.source_ip.clone();
+            state.record_audit(ev);
+            (StatusCode::ACCEPTED, registry_headers()).into_response()
+        }
         Err(crate::application::ManifestMutationError::TagImmutable) => {
             errors::denied("tag is immutable and cannot be deleted").into_response()
         }

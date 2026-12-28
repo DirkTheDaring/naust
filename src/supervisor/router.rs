@@ -176,6 +176,11 @@ pub fn build_router(state: AppState) -> Router {
         Router::new()
     };
 
+    let admin_audit = Router::new().route(
+        "/_admin/audit",
+        get(crate::http_api::admin_audit::list_audit_events),
+    );
+
     let probe = Router::new()
         .route("/healthz", get(crate::http_api::health::healthz))
         .route("/readyz", get(crate::http_api::health::readyz))
@@ -187,6 +192,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(admin)
         .merge(admin_rbac)
         .merge(admin_proxy)
+        .merge(admin_audit)
         .merge(meta)
         .merge(v2)
         .with_state(state.clone())

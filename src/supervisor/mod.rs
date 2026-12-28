@@ -122,6 +122,17 @@ pub async fn run_server_supervisor(
     spawn_proxy_scrub(&supervisor, state.clone()).await;
     spawn_fd_diagnostics_logger(&supervisor, state.clone()).await;
     spawn_auth_reload_listener(&supervisor, state.clone()).await;
+    if let Some(writer) = runtime.take_audit_log_writer().await {
+        supervisor
+            .spawn(
+                "audit_log_writer",
+                crate::task_supervisor::TaskClassification::LongLivedTask,
+                move |token| async move {
+                    writer.run(token).await;
+                },
+            )
+            .await;
+    }
 
     injector.record_event("workers_spawned").await;
     if let Err(e) = injector.on_phase(StartupPhase::WorkersSpawned).await {

@@ -27,6 +27,9 @@ pub struct ManifestGetResult {
     pub media_type: String,
     pub payload: Bytes,
     pub subject: Option<Digest>,
+    /// `Some(true)` when served from proxy cache, `Some(false)` when fetched from upstream,
+    /// `None` when served from local primary storage.
+    pub cache_hit: Option<bool>,
 }
 
 pub struct ManifestReadService {
@@ -77,6 +80,8 @@ impl ManifestReadService {
         }
     }
 
+    /// Returns `Ok(true)` if the manifest body had to be fetched from upstream (cache miss),
+    /// or `Ok(false)` if the local cached manifest remained valid (cache hit).
     async fn ensure_tag_fresh(
         &self,
         proxy: &dyn crate::upstream::UpstreamFetcher,
@@ -84,7 +89,7 @@ impl ManifestReadService {
         tag: &str,
         ttl_secs: u64,
         always_revalidate: bool,
-    ) -> Result<(), ManifestReadError> {
+    ) -> Result<bool, ManifestReadError> {
         let now = crate::upstream::now_unix();
         let current_digest = self
             .tag_reader
@@ -96,7 +101,7 @@ impl ManifestReadService {
         if !always_revalidate {
             if let (Some(d), Some(m)) = (&current_digest, &meta) {
                 if m.expires_at_unix > now && m.digest == d.as_str() {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
@@ -114,7 +119,7 @@ impl ManifestReadService {
                 )
                 .await;
             return match res {
-                Ok(_) => Ok(()),
+                Ok(_) => Ok(true),
                 Err(crate::upstream::ProxyError::NotFound) => Err(ManifestReadError::TagNotFound),
                 Err(e) => Err(ManifestReadError::Proxy(e)),
             };
@@ -136,6 +141,7 @@ impl ManifestReadService {
         match head {
             Ok(crate::upstream::FetchManifestResult::NotModified { etag, digest }) => {
                 // If we don't have the manifest locally (or no tag pointer), fetch the body.
+                let mut fetched_body = false;
                 if current_digest.is_none()
                     || self
                         .manifest_reader
@@ -166,6 +172,7 @@ impl ManifestReadService {
                             );
                             ManifestReadError::Proxy(e)
                         })?;
+                    fetched_body = true;
                 }
 
                 if let Some(d) = self
@@ -186,7 +193,7 @@ impl ManifestReadService {
                     };
                     proxy.put_tag_meta(decision.local_repo.as_str(), tag, &m);
                 }
-                Ok(())
+                Ok(fetched_body)
             }
             Ok(crate::upstream::FetchManifestResult::HeadOk { etag, digest, .. }) => {
                 let needs_get = match (&current_digest, &digest) {
@@ -245,7 +252,7 @@ impl ManifestReadService {
                     };
                     proxy.put_tag_meta(decision.local_repo.as_str(), tag, &m);
                 }
-                Ok(())
+                Ok(needs_get)
             }
             Ok(crate::upstream::FetchManifestResult::Fetched { digest, etag, .. }) => {
                 let m = crate::upstream::TagMeta {
@@ -258,7 +265,7 @@ impl ManifestReadService {
                     etag,
                 };
                 proxy.put_tag_meta(decision.local_repo.as_str(), tag, &m);
-                Ok(())
+                Ok(true)
             }
             Err(e) => Err(ManifestReadError::Proxy(e)),
         }
@@ -272,13 +279,33 @@ impl ManifestReadService {
         proxy_only: bool,
         request_host: Option<&str>,
     ) -> Result<Digest, ManifestReadError> {
+        let (digest, _) = self
+            .resolve_reference_digest_with_source(
+                repo,
+                reference,
+                proxy_target,
+                proxy_only,
+                request_host,
+            )
+            .await?;
+        Ok(digest)
+    }
+
+    async fn resolve_reference_digest_with_source(
+        &self,
+        repo: &str,
+        reference: &str,
+        proxy_target: Option<&ProxyTarget>,
+        proxy_only: bool,
+        request_host: Option<&str>,
+    ) -> Result<(Digest, bool), ManifestReadError> {
         CanonicalRepoName::parse(repo).map_err(|source| ManifestReadError::InvalidRepoName {
             name: repo.to_string(),
             source,
         })?;
 
         if let Ok(d) = Digest::parse(reference) {
-            return Ok(d);
+            return Ok((d, false));
         }
 
         // Reference is a tag
@@ -288,6 +315,7 @@ impl ManifestReadService {
                     .tag_reader
                     .resolve_tag(repo, reference)
                     .await
+                    .map(|d| (d, false))
                     .map_err(|e| match e {
                         StorageError::NotFound => ManifestReadError::TagNotFound,
                         other => ManifestReadError::Storage(other),
@@ -302,6 +330,7 @@ impl ManifestReadService {
                     .tag_reader
                     .resolve_tag(repo, reference)
                     .await
+                    .map(|d| (d, false))
                     .map_err(|e| match e {
                         StorageError::NotFound => ManifestReadError::TagNotFound,
                         other => ManifestReadError::Storage(other),
@@ -314,7 +343,7 @@ impl ManifestReadService {
             TagPolicy::DigestOnly => {
                 if !proxy_only {
                     if let Ok(d) = target.cache_storage.resolve_tag(repo, reference).await {
-                        return Ok(d);
+                        return Ok((d, false));
                     }
                 }
                 let _permit = self.acquire_buffered_body_permit().await?;
@@ -330,7 +359,9 @@ impl ManifestReadService {
                     )
                     .await
                 {
-                    Ok(crate::upstream::FetchManifestResult::Fetched { digest, .. }) => Ok(digest),
+                    Ok(crate::upstream::FetchManifestResult::Fetched { digest, .. }) => {
+                        Ok((digest, true))
+                    }
                     Ok(_) => Err(ManifestReadError::Internal(
                         "unexpected fetch result".to_string(),
                     )),
@@ -351,19 +382,21 @@ impl ManifestReadService {
                 }
             }
             TagPolicy::TtlSeconds(ttl) => {
-                self.ensure_tag_fresh(target.proxy.as_ref(), &decision, reference, ttl, false)
+                let fetched = self
+                    .ensure_tag_fresh(target.proxy.as_ref(), &decision, reference, ttl, false)
                     .await?;
                 match target.cache_storage.resolve_tag(repo, reference).await {
-                    Ok(d) => Ok(d),
+                    Ok(d) => Ok((d, fetched)),
                     Err(StorageError::NotFound) => Err(ManifestReadError::TagNotFound),
                     Err(e) => Err(ManifestReadError::Storage(e)),
                 }
             }
             TagPolicy::AlwaysRevalidate => {
-                self.ensure_tag_fresh(target.proxy.as_ref(), &decision, reference, 0, true)
+                let fetched = self
+                    .ensure_tag_fresh(target.proxy.as_ref(), &decision, reference, 0, true)
                     .await?;
                 match target.cache_storage.resolve_tag(repo, reference).await {
-                    Ok(d) => Ok(d),
+                    Ok(d) => Ok((d, fetched)),
                     Err(StorageError::NotFound) => Err(ManifestReadError::TagNotFound),
                     Err(e) => Err(ManifestReadError::Storage(e)),
                 }
@@ -483,8 +516,14 @@ impl ManifestReadService {
         proxy_only: bool,
         request_host: Option<&str>,
     ) -> Result<ManifestGetResult, ManifestReadError> {
-        let digest = self
-            .resolve_reference_digest(repo, reference, proxy_target, proxy_only, request_host)
+        let (digest, fetched_during_resolve) = self
+            .resolve_reference_digest_with_source(
+                repo,
+                reference,
+                proxy_target,
+                proxy_only,
+                request_host,
+            )
             .await?;
 
         let is_tag = Digest::parse(reference).is_err();
@@ -506,6 +545,7 @@ impl ManifestReadService {
                         media_type: meta.media_type,
                         payload: bytes,
                         subject,
+                        cache_hit: None,
                     });
                 }
                 Err(StorageError::NotFound) => {}
@@ -530,6 +570,7 @@ impl ManifestReadService {
                     media_type: meta.media_type,
                     payload: bytes,
                     subject,
+                    cache_hit: Some(!fetched_during_resolve),
                 });
             }
 
@@ -568,6 +609,7 @@ impl ManifestReadService {
                                 media_type: meta.media_type,
                                 payload: bytes,
                                 subject,
+                                cache_hit: Some(false),
                             });
                         }
                     }

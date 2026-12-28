@@ -40,6 +40,9 @@ pub(super) struct FileConfig {
     pub(super) admin_api: FileAdminApi,
 
     #[serde(default)]
+    pub(super) audit_log: FileAuditLog,
+
+    #[serde(default)]
     pub(super) proxy: FileProxy,
 }
 
@@ -98,6 +101,27 @@ pub(super) struct FileAdminApi {
 
     #[serde(default)]
     pub(super) proxy_state_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub(super) struct FileAuditLog {
+    #[serde(default)]
+    pub(super) enabled: Option<bool>,
+
+    #[serde(default)]
+    pub(super) path: Option<String>,
+
+    #[serde(default)]
+    pub(super) max_events: Option<u64>,
+
+    #[serde(default)]
+    pub(super) retention_days: Option<u64>,
+
+    #[serde(default)]
+    pub(super) channel_capacity: Option<usize>,
+
+    #[serde(default)]
+    pub(super) trust_proxy_headers: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

@@ -76,6 +76,7 @@ Authorization: Bearer <naust-token>
   "is_admin": true,
   "auth_management_enabled": true,
   "proxy_management_enabled": true,
+  "audit_log_enabled": true,
   "scopes": [
     { "type": "registry", "name": "admin", "actions": ["*"] },
     { "type": "repository", "name": "acme/app", "actions": ["pull", "delete"] }
@@ -92,6 +93,7 @@ Authorization: Bearer <naust-token>
 - `is_admin`: `true` when the presented credential holds `registry:admin:*` (Bearer), belongs to an enabled admin user (Basic), or matches `[admin_api]` credentials.
 - `auth_management_enabled`: `true` when `[admin_api] auth_management_enabled = true` is enabled on Naust (use this to show editable RBAC tabs vs. a read-only TOML mode badge).
 - `proxy_management_enabled`: `true` when `[admin_api] proxy_management_enabled = true` is enabled on Naust (use this to show editable Proxy Cache tabs).
+- `audit_log_enabled`: `true` when `[audit_log] enabled = true` is enabled on Naust (use this to show global and per-project Activity / Audit Log views).
 - If unauthenticated: `authenticated: false`, `subject: null`, `auth_method: "anonymous"`, `is_admin: false`, `scopes: []`.
 
 ---
@@ -429,3 +431,53 @@ Common status codes:
 | **Proxy Caches (List / Create / Edit)** | `GET /_admin/proxy/upstreams?n=25&q=...` · `POST /_admin/proxy/upstreams` · `PATCH /_admin/proxy/upstreams/{id}` · `DELETE /_admin/proxy/upstreams/{id}[?purge_cache=true]` |
 | **Test Upstream Connection** | `POST /_admin/proxy/upstreams/test` |
 | **Proxy Policy Overrides & Purge** | `GET /_admin/proxy/repos` · `PUT /_admin/proxy/repos` · `POST /_admin/proxy/upstreams/{id}/purge` |
+| **Activity / Audit Log (Global & Project)** | `GET /_admin/audit?n=25[&before_id=...][&org=...][&op=...][&repo=...][&actor=...][&q=...][&from=...&to=...]` |
+
+---
+
+## 8. Persistent Activity / Audit Log (`/_admin/audit`)
+
+Enabled via `[audit_log] enabled = true` (check `"audit_log_enabled"` in `GET /_meta/whoami`). When disabled, `/_admin/audit` returns `404 Not Found` (`UNSUPPORTED`) with zero background disk I/O.
+
+### 8.1 Query Events (`GET /_admin/audit`)
+- **Auth:** Admin actor (`scope=registry:admin:*` Bearer token, admin Basic Auth, or `[admin_api]` credentials). Always returns `Cache-Control: no-store`.
+- **Query parameters:**
+  - `n` (optional `usize`, default `25`, clamped `1..=100`): page size.
+  - `before_id` (optional `u64`): reverse-chronological cursor (returns events with `id < before_id`, newest first).
+  - `op` (optional `string`): exact operation (`pull`, `push`, `delete_tag`, `delete_manifest`, `admin.*`) or group (`artifact`, `admin`, `delete`).
+  - `actor` (optional `string`): case-insensitive substring match on `actor`.
+  - `org` (optional `string`): exact match on `org` (for Harbor-style *Project → Logs*).
+  - `repo` (optional `string`): segment-aware prefix match (`acme/app` matches `acme/app` and `acme/app/...`, not `acme/app-v2`).
+  - `q` (optional `string`, max 256 chars; `400` if exceeded): case-insensitive substring match across `actor`, `repo`, `reference`, `digest`, `operation`, `detail`.
+  - `from` / `to` (optional RFC 3339 timestamps; `400` if invalid or `from > to`): inclusive time window.
+- **Response (`200 OK`):**
+```json
+{
+  "events": [
+    {
+      "id": 1042,
+      "timestamp": "2026-12-28T18:10:00Z",
+      "operation": "pull",
+      "category": "artifact",
+      "actor": "user:dietmar",
+      "org": "acme",
+      "repo": "acme/app",
+      "reference": "v1.4.2",
+      "digest": "sha256:4b227777...",
+      "size_bytes": 1624,
+      "via_proxy": null,
+      "cache_hit": null,
+      "source_ip": "192.168.178.235",
+      "detail": null
+    }
+  ]
+}
+```
+- **Pagination header (when older matching events exist):**
+  `Link: </_admin/audit?n=25&before_id=1018&org=acme&op=pull>; rel="next"` (preserves all active filter params).
+- **Captured operations:**
+  - Artifact (`category: "artifact"`): `pull` (`GET` `200 OK` only — excludes `HEAD` and `304`), `push` (`PUT` `201`), `delete_tag`, `delete_manifest`.
+  - Admin (`category: "admin"`): `admin.user_{create,update,delete}`, `admin.group_{create,update,delete}`, `admin.robot_{create,update,rotate,delete}`, `admin.visibility_update`, `admin.proxy_{create,update,delete,purge,repos_update}`, `admin.gc_{plan,quarantine,delete}`.
+- **Prometheus metrics (`/metrics`, when enabled):**
+  - `naust_audit_events_recorded_total{operation="..."}`
+  - `naust_audit_events_dropped_total`

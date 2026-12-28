@@ -55,7 +55,13 @@ async fn admin_gc_requires_auth() {
 
     let req = AdminGcPlanRequest::default();
 
-    let resp = admin_gc_plan(State(state), HeaderMap::new(), Json(req)).await;
+    let resp = admin_gc_plan(
+        State(state),
+        HeaderMap::new(),
+        axum::http::Extensions::new(),
+        Json(req),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
 
@@ -70,7 +76,13 @@ async fn admin_gc_returns_503_when_service_missing() {
 
     let req = AdminGcPlanRequest::default();
 
-    let resp = admin_gc_plan(State(state), admin_headers_ok(), Json(req)).await;
+    let resp = admin_gc_plan(
+        State(state),
+        admin_headers_ok(),
+        axum::http::Extensions::new(),
+        Json(req),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
@@ -105,7 +117,13 @@ async fn admin_gc_maps_already_running_to_conflict() {
 
     let req = AdminGcPlanRequest::default();
 
-    let resp = admin_gc_plan(State(state), admin_headers_ok(), Json(req)).await;
+    let resp = admin_gc_plan(
+        State(state),
+        admin_headers_ok(),
+        axum::http::Extensions::new(),
+        Json(req),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::CONFLICT);
 
     drop(held);
@@ -143,6 +161,7 @@ async fn admin_gc_quarantine_blocked_when_kill_switch_off() {
     let resp = admin_gc_quarantine(
         State(state),
         admin_headers_ok(),
+        axum::http::Extensions::new(),
         Json(AdminGcQuarantineRequest::default()),
     )
     .await;
@@ -183,6 +202,7 @@ async fn admin_gc_delete_blocked_when_delete_gate_off() {
     let resp = admin_gc_delete(
         State(state),
         admin_headers_ok(),
+        axum::http::Extensions::new(),
         Json(AdminGcDeleteRequest::default()),
     )
     .await;
@@ -629,6 +649,7 @@ fn minimal_config_for_token_tests() -> Config {
             rebuild_on_start: false,
             auto_rebuild_on_corruption: true,
         },
+        audit_log: crate::config::AuditLogConfig::default(),
         allow_tag_overwrite: true,
         automatic_crossmount: false,
         upload_gc_enabled: true,
@@ -1417,6 +1438,7 @@ async fn test_manifest_put_rejects_malformed_layer_digest() {
         repo,
         "latest",
         axum::body::Body::from(bytes),
+        &super::AuditRequestContext::default(),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
@@ -1469,6 +1491,7 @@ async fn test_manifest_put_rejects_malformed_config_structure() {
         repo,
         "latest",
         axum::body::Body::from(bytes),
+        &super::AuditRequestContext::default(),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);

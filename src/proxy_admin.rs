@@ -84,6 +84,16 @@ impl ProxyLiveState {
         headers: &HeaderMap,
         repo: Option<&str>,
     ) -> Option<(ProxyTarget, bool)> {
+        self.match_request_with_id(headers, repo)
+            .map(|(target, by_prefix, _id)| (target, by_prefix))
+    }
+
+    /// Same as [`Self::match_request`], also returning the matched upstream `id`.
+    pub fn match_request_with_id(
+        &self,
+        headers: &HeaderMap,
+        repo: Option<&str>,
+    ) -> Option<(ProxyTarget, bool, String)> {
         if !self.enabled || self.upstreams.is_empty() {
             return None;
         }
@@ -104,7 +114,7 @@ impl ProxyLiveState {
             if let Some(h) = host
                 && u.hosts.iter().any(|p| p.matches(h))
             {
-                return Some((u.target.clone(), false));
+                return Some((u.target.clone(), false, u.id.clone()));
             }
         }
 
@@ -118,7 +128,7 @@ impl ProxyLiveState {
                 if let Some(ref prefix) = u.path_prefix {
                     let pslash = format!("{prefix}/");
                     if norm.starts_with(&pslash) {
-                        return Some((u.target.clone(), true));
+                        return Some((u.target.clone(), true, u.id.clone()));
                     }
                 }
             }

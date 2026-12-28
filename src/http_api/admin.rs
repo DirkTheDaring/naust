@@ -187,9 +187,35 @@ fn parse_policy_param(policy: Option<&str>) -> Result<crate::blob_gc::BlobGcPoli
     }
 }
 
+fn record_gc_audit(
+    state: &AppState,
+    headers: &HeaderMap,
+    extensions: &axum::http::Extensions,
+    op: crate::audit_log::AuditOperation,
+    subject: &str,
+    run_id: u64,
+) {
+    let actor = if subject.starts_with("admin:") || subject == "admin" {
+        subject.to_string()
+    } else if subject.is_empty() {
+        "admin".to_string()
+    } else {
+        format!("admin:{subject}")
+    };
+    let mut ev = crate::audit_log::AuditEventInput::new(op, actor);
+    ev.detail = Some(format!("run_id={run_id}"));
+    ev.source_ip = crate::audit_log::extract_source_ip(
+        headers,
+        crate::http_api::handlers::extract_peer_ip(extensions),
+        state.config.audit_log.trust_proxy_headers,
+    );
+    state.record_audit(ev);
+}
+
 pub async fn admin_gc_plan(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Json(req): Json<AdminGcPlanRequest>,
 ) -> Response {
     let subject = match admin_basic_subject(&state.config, &headers) {
@@ -206,11 +232,21 @@ pub async fn admin_gc_plan(
         .plan(policy, req.min_age_secs, overrides(req.budgets))
         .await
     {
-        Ok((run_id, stats)) => Json(AdminGcResponse {
-            run_id,
-            stats: stats.into(),
-        })
-        .into_response(),
+        Ok((run_id, stats)) => {
+            record_gc_audit(
+                &state,
+                &headers,
+                &extensions,
+                crate::audit_log::AuditOperation::AdminGcPlan,
+                &subject,
+                run_id,
+            );
+            Json(AdminGcResponse {
+                run_id,
+                stats: stats.into(),
+            })
+            .into_response()
+        }
         Err(err) => gc_admin_error_to_response(err),
     }
 }
@@ -218,6 +254,7 @@ pub async fn admin_gc_plan(
 pub async fn admin_gc_quarantine(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Json(req): Json<AdminGcQuarantineRequest>,
 ) -> Response {
     let subject = match admin_basic_subject(&state.config, &headers) {
@@ -234,11 +271,21 @@ pub async fn admin_gc_quarantine(
         .quarantine(policy, req.min_age_secs, overrides(req.budgets))
         .await
     {
-        Ok((run_id, stats)) => Json(AdminGcResponse {
-            run_id,
-            stats: stats.into(),
-        })
-        .into_response(),
+        Ok((run_id, stats)) => {
+            record_gc_audit(
+                &state,
+                &headers,
+                &extensions,
+                crate::audit_log::AuditOperation::AdminGcQuarantine,
+                &subject,
+                run_id,
+            );
+            Json(AdminGcResponse {
+                run_id,
+                stats: stats.into(),
+            })
+            .into_response()
+        }
         Err(err) => gc_admin_error_to_response(err),
     }
 }
@@ -246,6 +293,7 @@ pub async fn admin_gc_quarantine(
 pub async fn admin_gc_delete(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Json(req): Json<AdminGcDeleteRequest>,
 ) -> Response {
     let subject = match admin_basic_subject(&state.config, &headers) {
@@ -262,11 +310,21 @@ pub async fn admin_gc_delete(
         .delete(policy, req.quarantine_delay_secs, overrides(req.budgets))
         .await
     {
-        Ok((run_id, stats)) => Json(AdminGcResponse {
-            run_id,
-            stats: stats.into(),
-        })
-        .into_response(),
+        Ok((run_id, stats)) => {
+            record_gc_audit(
+                &state,
+                &headers,
+                &extensions,
+                crate::audit_log::AuditOperation::AdminGcDelete,
+                &subject,
+                run_id,
+            );
+            Json(AdminGcResponse {
+                run_id,
+                stats: stats.into(),
+            })
+            .into_response()
+        }
         Err(err) => gc_admin_error_to_response(err),
     }
 }

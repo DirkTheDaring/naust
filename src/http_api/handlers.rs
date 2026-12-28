@@ -84,10 +84,24 @@ pub(crate) fn query_bool(map: &HashMap<String, String>, key: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct AuditRequestContext {
+    pub actor: String,
+    pub source_ip: Option<String>,
+    pub via_proxy: Option<String>,
+}
+
+pub(crate) fn extract_peer_ip(extensions: &axum::http::Extensions) -> Option<std::net::IpAddr> {
+    extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip())
+}
+
 pub async fn v2_dispatch(
     State(state): State<AppState>,
     method: Method,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Query(query): Query<HashMap<String, String>>,
     Path(rest): Path<String>,
     body: Body,
@@ -98,8 +112,22 @@ pub async fn v2_dispatch(
     let full_path = format!("/v2/{rest}");
     let route = OciRoute::parse(&full_path);
     let route_repo = route.repository().map(|r| r.as_str());
-    let (route_mode, proxy_ctx, matched_by_path_prefix) =
-        state.resolve_proxy_for_request(&headers, route_repo);
+    let (route_mode, proxy_ctx, matched_by_path_prefix, matched_upstream_id) =
+        state.resolve_proxy_for_request_with_id(&headers, route_repo);
+    let actor = extensions
+        .get::<crate::auth::AuthenticatedActor>()
+        .map(|a| a.0.clone())
+        .unwrap_or_else(|| "anonymous".to_string());
+    let source_ip = crate::audit_log::extract_source_ip(
+        &headers,
+        extract_peer_ip(&extensions),
+        state.config.audit_log.trust_proxy_headers,
+    );
+    let audit_ctx = AuditRequestContext {
+        actor,
+        source_ip,
+        via_proxy: matched_upstream_id,
+    };
 
     // Harbor-style path_prefix proxy namespaces are strictly read-only (ProxyOnly).
     if matched_by_path_prefix && method != Method::GET && method != Method::HEAD {
@@ -165,7 +193,7 @@ pub async fn v2_dispatch(
             if method != Method::DELETE {
                 return errors::method_not_allowed("DELETE");
             }
-            crate::http_api::tags::tag_delete(state, method, repo.as_str(), &tag).await
+            crate::http_api::tags::tag_delete(state, method, repo.as_str(), &tag, &audit_ctx).await
         }
         crate::http_api::routing::OciRoute::Referrers { repo, digest } => {
             if method != Method::GET && method != Method::HEAD {
@@ -184,7 +212,8 @@ pub async fn v2_dispatch(
         }
         crate::http_api::routing::OciRoute::Manifest { repo, reference } => {
             if method == Method::PUT {
-                return manifest_put(state, &headers, repo.as_str(), &reference, body).await;
+                return manifest_put(state, &headers, repo.as_str(), &reference, body, &audit_ctx)
+                    .await;
             }
             if method != Method::GET && method != Method::HEAD && method != Method::DELETE {
                 return errors::method_not_allowed("GET, HEAD, PUT, DELETE");
@@ -198,6 +227,7 @@ pub async fn v2_dispatch(
                 route_mode,
                 proxy_ctx.clone(),
                 request_host,
+                &audit_ctx,
             )
             .await
         }

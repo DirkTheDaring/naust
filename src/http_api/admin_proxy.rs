@@ -169,9 +169,28 @@ pub async fn list_upstreams(
     resp
 }
 
+fn record_proxy_audit(
+    state: &AppState,
+    headers: &HeaderMap,
+    extensions: &axum::http::Extensions,
+    op: crate::audit_log::AuditOperation,
+    actor: &str,
+    detail: Option<String>,
+) {
+    let mut ev = crate::audit_log::AuditEventInput::new(op, actor.to_string());
+    ev.detail = detail;
+    ev.source_ip = crate::audit_log::extract_source_ip(
+        headers,
+        crate::http_api::handlers::extract_peer_ip(extensions),
+        state.config.audit_log.trust_proxy_headers,
+    );
+    state.record_audit(ev);
+}
+
 pub async fn create_upstream(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Json(input): Json<CreateUpstreamInput>,
 ) -> Response {
     let (actor, svc) = match require_managed_proxy(&state, &headers) {
@@ -179,11 +198,21 @@ pub async fn create_upstream(
         Err(r) => return r,
     };
     match svc.create_upstream(&actor, input, if_match_header(&headers)) {
-        Ok((rev, upstream)) => json_response(
-            StatusCode::CREATED,
-            Some(rev),
-            serde_json::json!({ "revision": rev, "upstream": upstream }),
-        ),
+        Ok((rev, upstream)) => {
+            record_proxy_audit(
+                &state,
+                &headers,
+                &extensions,
+                crate::audit_log::AuditOperation::AdminProxyCreate,
+                &actor,
+                Some(format!("upstream:{}", upstream.id)),
+            );
+            json_response(
+                StatusCode::CREATED,
+                Some(rev),
+                serde_json::json!({ "revision": rev, "upstream": upstream }),
+            )
+        }
         Err(err) => map_proxy_error(err),
     }
 }
@@ -191,6 +220,7 @@ pub async fn create_upstream(
 pub async fn update_upstream(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Path(id): Path<String>,
     Json(input): Json<UpdateUpstreamInput>,
 ) -> Response {
@@ -199,11 +229,21 @@ pub async fn update_upstream(
         Err(r) => return r,
     };
     match svc.update_upstream(&actor, &id, input, if_match_header(&headers)) {
-        Ok((rev, upstream)) => json_response(
-            StatusCode::OK,
-            Some(rev),
-            serde_json::json!({ "revision": rev, "upstream": upstream }),
-        ),
+        Ok((rev, upstream)) => {
+            record_proxy_audit(
+                &state,
+                &headers,
+                &extensions,
+                crate::audit_log::AuditOperation::AdminProxyUpdate,
+                &actor,
+                Some(format!("upstream:{}", upstream.id)),
+            );
+            json_response(
+                StatusCode::OK,
+                Some(rev),
+                serde_json::json!({ "revision": rev, "upstream": upstream }),
+            )
+        }
         Err(err) => map_proxy_error(err),
     }
 }
@@ -211,6 +251,7 @@ pub async fn update_upstream(
 pub async fn delete_upstream(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Path(id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
@@ -224,6 +265,14 @@ pub async fn delete_upstream(
         .await
     {
         Ok(rev) => {
+            record_proxy_audit(
+                &state,
+                &headers,
+                &extensions,
+                crate::audit_log::AuditOperation::AdminProxyDelete,
+                &actor,
+                Some(format!("upstream:{id} purge_cache={purge_cache}")),
+            );
             let mut h = registry_headers();
             h.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
             if let Ok(etag) = http::HeaderValue::from_str(&format!("\"{rev}\"")) {
@@ -271,6 +320,7 @@ pub async fn list_repo_rules(
 pub async fn replace_repo_rules(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Json(input): Json<ReplaceRepoRulesInput>,
 ) -> Response {
     let (actor, svc) = match require_managed_proxy(&state, &headers) {
@@ -278,11 +328,21 @@ pub async fn replace_repo_rules(
         Err(r) => return r,
     };
     match svc.replace_repo_rules(&actor, input, if_match_header(&headers)) {
-        Ok((rev, repos)) => json_response(
-            StatusCode::OK,
-            Some(rev),
-            serde_json::json!({ "revision": rev, "repos": repos }),
-        ),
+        Ok((rev, repos)) => {
+            record_proxy_audit(
+                &state,
+                &headers,
+                &extensions,
+                crate::audit_log::AuditOperation::AdminProxyReposUpdate,
+                &actor,
+                Some(format!("rules={}", repos.len())),
+            );
+            json_response(
+                StatusCode::OK,
+                Some(rev),
+                serde_json::json!({ "revision": rev, "repos": repos }),
+            )
+        }
         Err(err) => map_proxy_error(err),
     }
 }
@@ -290,6 +350,7 @@ pub async fn replace_repo_rules(
 pub async fn purge_upstream(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Path(id): Path<String>,
 ) -> Response {
     let (actor, svc) = match require_managed_proxy(&state, &headers) {
@@ -297,7 +358,20 @@ pub async fn purge_upstream(
         Err(r) => return r,
     };
     match svc.purge_upstream(&actor, &id).await {
-        Ok(res) => json_response(StatusCode::OK, None, serde_json::json!(res)),
+        Ok(res) => {
+            record_proxy_audit(
+                &state,
+                &headers,
+                &extensions,
+                crate::audit_log::AuditOperation::AdminProxyPurge,
+                &actor,
+                Some(format!(
+                    "upstream:{id} purged_entries={} reclaimed_bytes={}",
+                    res.purged_entries, res.reclaimed_bytes
+                )),
+            );
+            json_response(StatusCode::OK, None, serde_json::json!(res))
+        }
         Err(err) => map_proxy_error(err),
     }
 }

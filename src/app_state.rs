@@ -160,6 +160,8 @@ pub struct AppState {
     pub proxy_live: Arc<std::sync::RwLock<Arc<crate::proxy_admin::ProxyLiveState>>>,
     /// Managed pull-through proxy facade (atomic TOML store, enabled via admin_api.proxy_management_enabled).
     pub proxy_admin: Option<Arc<crate::proxy_admin::ManagedProxyService>>,
+    /// Persistent OCI & admin activity log (redb 5, enabled via audit_log.enabled).
+    pub audit_log: Option<Arc<crate::audit_log::AuditLogService>>,
     /// Token issuance facade (R4/KI-26): the /token handler delegates here.
     pub token_svc: Arc<crate::token_service::TokenService>,
     pub proxy: Option<Arc<proxy::Proxy>>,
@@ -218,12 +220,28 @@ impl AppState {
         headers: &HeaderMap,
         repo: Option<&str>,
     ) -> (crate::request_routing::V2RouteMode, Option<ProxyTarget>, bool) {
+        let (mode, target, by_prefix, _id) =
+            self.resolve_proxy_for_request_with_id(headers, repo);
+        (mode, target, by_prefix)
+    }
+
+    pub fn resolve_proxy_for_request_with_id(
+        &self,
+        headers: &HeaderMap,
+        repo: Option<&str>,
+    ) -> (
+        crate::request_routing::V2RouteMode,
+        Option<ProxyTarget>,
+        bool,
+        Option<String>,
+    ) {
         let live = self.proxy_snapshot();
-        if let Some((target, by_prefix)) = live.match_request(headers, repo) {
+        if let Some((target, by_prefix, id)) = live.match_request_with_id(headers, repo) {
             return (
                 crate::request_routing::V2RouteMode::ProxyOnly,
                 Some(target),
                 by_prefix,
+                Some(id),
             );
         }
 
@@ -233,14 +251,23 @@ impl AppState {
         } else {
             crate::request_routing::v2_route_mode_for_request(&self.config.proxy, headers)
         };
-        let target = match (self.proxy.as_ref(), self.proxy_cache.as_ref()) {
-            (Some(proxy), Some(cache)) if live.upstreams.is_empty() => Some(ProxyTarget {
-                proxy: proxy.clone(),
-                cache_storage: cache.clone(),
-            }),
-            _ => None,
+        let (target, id) = match (self.proxy.as_ref(), self.proxy_cache.as_ref()) {
+            (Some(proxy), Some(cache)) if live.upstreams.is_empty() => (
+                Some(ProxyTarget {
+                    proxy: proxy.clone(),
+                    cache_storage: cache.clone(),
+                }),
+                Some("default".to_string()),
+            ),
+            _ => (None, None),
         };
-        (mode, target, false)
+        (mode, target, false, id)
+    }
+
+    pub fn record_audit(&self, input: crate::audit_log::AuditEventInput) {
+        if let Some(ref svc) = self.audit_log {
+            svc.record(input);
+        }
     }
 
     pub fn proxy_context_for_request(&self, headers: &HeaderMap) -> Option<ProxyTarget> {

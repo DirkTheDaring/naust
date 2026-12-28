@@ -125,6 +125,14 @@ proxy_state_path = "./data/proxy.managed.toml"
 # username = "admin"
 # password = "change-me"
 
+[audit_log]
+enabled = true
+path = "./data/audit.redb"
+max_events = 100000
+retention_days = 90
+channel_capacity = 4096
+trust_proxy_headers = false
+
 [storage.fs]
 root = "./data"
 

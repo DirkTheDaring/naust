@@ -31,7 +31,7 @@ pub async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
         .as_ref()
         .map(|idx| idx.check_health().is_ok())
         .unwrap_or(true);
-    let body = render_metrics_full(
+    let mut body = render_metrics_full(
         &state.auth_metrics,
         state.active_non_upload_requests.load(Ordering::Relaxed),
         state.active_upload_requests.load(Ordering::Relaxed),
@@ -40,7 +40,29 @@ pub async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
         state.ref_index.is_some(),
         ref_index_healthy,
     );
+    if let Some(ref audit) = state.audit_log {
+        body.push_str(&render_audit_metrics(audit.metrics()));
+    }
     (StatusCode::OK, prometheus_headers(), body)
+}
+
+pub(crate) fn render_audit_metrics(metrics: &crate::audit_log::AuditMetrics) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    out.push_str("# HELP naust_audit_events_recorded_total Persistent audit events recorded by operation.\n");
+    out.push_str("# TYPE naust_audit_events_recorded_total counter\n");
+    for &op in crate::audit_log::AuditOperation::ALL {
+        let _ = writeln!(
+            out,
+            "naust_audit_events_recorded_total{{operation=\"{}\"}} {}",
+            op.as_str(),
+            metrics.recorded_count(op)
+        );
+    }
+    out.push_str("# HELP naust_audit_events_dropped_total Audit events dropped because the async buffer was full.\n");
+    out.push_str("# TYPE naust_audit_events_dropped_total counter\n");
+    let _ = writeln!(out, "naust_audit_events_dropped_total {}", metrics.dropped_total());
+    out
 }
 
 #[allow(dead_code)]

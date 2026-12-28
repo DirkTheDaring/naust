@@ -181,9 +181,30 @@ pub async fn list_users(
     with_optional_link(resp, link)
 }
 
+fn record_admin_audit(
+    state: &AppState,
+    headers: &HeaderMap,
+    extensions: &axum::http::Extensions,
+    op: crate::audit_log::AuditOperation,
+    actor: &str,
+    org: Option<String>,
+    detail: Option<String>,
+) {
+    let mut ev = crate::audit_log::AuditEventInput::new(op, actor.to_string());
+    ev.org = org;
+    ev.detail = detail;
+    ev.source_ip = crate::audit_log::extract_source_ip(
+        headers,
+        crate::http_api::handlers::extract_peer_ip(extensions),
+        state.config.audit_log.trust_proxy_headers,
+    );
+    state.record_audit(ev);
+}
+
 pub async fn create_user(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Json(input): Json<CreateUserInput>,
 ) -> Response {
     let (actor, svc) = match require_managed_admin(&state, &headers) {
@@ -191,11 +212,22 @@ pub async fn create_user(
         Err(r) => return r,
     };
     match svc.create_user(&actor, input, if_match_header(&headers)).await {
-        Ok((rev, user)) => json_response(
-            StatusCode::CREATED,
-            rev,
-            serde_json::json!({ "revision": rev, "user": user }),
-        ),
+        Ok((rev, user)) => {
+            record_admin_audit(
+                &state,
+                &headers,
+                &extensions,
+                crate::audit_log::AuditOperation::AdminUserCreate,
+                &actor,
+                None,
+                Some(format!("user:{}", user.name)),
+            );
+            json_response(
+                StatusCode::CREATED,
+                rev,
+                serde_json::json!({ "revision": rev, "user": user }),
+            )
+        }
         Err(err) => map_admin_error(err),
     }
 }
@@ -203,6 +235,7 @@ pub async fn create_user(
 pub async fn update_user(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Path(name): Path<String>,
     Json(input): Json<UpdateUserInput>,
 ) -> Response {
@@ -214,11 +247,22 @@ pub async fn update_user(
         .update_user(&actor, &name, input, if_match_header(&headers))
         .await
     {
-        Ok((rev, user)) => json_response(
-            StatusCode::OK,
-            rev,
-            serde_json::json!({ "revision": rev, "user": user }),
-        ),
+        Ok((rev, user)) => {
+            record_admin_audit(
+                &state,
+                &headers,
+                &extensions,
+                crate::audit_log::AuditOperation::AdminUserUpdate,
+                &actor,
+                None,
+                Some(format!("user:{}", user.name)),
+            );
+            json_response(
+                StatusCode::OK,
+                rev,
+                serde_json::json!({ "revision": rev, "user": user }),
+            )
+        }
         Err(err) => map_admin_error(err),
     }
 }
@@ -226,6 +270,7 @@ pub async fn update_user(
 pub async fn delete_user(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Path(name): Path<String>,
 ) -> Response {
     let (actor, svc) = match require_managed_admin(&state, &headers) {
@@ -234,6 +279,15 @@ pub async fn delete_user(
     };
     match svc.delete_user(&actor, &name, if_match_header(&headers)).await {
         Ok(rev) => {
+            record_admin_audit(
+                &state,
+                &headers,
+                &extensions,
+                crate::audit_log::AuditOperation::AdminUserDelete,
+                &actor,
+                None,
+                Some(format!("user:{name}")),
+            );
             let mut h = registry_headers();
             h.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
             if let Ok(etag) = http::HeaderValue::from_str(&format!("\"{rev}\"")) {
@@ -269,6 +323,7 @@ pub async fn list_groups(
 pub async fn create_group(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Json(input): Json<CreateGroupInput>,
 ) -> Response {
     let (actor, svc) = match require_managed_admin(&state, &headers) {
@@ -276,11 +331,22 @@ pub async fn create_group(
         Err(r) => return r,
     };
     match svc.create_group(&actor, input, if_match_header(&headers)).await {
-        Ok((rev, group)) => json_response(
-            StatusCode::CREATED,
-            rev,
-            serde_json::json!({ "revision": rev, "group": group }),
-        ),
+        Ok((rev, group)) => {
+            record_admin_audit(
+                &state,
+                &headers,
+                &extensions,
+                crate::audit_log::AuditOperation::AdminGroupCreate,
+                &actor,
+                None,
+                Some(format!("group:{}", group.name)),
+            );
+            json_response(
+                StatusCode::CREATED,
+                rev,
+                serde_json::json!({ "revision": rev, "group": group }),
+            )
+        }
         Err(err) => map_admin_error(err),
     }
 }
@@ -288,6 +354,7 @@ pub async fn create_group(
 pub async fn update_group(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Path(name): Path<String>,
     Json(input): Json<UpdateGroupInput>,
 ) -> Response {
@@ -299,11 +366,22 @@ pub async fn update_group(
         .update_group(&actor, &name, input, if_match_header(&headers))
         .await
     {
-        Ok((rev, group)) => json_response(
-            StatusCode::OK,
-            rev,
-            serde_json::json!({ "revision": rev, "group": group }),
-        ),
+        Ok((rev, group)) => {
+            record_admin_audit(
+                &state,
+                &headers,
+                &extensions,
+                crate::audit_log::AuditOperation::AdminGroupUpdate,
+                &actor,
+                None,
+                Some(format!("group:{}", group.name)),
+            );
+            json_response(
+                StatusCode::OK,
+                rev,
+                serde_json::json!({ "revision": rev, "group": group }),
+            )
+        }
         Err(err) => map_admin_error(err),
     }
 }
@@ -311,6 +389,7 @@ pub async fn update_group(
 pub async fn delete_group(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Path(name): Path<String>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
@@ -324,6 +403,15 @@ pub async fn delete_group(
         .await
     {
         Ok(rev) => {
+            record_admin_audit(
+                &state,
+                &headers,
+                &extensions,
+                crate::audit_log::AuditOperation::AdminGroupDelete,
+                &actor,
+                None,
+                Some(format!("group:{name}")),
+            );
             let mut h = registry_headers();
             h.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
             if let Ok(etag) = http::HeaderValue::from_str(&format!("\"{rev}\"")) {
@@ -359,6 +447,7 @@ pub async fn list_robots(
 pub async fn create_robot(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Json(input): Json<CreateRobotInput>,
 ) -> Response {
     let (actor, svc) = match require_managed_admin(&state, &headers) {
@@ -366,11 +455,22 @@ pub async fn create_robot(
         Err(r) => return r,
     };
     match svc.create_robot(&actor, input, if_match_header(&headers)).await {
-        Ok((rev, robot)) => json_response(
-            StatusCode::CREATED,
-            rev,
-            serde_json::json!({ "revision": rev, "robot": robot }),
-        ),
+        Ok((rev, robot)) => {
+            record_admin_audit(
+                &state,
+                &headers,
+                &extensions,
+                crate::audit_log::AuditOperation::AdminRobotCreate,
+                &actor,
+                None,
+                Some(format!("robot:{}", robot.name)),
+            );
+            json_response(
+                StatusCode::CREATED,
+                rev,
+                serde_json::json!({ "revision": rev, "robot": robot }),
+            )
+        }
         Err(err) => map_admin_error(err),
     }
 }
@@ -378,6 +478,7 @@ pub async fn create_robot(
 pub async fn update_robot(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Path(name): Path<String>,
     Json(input): Json<UpdateRobotInput>,
 ) -> Response {
@@ -385,15 +486,36 @@ pub async fn update_robot(
         Ok(v) => v,
         Err(r) => return r,
     };
+    let is_rotate = input.rotate_secret.unwrap_or(false);
     match svc
         .update_robot(&actor, &name, input, if_match_header(&headers))
         .await
     {
-        Ok((rev, robot)) => json_response(
-            StatusCode::OK,
-            rev,
-            serde_json::json!({ "revision": rev, "robot": robot }),
-        ),
+        Ok((rev, robot)) => {
+            let op = if is_rotate {
+                crate::audit_log::AuditOperation::AdminRobotRotate
+            } else {
+                crate::audit_log::AuditOperation::AdminRobotUpdate
+            };
+            let robot_name = robot
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or(name.as_str());
+            record_admin_audit(
+                &state,
+                &headers,
+                &extensions,
+                op,
+                &actor,
+                None,
+                Some(format!("robot:{robot_name}")),
+            );
+            json_response(
+                StatusCode::OK,
+                rev,
+                serde_json::json!({ "revision": rev, "robot": robot }),
+            )
+        }
         Err(err) => map_admin_error(err),
     }
 }
@@ -401,6 +523,7 @@ pub async fn update_robot(
 pub async fn delete_robot(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Path(name): Path<String>,
 ) -> Response {
     let (actor, svc) = match require_managed_admin(&state, &headers) {
@@ -409,6 +532,15 @@ pub async fn delete_robot(
     };
     match svc.delete_robot(&actor, &name, if_match_header(&headers)).await {
         Ok(rev) => {
+            record_admin_audit(
+                &state,
+                &headers,
+                &extensions,
+                crate::audit_log::AuditOperation::AdminRobotDelete,
+                &actor,
+                None,
+                Some(format!("robot:{name}")),
+            );
             let mut h = registry_headers();
             h.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
             if let Ok(etag) = http::HeaderValue::from_str(&format!("\"{rev}\"")) {
@@ -450,6 +582,7 @@ pub async fn inspect_access(
 pub async fn set_visibility(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Json(input): Json<SetVisibilityInput>,
 ) -> Response {
     let (actor, svc) = match require_managed_admin(&state, &headers) {
@@ -460,16 +593,34 @@ pub async fn set_visibility(
         .set_visibility(&actor, input, if_match_header(&headers))
         .await
     {
-        Ok((rev, prefix, public_pull, source)) => json_response(
-            StatusCode::OK,
-            rev,
-            serde_json::json!({
-                "revision": rev,
-                "prefix": prefix,
-                "public_pull": public_pull,
-                "visibility_source": source.as_str(),
-            }),
-        ),
+        Ok((rev, prefix, public_pull, source)) => {
+            let vis_org = prefix
+                .trim()
+                .trim_matches('/')
+                .split('/')
+                .next()
+                .filter(|s| !s.is_empty() && *s != "*")
+                .map(|s| s.to_string());
+            record_admin_audit(
+                &state,
+                &headers,
+                &extensions,
+                crate::audit_log::AuditOperation::AdminVisibilityUpdate,
+                &actor,
+                vis_org,
+                Some(format!("prefix={prefix} public_pull={public_pull}")),
+            );
+            json_response(
+                StatusCode::OK,
+                rev,
+                serde_json::json!({
+                    "revision": rev,
+                    "prefix": prefix,
+                    "public_pull": public_pull,
+                    "visibility_source": source.as_str(),
+                }),
+            )
+        }
         Err(err) => map_admin_error(err),
     }
 }

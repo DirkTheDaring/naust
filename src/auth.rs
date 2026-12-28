@@ -466,9 +466,13 @@ pub(crate) fn authorize_admin_actor(
     Err(resp)
 }
 
+/// Normalized actor identity attached to `/v2/*` request extensions by `require_auth_middleware`.
+#[derive(Clone, Debug)]
+pub struct AuthenticatedActor(pub String);
+
 pub async fn require_auth_middleware(
     State(state): State<AppState>,
-    request: Request<Body>,
+    mut request: Request<Body>,
     next: Next,
 ) -> Response {
     let path = request.uri().path().to_string();
@@ -542,6 +546,27 @@ pub async fn require_auth_middleware(
         && !pull_needs_auth
         && bearer_token_from_headers(request.headers()).is_none()
     {
+        let actor = if auth.auth_strategy != crate::config::AuthStrategy::Token
+            && let Some(Authorization(basic)) =
+                request.headers().typed_get::<Authorization<Basic>>()
+            && naust_auth::policy::verify_any_basic_credentials(
+                &auth,
+                basic.username(),
+                basic.password(),
+            )
+        {
+            let uname = basic.username();
+            if uname.starts_with("user:") || uname.starts_with("robot:") {
+                uname.to_string()
+            } else {
+                format!("user:{uname}")
+            }
+        } else {
+            "anonymous".to_string()
+        };
+        request
+            .extensions_mut()
+            .insert(AuthenticatedActor(actor));
         return next.run(request).await;
     }
 
@@ -570,6 +595,11 @@ pub async fn require_auth_middleware(
                     return errors::denied("push or delete not allowed for this repository")
                         .into_response();
                 }
+                let actor = claims
+                    .sub
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "anonymous".to_string());
+                request.extensions_mut().insert(AuthenticatedActor(actor));
                 return next.run(request).await;
             }
             Ok(_) | Err(_) => {
@@ -594,6 +624,13 @@ pub async fn require_auth_middleware(
             canonical_repo,
             action_str,
         ) {
+            let uname = basic.username();
+            let actor = if uname.starts_with("user:") || uname.starts_with("robot:") {
+                uname.to_string()
+            } else {
+                format!("user:{uname}")
+            };
+            request.extensions_mut().insert(AuthenticatedActor(actor));
             return next.run(request).await;
         }
     }

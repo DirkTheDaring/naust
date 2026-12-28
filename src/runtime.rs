@@ -165,6 +165,7 @@ pub(crate) struct ServerRuntime {
     app_state: AppState,
     ref_index: Option<Arc<dyn RefIndexPort>>,
     mutation_authority: Arc<tokio::sync::Mutex<Option<RuntimeMutationAuthority>>>,
+    audit_log_writer: Arc<tokio::sync::Mutex<Option<crate::audit_log::AuditLogWriter>>>,
 }
 
 impl std::fmt::Debug for ServerRuntime {
@@ -179,6 +180,11 @@ impl ServerRuntime {
     /// Returns a reference to the fully assembled `AppState`.
     pub(crate) fn app_state(&self) -> &AppState {
         &self.app_state
+    }
+
+    /// Takes the background audit log writer (if enabled) so the supervisor can manage it.
+    pub(crate) async fn take_audit_log_writer(&self) -> Option<crate::audit_log::AuditLogWriter> {
+        self.audit_log_writer.lock().await.take()
     }
 
     /// Synchronously flushes durable reference index state during shutdown Step 6.
@@ -709,6 +715,18 @@ where
     };
 
     let oidc_jwks = Arc::new(crate::oidc::OidcJwksCache::new());
+    let (audit_log, audit_log_writer) = if config.audit_log.enabled {
+        let (svc, writer) = crate::audit_log::AuditLogService::open(&config.audit_log)
+            .map_err(|msg| {
+                crate::storage::StorageError::backend(format!(
+                    "audit log initialization failed: {msg}"
+                ))
+            })?;
+        (Some(svc), Some(writer))
+    } else {
+        (None, None)
+    };
+
     let state = AppState {
         transfer_policy: Arc::new(crate::http_api::policy::HttpTransferPolicy::from(
             config.as_ref(),
@@ -718,6 +736,7 @@ where
         auth_admin,
         proxy_live,
         proxy_admin,
+        audit_log,
         token_svc: Arc::new(crate::token_service::TokenService::new_live(
             auth_live,
             oidc_jwks,
@@ -757,6 +776,7 @@ where
         app_state: state,
         ref_index,
         mutation_authority: mutation_authority_arc,
+        audit_log_writer: Arc::new(tokio::sync::Mutex::new(audit_log_writer)),
     };
 
     injector.record_event("app_state_constructed").await;
@@ -834,6 +854,17 @@ pub(crate) fn build_test_app_state(
     } else {
         None
     };
+    let audit_log = if cfg.audit_log.enabled {
+        let (svc, writer) = crate::audit_log::AuditLogService::open(&cfg.audit_log)
+            .expect("audit log store in test");
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let token = tokio_util::sync::CancellationToken::new();
+            handle.spawn(writer.run(token));
+        }
+        Some(svc)
+    } else {
+        None
+    };
     let oidc_jwks = Arc::new(crate::oidc::OidcJwksCache::new());
     AppState {
         transfer_policy: Arc::new(crate::http_api::policy::HttpTransferPolicy::from(
@@ -844,6 +875,7 @@ pub(crate) fn build_test_app_state(
         auth_admin,
         proxy_live,
         proxy_admin,
+        audit_log,
         token_svc: Arc::new(crate::token_service::TokenService::new_live(
             auth_live,
             oidc_jwks,

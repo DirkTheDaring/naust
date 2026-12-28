@@ -290,6 +290,30 @@ pub struct Config {
     pub config_paths: Vec<PathBuf>,
 
     pub proxy: ProxyConfig,
+    pub audit_log: AuditLogConfig,
+}
+
+#[derive(Clone, Debug)]
+pub struct AuditLogConfig {
+    pub enabled: bool,
+    pub path: PathBuf,
+    pub max_events: u64,
+    pub retention_days: u64,
+    pub channel_capacity: usize,
+    pub trust_proxy_headers: bool,
+}
+
+impl Default for AuditLogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: PathBuf::from("./data/audit.redb"),
+            max_events: 100_000,
+            retention_days: 90,
+            channel_capacity: 4096,
+            trust_proxy_headers: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2105,6 +2129,75 @@ impl Config {
         .or(file_cfg.server.tls.reload_poll_secs)
         .unwrap_or(300);
 
+        let audit_log_enabled =
+            env_bool_opt(&["REGISTRY__AUDIT_LOG__ENABLED", "AUDIT_LOG_ENABLED"])?
+                .or(file_cfg.audit_log.enabled)
+                .unwrap_or(false);
+        let audit_log_path = env_str_opt(&["REGISTRY__AUDIT_LOG__PATH", "AUDIT_LOG_PATH"])
+            .or_else(|| file_cfg.audit_log.path.clone())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| fs_root.join("audit.redb"));
+        let audit_log_max_events =
+            env_u64_opt(&["REGISTRY__AUDIT_LOG__MAX_EVENTS", "AUDIT_LOG_MAX_EVENTS"])?
+                .or(file_cfg.audit_log.max_events)
+                .unwrap_or(100_000);
+        let audit_log_retention_days = env_u64_opt(&[
+            "REGISTRY__AUDIT_LOG__RETENTION_DAYS",
+            "AUDIT_LOG_RETENTION_DAYS",
+        ])?
+        .or(file_cfg.audit_log.retention_days)
+        .unwrap_or(90);
+        let audit_log_channel_capacity = env_usize_opt(&[
+            "REGISTRY__AUDIT_LOG__CHANNEL_CAPACITY",
+            "AUDIT_LOG_CHANNEL_CAPACITY",
+        ])?
+        .or(file_cfg.audit_log.channel_capacity)
+        .unwrap_or(4096);
+        let audit_log_trust_proxy_headers = env_bool_opt(&[
+            "REGISTRY__AUDIT_LOG__TRUST_PROXY_HEADERS",
+            "AUDIT_LOG_TRUST_PROXY_HEADERS",
+        ])?
+        .or(file_cfg.audit_log.trust_proxy_headers)
+        .unwrap_or(false);
+
+        if audit_log_enabled {
+            if audit_log_path.as_os_str().is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    field: "audit_log.path",
+                    message: "must not be empty when audit_log.enabled = true".into(),
+                });
+            }
+            if audit_log_max_events == 0 {
+                return Err(ConfigError::InvalidValue {
+                    field: "audit_log.max_events",
+                    message: "must be >= 1".into(),
+                });
+            }
+            if audit_log_retention_days == 0 {
+                return Err(ConfigError::InvalidValue {
+                    field: "audit_log.retention_days",
+                    message: "must be >= 1".into(),
+                });
+            }
+            if audit_log_channel_capacity == 0 {
+                return Err(ConfigError::InvalidValue {
+                    field: "audit_log.channel_capacity",
+                    message: "must be >= 1".into(),
+                });
+            }
+        }
+
+        let audit_log = AuditLogConfig {
+            enabled: audit_log_enabled,
+            path: audit_log_path,
+            max_events: audit_log_max_events,
+            retention_days: audit_log_retention_days,
+            channel_capacity: audit_log_channel_capacity,
+            trust_proxy_headers: audit_log_trust_proxy_headers,
+        };
+
         Ok(Self {
             listen_addr,
             tls_cert_path,
@@ -2230,6 +2323,7 @@ impl Config {
             config_paths: config_paths_owned,
 
             proxy,
+            audit_log,
         })
     }
 
