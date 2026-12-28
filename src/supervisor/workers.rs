@@ -408,6 +408,7 @@ pub async fn spawn_upload_reaper(
     supervisor: &TaskSupervisor,
     blob_service: Arc<crate::application::BlobMutationService>,
     config: Arc<Config>,
+    metrics: Arc<crate::app_state::AuthMetrics>,
 ) {
     if !config.upload_gc_enabled {
         return;
@@ -425,12 +426,14 @@ pub async fn spawn_upload_reaper(
             None,
             move || {
                 let svc = blob_service.clone();
+                let m = metrics.clone();
                 async move {
                     match svc
                         .reap_expired_uploads(max_age_secs, receipt_ttl_secs)
                         .await
                     {
                         Ok(count) => {
+                            m.add_uploads_reaped(count as u64);
                             if count > 0 {
                                 tracing::info!(
                                     reaped = count,
@@ -486,6 +489,7 @@ pub async fn spawn_blob_gc_scheduler(
     supervisor: &TaskSupervisor,
     gc_service: Option<Arc<GcService>>,
     config: Arc<Config>,
+    metrics: Arc<crate::app_state::AuthMetrics>,
 ) {
     if !config.blob_gc_schedule_enabled {
         return;
@@ -506,6 +510,7 @@ pub async fn spawn_blob_gc_scheduler(
             Some(tokio::time::MissedTickBehavior::Skip),
             move || {
                 let s = service.clone();
+                let m = metrics.clone();
                 async move {
                     tracing::info!(
                         event = "blob_gc",
@@ -515,6 +520,12 @@ pub async fn spawn_blob_gc_scheduler(
 
                     match s.scheduled_cleanup_once().await {
                         Ok(stats) => {
+                            let deleted_blobs = stats
+                                .delete
+                                .as_ref()
+                                .map(|s| s.deleted_blobs)
+                                .unwrap_or(0);
+                            m.record_gc_run(stats.quarantine.quarantined_blobs, deleted_blobs);
                             tracing::info!(
                                 event = "blob_gc",
                                 action = "scheduled_cleanup",
@@ -522,8 +533,7 @@ pub async fn spawn_blob_gc_scheduler(
                                 quarantined_bytes = stats.quarantine.quarantined_bytes,
                                 restored_blobs = stats.quarantine.restored_blobs,
                                 restored_bytes = stats.quarantine.restored_bytes,
-                                deleted_blobs =
-                                    stats.delete.as_ref().map(|s| s.deleted_blobs).unwrap_or(0),
+                                deleted_blobs,
                                 deleted_bytes =
                                     stats.delete.as_ref().map(|s| s.deleted_bytes).unwrap_or(0),
                                 "scheduled blob gc cleanup finished"
@@ -546,7 +556,10 @@ pub async fn spawn_blob_gc_scheduler(
                             );
                             Ok(())
                         }
-                        Err(err) => Err(format!("scheduled blob gc cleanup failed: {err}")),
+                        Err(err) => {
+                            m.inc_gc_errors();
+                            Err(format!("scheduled blob gc cleanup failed: {err}"))
+                        }
                     }
                 }
             },
@@ -564,11 +577,21 @@ pub fn reload_auth_from_config_paths(state: &AppState) -> Result<(), String> {
         Config::from_env()
     } else {
         Config::from_env_with_files(&state.config.config_paths)
-    };
+    }
+    .and_then(|cfg| {
+        cfg.ensure_server_token_key()?;
+        Ok(cfg)
+    });
 
     match reloaded {
         Ok(cfg) => {
-            let new_auth = Arc::new(naust_auth::AuthConfig::from(&cfg));
+            let mut next_auth = naust_auth::AuthConfig::from(&cfg);
+            // In dev mode with an ephemeral signing key, preserve the live signing
+            // keys across SIGHUP so active bearer tokens are not invalidated.
+            if cfg.token_signing_key_ephemeral && cfg.allow_ephemeral_token_signing_key {
+                next_auth.token_signing_keys = state.auth_snapshot().token_signing_keys.clone();
+            }
+            let new_auth = Arc::new(next_auth);
             let users_count = new_auth.users.accounts.len();
             let robots_count = new_auth.robots.accounts.len();
             let oidc_issuers = new_auth.oidc.issuers.len();

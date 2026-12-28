@@ -34,7 +34,7 @@ naust (server + CLI)     -> naust-core, naust-auth,   (Axum HTTP, reqwest proxy,
 
 | ADR | Aspect / Decision | Status |
 |---|---|---|
-| **[023](adr-023-crate-graph-and-domain-ports.md)** | **Start here:** Unified Cargo workspace (`crates/naust-*`), crate graph (`naust-types`), `RefIndexPort` (`sled` isolation), `ManifestRefLookup`, removal of `clap` from `naust-core`, and server module splits | **Active** |
+| **[023](adr-023-crate-graph-and-domain-ports.md)** | **Start here:** Unified Cargo workspace (`crates/naust-*`), crate graph (`naust-types`), `RefIndexPort`, `ManifestRefLookup`, removal of `clap` from `naust-core`, and server module splits | **Active** |
 | [010](adr-010-naust-core-crate-boundary.md) | `naust-core` crate boundary, `UpstreamFetcher` proxy seam, core-owned policy types, boundary allowlist gate | Active *(§2.1, §2.5 amended by [023](adr-023-crate-graph-and-domain-ports.md))* |
 | [019](adr-019-naust-auth-crate-boundary.md) | `naust-auth` crate boundary: pure Argon2id credentials, HMAC tokens, RBAC, and `AuthConfig` | Active *(§2.1 amended by [023](adr-023-crate-graph-and-domain-ports.md))* |
 
@@ -54,6 +54,7 @@ naust (server + CLI)     -> naust-core, naust-auth,   (Axum HTTP, reqwest proxy,
 |---|---|---|
 | [003](adr-003-storage-capability-ports.md) | Segregated storage capability ports (`BlobCasReader`, `ManifestStore`, `TagStore`, `GcServiceStoragePort`, etc.) | Active |
 | [009](adr-009-structured-storage-error-taxonomy.md) | Structured `StorageErrorKind` taxonomy eliminating string-matching error control flow | Active |
+| **[025](adr-025-redb-oidc-and-live-auth-reload.md)** | **`redb 5` embedded durability** (retiring `sled`), stateless asymmetric-only **OIDC/JWKS federation**, fail-closed Unix **`SIGHUP` live auth reload**, `/readyz`, and GC/reaper Prometheus metrics | **Active** |
 
 ## 4. Security & Trust Boundaries
 

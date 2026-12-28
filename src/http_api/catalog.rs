@@ -105,7 +105,8 @@ fn visible_repositories(
         }
         crate::auth::CatalogAccess::Full => Ok(repos),
         crate::auth::CatalogAccess::PublicOnly => {
-            repos.retain(|name| !state.config.is_repo_private(name));
+            let auth = state.auth_snapshot();
+            repos.retain(|name| !auth.is_repo_private(name));
             Ok(repos)
         }
     }
@@ -334,7 +335,7 @@ pub async fn meta_repo(
         crate::auth::CatalogAccess::Denied => {
             return crate::auth::unauthorized_catalog_challenge(&state).into_response();
         }
-        crate::auth::CatalogAccess::PublicOnly if state.config.is_repo_private(&name) => {
+        crate::auth::CatalogAccess::PublicOnly if state.auth_snapshot().is_repo_private(&name) => {
             return errors::name_unknown().into_response();
         }
         crate::auth::CatalogAccess::Full | crate::auth::CatalogAccess::PublicOnly => {}

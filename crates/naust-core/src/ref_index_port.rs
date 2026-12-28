@@ -2,7 +2,7 @@
 //!
 //! Decouples domain engines (`upload_coordinator`, `manifest_lifecycle`,
 //! `repository_membership_ledger`, `blob_gc`, `gc_service`) and application
-//! services from the concrete `sled`-backed [`crate::blob_ref_index::BlobRefIndex`].
+//! services from the concrete `redb`-backed [`crate::blob_ref_index::BlobRefIndex`].
 //!
 //! All async methods accept `&dyn BlobRefIndexStoragePort` so `RefIndexPort`
 //! is dyn-compatible (`Arc<dyn RefIndexPort>`).

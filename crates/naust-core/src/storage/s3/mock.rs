@@ -641,10 +641,6 @@ impl S3Driver for MockS3Driver {
     }
 }
 
-fn make_test_stream(chunks: Vec<Bytes>) -> UploadByteStream {
-    Box::pin(futures_util::stream::iter(chunks.into_iter().map(Ok)))
-}
-
 pub fn compute_sha256_digest(bytes: &[u8]) -> Digest {
     let hash = sha2::Sha256::digest(bytes);
     Digest::parse(&format!("sha256:{}", hex::encode(hash))).unwrap()

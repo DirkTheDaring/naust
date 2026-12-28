@@ -1,7 +1,7 @@
 # Current architecture
 
 - **Role:** canonical description of what `naust` implements — components, responsibilities, boundaries, and important flows. Supersedes the archived living inventory (`../outdated/architecture/current-state.md`) and any archived note that disagrees.
-- **Updated:** 2026-12-28 — reflects the unified Cargo workspace (`crates/naust-*`), `naust-types`, `naust-auth`, `RefIndexPort`, `ManifestRefLookup`, and decomposed `src/supervisor/` + `src/config/` ([ADR-023](../adr/adr-023-crate-graph-and-domain-ports.md), [ADR-024](../adr/adr-024-security-and-trust-boundaries.md)).
+- **Updated:** 2026-12-28 — reflects the unified Cargo workspace (`crates/naust-*`), `naust-types`, `naust-auth` (with stateless OIDC/JWKS), `redb 5` local indexes, `SIGHUP` live auth reload, `/readyz` + expanded `/metrics`, and decomposed `src/supervisor/`, `src/config/`, and `src/proxy/` ([ADR-023](../adr/adr-023-crate-graph-and-domain-ports.md), [ADR-024](../adr/adr-024-security-and-trust-boundaries.md), [ADR-025](../adr/adr-025-redb-oidc-and-live-auth-reload.md)).
 - Related: **north-star strategy [`STRATEGY.md`](STRATEGY.md)** · decisions [`../adr/README.md`](../adr/README.md) · requirements [`../requirements.md`](../requirements.md) · remaining work [`../technical-debt.md`](../technical-debt.md) · data model [`data-model.md`](data-model.md) · operations [`../operations.md`](../operations.md).
 
 ## 1. What the process is
@@ -9,13 +9,13 @@
 **Unified Cargo workspace (ADR-010, ADR-019, ADR-023):** All internal crates live in one repository under `crates/` sharing `[workspace.dependencies]` and a single root `Cargo.lock`:
 - `crates/naust-types`: pure OCI value types (`CanonicalRepoName`, `Digest`, `RepositoryAccessPattern`).
 - `crates/naust-storage-core`, `crates/naust-storage-fs`, `crates/naust-storage-s3`: domain-free `ObjectStore` contract + Linux `openat2` FS and S3 adapters.
-- `crates/naust-auth`: pure authentication, Argon2id credentials, HMAC-SHA256 tokens, RBAC, and rate limiting (depends only on `naust-types`).
-- `crates/naust-core`: registry-object primitives — storage ports + FS/S3 backends, `RefIndexPort`, upload/manifest/membership/GC/eviction engines, consistency, transport-neutral application services, `policy` types, and `UpstreamFetcher`/`ManifestRefLookup` seams (zero HTTP/auth/CLI/config).
-- Root `naust` (binary + lib, edition 2024): Axum HTTP transport, `src/auth.rs`, `src/config/`, `src/supervisor/`, `src/tls_manager.rs` (with vendored `vendor/acmecert`), `src/proxy.rs`, `src/cli/`, and both composition roots. A boundary gate (`make core-boundary`) plus `rustc` enforce that `naust-core` never references server modules.
+- `crates/naust-auth`: pure authentication, Argon2id credentials, HMAC-SHA256 tokens, stateless asymmetric-only OIDC/JWKS verification, RBAC, and rate limiting (depends only on `naust-types`).
+- `crates/naust-core`: registry-object primitives — storage ports + FS/S3 backends, `RefIndexPort` (`redb 5`), upload/manifest/membership/GC/eviction engines, consistency, transport-neutral application services, `policy` types, and `UpstreamFetcher`/`ManifestRefLookup` seams (zero HTTP/auth/CLI/config).
+- Root `naust` (binary + lib, edition 2024): Axum HTTP transport, `src/auth.rs`, `src/oidc.rs`, `src/config/`, `src/supervisor/`, `src/tls_manager.rs` (with vendored `vendor/acmecert`), `src/proxy/`, `src/cli/`, and both composition roots. A boundary gate (`make core-boundary`) plus `rustc` enforce that `naust-core` never references server modules.
 
-One binary with clap subcommands. Inbound HTTP is hand-routed Axum (`/v2/{*rest}`, `/token`, `/_meta`, optional `/_admin/gc`); the `/v2` parser also handles tag delete via `/v2/<name>/tags/reference/<tag>` and `_oci/ext/discover` (`src/http_api/routing.rs`). No OpenAPI or protobuf in tree.
+One binary with clap subcommands. Inbound HTTP is hand-routed Axum (`/v2/{*rest}`, `/token`, `/_meta`, optional `/_admin/gc`, `/healthz`, `/readyz`, `/metrics`); the `/v2` parser also handles tag delete via `/v2/<name>/tags/reference/<tag>` and `_oci/ext/discover` (`src/http_api/routing.rs`). No OpenAPI or protobuf in tree.
 
-Persistence: `FsStorage` or `S3Storage` for content; a `RefIndexPort` (currently backed by `sled` `BlobRefIndex`); an optional pull-through proxy cache with its own storage root and index. Identity/RBAC is config-file only (Basic + HMAC-signed Bearer tokens, robots, users/groups).
+Persistence: `FsStorage` or `S3Storage` for content; a `RefIndexPort` backed by `redb 5` (`BlobRefIndex`); an optional pull-through proxy cache with its own storage root and `redb 5` cache index. Identity/RBAC supports static TOML credentials (Basic + HMAC-signed Bearer tokens, robots, users/groups) and federated OIDC/JWKS exchange, with fail-closed Unix `SIGHUP` live reload.
 
 ## 2. Components and dependencies
 
@@ -42,7 +42,7 @@ graph TD
         DOM["6 shared ObjectStore domains<br/>tags · manifests · referrers ·<br/>membership point ops · journal · repo timestamps"]
         CONT["Contained FS authorities<br/>storage-fs FsMetadataReader (openat2)<br/>(sibling crate)"]
     end
-    IDX[("sled BlobRefIndex<br/>7 trees, SCHEMA_VERSION=2")]
+    IDX[("redb 5 BlobRefIndex<br/>7 tables, SCHEMA_VERSION=2")]
     CC["ConsistencyCoordinator<br/>(one per composition root)"]
 
     HTTP --> SVC
@@ -110,7 +110,7 @@ sequenceDiagram
     participant H as HTTP handler
     participant B as BlobMutationService
     participant U as UploadCoordinator
-    participant I as BlobRefIndex (sled)
+    participant I as BlobRefIndex (redb 5)
     participant C as ConsistencyCoordinator
     participant S as Storage (ports)
     H->>B: finalize upload (digest)

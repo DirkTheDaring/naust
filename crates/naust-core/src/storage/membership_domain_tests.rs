@@ -569,7 +569,7 @@ impl InterposingStore {
     async fn maybe_interpose(&self, key: &ObjectKey) {
         if self
             .remaining
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| c.checked_sub(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |c| c.checked_sub(1))
             .is_err()
         {
             return;

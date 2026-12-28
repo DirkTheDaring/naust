@@ -26,11 +26,11 @@ graph LR
         READY["membership_ready.json"]
         CKPT["migration_checkpoint.json<br/>(phase, lease, continuation)"]
     end
-    subgraph Index["sled BlobRefIndex (SCHEMA_VERSION=2, states ready/building/dirty)"]
-        TREES["7 trees: meta · tag_to_root · root_counts ·<br/>repo_roots · rev_edges · pins · repo_memberships"]
+    subgraph Index["redb 5 BlobRefIndex (SCHEMA_VERSION=2, states ready/building/dirty)"]
+        TREES["7 tables: meta · tag_to_root · root_counts ·<br/>repo_roots · rev_edges · pins · repo_memberships"]
     end
     LOCKS["Deployment writer lease<br/>S3: meta/exclusive_writer.lock (ETag-guarded)<br/>FS: trait no-op — FsRootLock provides exclusion"]
-    PCACHE["Proxy cache (separate root/prefix<br/>+ own sled index)"]
+    PCACHE["Proxy cache (separate root/prefix<br/>+ own redb 5 index)"]
 
     MAN -->|references by digest| BLOB
     TAG -->|points at| MAN
@@ -60,8 +60,8 @@ graph LR
 | Upload sessions/receipts | `UploadAuthorities` (contained) | per-backend | session lock + `run_locked`; reaper enumerates via contained streams |
 | Quarantine | GC (`blob_gc`) | FS only (S3 = direct conditional delete) | reads fall back LIVE→QUARANTINED; restore barrier on failure |
 | `meta/` markers | `FsStorage` direct | per-backend | **ambient pathname** `atomic_write_file` (KI-22); reads contained |
-| Ref-index trees | `BlobRefIndex` | n/a (sled, local) | destructive rebuild serialized via shared gate; heal-before-pin ordering |
+| Ref-index tables | `BlobRefIndex` | n/a (redb 5, local) | ACID MVCC transactions; destructive rebuild serialized via shared gate; heal-before-pin ordering |
 | Writer lock / repo lease | mutation authority / `FsStorage` | per-backend | S3: ETag-guarded lease doc `meta/exclusive_writer.lock`; FS: storage-level lease is a no-op default (FsRootLock gives exclusion); repo-lease renew is a no-op (KI-12) |
 | Proxy cache | `Proxy` + proxy storage port | per-backend | separate root prevents cache/local mixing; eviction FS-only (KI-02) |
 
-Notes: the sled index is a **derived** structure — rebuildable from storage; correctness of deletion never rests on it alone (five-axis GC protection, [`README.md`](README.md) §5.2). Membership records, not CAS presence, are the tenancy boundary: a blob's existence in CAS grants no repository access.
+Notes: the `redb 5` index is a **derived** structure — rebuildable from storage; correctness of deletion never rests on it alone (five-axis GC protection, [`README.md`](README.md) §5.2). Membership records, not CAS presence, are the tenancy boundary: a blob's existence in CAS grants no repository access.

@@ -22,6 +22,11 @@ pub struct AuthMetrics {
     oidc_token_denied_total: AtomicU64,
     auth_config_reloads_total: AtomicU64,
     auth_config_reload_errors_total: AtomicU64,
+    gc_runs_total: AtomicU64,
+    gc_blobs_quarantined_total: AtomicU64,
+    gc_blobs_deleted_total: AtomicU64,
+    gc_errors_total: AtomicU64,
+    uploads_reaped_total: AtomicU64,
 }
 
 impl AuthMetrics {
@@ -51,6 +56,26 @@ impl AuthMetrics {
 
     pub fn auth_config_reload_errors_total(&self) -> u64 {
         self.auth_config_reload_errors_total.load(Ordering::Relaxed)
+    }
+
+    pub fn gc_runs_total(&self) -> u64 {
+        self.gc_runs_total.load(Ordering::Relaxed)
+    }
+
+    pub fn gc_blobs_quarantined_total(&self) -> u64 {
+        self.gc_blobs_quarantined_total.load(Ordering::Relaxed)
+    }
+
+    pub fn gc_blobs_deleted_total(&self) -> u64 {
+        self.gc_blobs_deleted_total.load(Ordering::Relaxed)
+    }
+
+    pub fn gc_errors_total(&self) -> u64 {
+        self.gc_errors_total.load(Ordering::Relaxed)
+    }
+
+    pub fn uploads_reaped_total(&self) -> u64 {
+        self.uploads_reaped_total.load(Ordering::Relaxed)
     }
 
     pub fn inc_token_issued(&self) -> u64 {
@@ -87,6 +112,29 @@ impl AuthMetrics {
         self.auth_config_reload_errors_total
             .fetch_add(1, Ordering::Relaxed)
             + 1
+    }
+
+    pub fn record_gc_run(&self, quarantined: u64, deleted: u64) {
+        self.gc_runs_total.fetch_add(1, Ordering::Relaxed);
+        if quarantined > 0 {
+            self.gc_blobs_quarantined_total
+                .fetch_add(quarantined, Ordering::Relaxed);
+        }
+        if deleted > 0 {
+            self.gc_blobs_deleted_total
+                .fetch_add(deleted, Ordering::Relaxed);
+        }
+    }
+
+    pub fn inc_gc_errors(&self) -> u64 {
+        self.gc_errors_total.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn add_uploads_reaped(&self, count: u64) {
+        if count > 0 {
+            self.uploads_reaped_total
+                .fetch_add(count, Ordering::Relaxed);
+        }
     }
 }
 

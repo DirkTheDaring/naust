@@ -108,9 +108,16 @@ pub async fn run_server_supervisor(
         &supervisor,
         state.blob_service.clone(),
         state.config.clone(),
+        state.auth_metrics.clone(),
     )
     .await;
-    spawn_blob_gc_scheduler(&supervisor, state.gc_service.clone(), state.config.clone()).await;
+    spawn_blob_gc_scheduler(
+        &supervisor,
+        state.gc_service.clone(),
+        state.config.clone(),
+        state.auth_metrics.clone(),
+    )
+    .await;
     spawn_proxy_gc(&supervisor, state.clone()).await;
     spawn_proxy_scrub(&supervisor, state.clone()).await;
     spawn_fd_diagnostics_logger(&supervisor, state.clone()).await;

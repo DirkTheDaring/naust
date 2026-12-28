@@ -97,6 +97,7 @@ pub fn build_router(state: AppState) -> Router {
 
     let probe = Router::new()
         .route("/healthz", get(crate::http_api::health::healthz))
+        .route("/readyz", get(crate::http_api::health::readyz))
         .route("/metrics", get(crate::http_api::health::metrics));
 
     Router::new()
