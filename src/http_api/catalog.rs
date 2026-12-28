@@ -664,6 +664,7 @@ pub async fn meta_whoami(
         "can_catalog": caller.can_catalog,
         "is_admin": caller.is_admin,
         "auth_management_enabled": state.auth_admin.is_some(),
+        "proxy_management_enabled": state.proxy_admin.is_some(),
         "scopes": scopes_json,
     });
 

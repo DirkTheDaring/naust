@@ -147,6 +147,35 @@ pub fn build_router(state: AppState) -> Router {
         Router::new()
     };
 
+    let admin_proxy = if state.proxy_admin.is_some() {
+        Router::new()
+            .route(
+                "/_admin/proxy/upstreams",
+                get(crate::http_api::admin_proxy::list_upstreams)
+                    .post(crate::http_api::admin_proxy::create_upstream),
+            )
+            .route(
+                "/_admin/proxy/upstreams/test",
+                post(crate::http_api::admin_proxy::test_upstream),
+            )
+            .route(
+                "/_admin/proxy/upstreams/{id}",
+                patch(crate::http_api::admin_proxy::update_upstream)
+                    .delete(crate::http_api::admin_proxy::delete_upstream),
+            )
+            .route(
+                "/_admin/proxy/upstreams/{id}/purge",
+                post(crate::http_api::admin_proxy::purge_upstream),
+            )
+            .route(
+                "/_admin/proxy/repos",
+                get(crate::http_api::admin_proxy::list_repo_rules)
+                    .put(crate::http_api::admin_proxy::replace_repo_rules),
+            )
+    } else {
+        Router::new()
+    };
+
     let probe = Router::new()
         .route("/healthz", get(crate::http_api::health::healthz))
         .route("/readyz", get(crate::http_api::health::readyz))
@@ -157,6 +186,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(token)
         .merge(admin)
         .merge(admin_rbac)
+        .merge(admin_proxy)
         .merge(meta)
         .merge(v2)
         .with_state(state.clone())

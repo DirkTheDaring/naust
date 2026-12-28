@@ -156,6 +156,10 @@ pub struct AppState {
     pub gc_admin: Arc<crate::gc_admin::GcAdminService>,
     /// Managed RBAC/auth facade (atomic TOML store, enabled via admin_api.auth_management_enabled).
     pub auth_admin: Option<Arc<crate::auth_admin::ManagedAuthService>>,
+    /// Live-reloadable multi-upstream proxy snapshot (managed via /_admin/proxy/* or seeded from config).
+    pub proxy_live: Arc<std::sync::RwLock<Arc<crate::proxy_admin::ProxyLiveState>>>,
+    /// Managed pull-through proxy facade (atomic TOML store, enabled via admin_api.proxy_management_enabled).
+    pub proxy_admin: Option<Arc<crate::proxy_admin::ManagedProxyService>>,
     /// Token issuance facade (R4/KI-26): the /token handler delegates here.
     pub token_svc: Arc<crate::token_service::TokenService>,
     pub proxy: Option<Arc<proxy::Proxy>>,
@@ -202,24 +206,45 @@ impl AppState {
         }
     }
 
-    pub fn proxy_context_for_request(&self, headers: &HeaderMap) -> Option<ProxyTarget> {
-        // Multi-upstream mode: choose the upstream by request host.
-        if !self.config.proxy.upstreams.is_empty() {
-            let idx = crate::request_routing::proxy_upstream_index_for_request(
-                &self.config.proxy,
-                headers,
-            )?;
-            return self.proxy_upstreams.get(idx).cloned();
+    pub fn proxy_snapshot(&self) -> Arc<crate::proxy_admin::ProxyLiveState> {
+        self.proxy_live
+            .read()
+            .map(|g| Arc::clone(&*g))
+            .unwrap_or_else(|_| Arc::new(crate::proxy_admin::ProxyLiveState::default()))
+    }
+
+    pub fn resolve_proxy_for_request(
+        &self,
+        headers: &HeaderMap,
+        repo: Option<&str>,
+    ) -> (crate::request_routing::V2RouteMode, Option<ProxyTarget>, bool) {
+        let live = self.proxy_snapshot();
+        if let Some((target, by_prefix)) = live.match_request(headers, repo) {
+            return (
+                crate::request_routing::V2RouteMode::ProxyOnly,
+                Some(target),
+                by_prefix,
+            );
         }
 
-        // Single-upstream mode.
-        match (self.proxy.as_ref(), self.proxy_cache.as_ref()) {
-            (Some(proxy), Some(cache)) => Some(ProxyTarget {
+        // Fallback: static single-upstream mode (when no multi-upstream live match).
+        let mode = if !live.upstreams.is_empty() {
+            crate::request_routing::V2RouteMode::Default
+        } else {
+            crate::request_routing::v2_route_mode_for_request(&self.config.proxy, headers)
+        };
+        let target = match (self.proxy.as_ref(), self.proxy_cache.as_ref()) {
+            (Some(proxy), Some(cache)) if live.upstreams.is_empty() => Some(ProxyTarget {
                 proxy: proxy.clone(),
                 cache_storage: cache.clone(),
             }),
             _ => None,
-        }
+        };
+        (mode, target, false)
+    }
+
+    pub fn proxy_context_for_request(&self, headers: &HeaderMap) -> Option<ProxyTarget> {
+        self.resolve_proxy_for_request(headers, None).1
     }
 
     pub fn current_stream_guard_params(&self) -> (Duration, u64) {

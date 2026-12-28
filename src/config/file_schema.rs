@@ -92,6 +92,12 @@ pub(super) struct FileAdminApi {
 
     #[serde(default)]
     pub(super) auth_state_path: Option<String>,
+
+    #[serde(default)]
+    pub(super) proxy_management_enabled: Option<bool>,
+
+    #[serde(default)]
+    pub(super) proxy_state_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

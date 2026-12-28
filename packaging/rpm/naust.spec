@@ -1,5 +1,5 @@
 Name:           naust
-Version:        %{?version_override}%{!?version_override:0.9.0}
+Version:        %{?version_override}%{!?version_override:0.10.0}
 Release:        %{?release_override}%{!?release_override:1}%{?dist}
 Summary:        Minimal Docker/OCI registry (Distribution v2 compatible) in Rust
 
@@ -80,6 +80,15 @@ install -D -m 0644 man/naust.1 %{buildroot}%{_mandir}/man1/naust.1
 %systemd_postun_with_restart naust.service
 
 %changelog
+* Mon Dec 28 2026 naust packaging - 0.10.0-1%{?dist}
+- Bump version to 0.10.0
+
+* Mon Dec 28 2026 naust packaging - 0.9.0-1%{?dist}
+- Bump version to 0.9.0
+
+* Mon Dec 28 2026 naust packaging - 0.9.0-2%{?dist}
+- Bump version to 0.9.0
+
 * Sun Sep 06 2026 naust packaging - 0.9.0-1%{?dist}
 - Bump version to 0.9.0
 

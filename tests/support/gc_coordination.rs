@@ -1212,6 +1212,8 @@ pub fn test_config(fs_root: PathBuf, ref_index_path: PathBuf) -> Config {
             password: None,
             auth_management_enabled: false,
             auth_state_path: PathBuf::new(),
+            proxy_management_enabled: false,
+            proxy_state_path: PathBuf::new(),
         },
         resource_profile: ResourceProfile::default(),
         memory_budget_bytes: None,

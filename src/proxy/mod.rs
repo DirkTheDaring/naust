@@ -26,8 +26,17 @@ use crate::{
     registry::digest::Digest,
 };
 
-use cache_index::ProxyCacheIndex;
+pub(crate) use cache_index::ProxyCacheIndex;
 use egress::{PrivateIpBlockingResolver, is_blocked_ip, parse_bearer_challenge};
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct UpstreamTestResult {
+    pub reachable: bool,
+    pub auth_ok: bool,
+    pub status_code: Option<u16>,
+    pub latency_ms: u64,
+    pub error: Option<String>,
+}
 
 #[derive(Clone)]
 pub struct Proxy {
@@ -38,6 +47,10 @@ pub struct Proxy {
     /// Host of `upstream_base_url` plus `token_realm_hosts`. Content-allowlist
     /// entries are not credential hosts (ADR-015).
     credential_hosts: Vec<String>,
+    /// Optional Harbor-style path prefix (e.g. `"dockerhub"`). Stripped only
+    /// when computing `upstream_repo`, keeping `local_repo` intact for RBAC and
+    /// `Link` pagination headers.
+    path_prefix: Option<String>,
     upstream_sem: Arc<Semaphore>,
     token_cache: Arc<Mutex<HashMap<String, CachedToken>>>,
     db: ProxyCacheIndex,
@@ -58,8 +71,36 @@ struct CachedToken {
 
 pub use crate::manifest_refs::ManifestRefs;
 
+fn same_registrable_domain(a: &str, b: &str) -> bool {
+    let a = a.trim().trim_end_matches('.').to_ascii_lowercase();
+    let b = b.trim().trim_end_matches('.').to_ascii_lowercase();
+    let tail = |s: &str| -> Option<String> {
+        let parts: Vec<&str> = s.split('.').collect();
+        if parts.len() >= 2 {
+            Some(format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]))
+        } else {
+            None
+        }
+    };
+    matches!((tail(&a), tail(&b)), (Some(ta), Some(tb)) if ta == tb)
+}
+
 impl Proxy {
     pub fn new(cfg: &ProxyConfig) -> Result<Option<Self>, ProxyError> {
+        if !cfg.enabled {
+            return Ok(None);
+        }
+        let db = ProxyCacheIndex::open(&cfg.index_path)?;
+        Self::new_with_shared_index(cfg, db, None)
+    }
+
+    /// Constructs a `Proxy` reusing an existing `ProxyCacheIndex` (preventing
+    /// `redb` exclusive file-lock contention during hot-swap `PATCH`/`PUT` reloads).
+    pub(crate) fn new_with_shared_index(
+        cfg: &ProxyConfig,
+        db: ProxyCacheIndex,
+        path_prefix: Option<String>,
+    ) -> Result<Option<Self>, ProxyError> {
         if !cfg.enabled {
             return Ok(None);
         }
@@ -102,18 +143,199 @@ impl Proxy {
             .build()
             .map_err(|e| ProxyError::Internal(e.to_string()))?;
 
-        let db = ProxyCacheIndex::open(&cfg.index_path)?;
+        let norm_prefix = path_prefix
+            .map(|p| p.trim().trim_matches('/').to_ascii_lowercase())
+            .filter(|p| !p.is_empty());
 
         Ok(Some(Self {
             cfg: cfg.clone(),
             client,
             upstream_host_allow,
             credential_hosts,
+            path_prefix: norm_prefix,
             upstream_sem: Arc::new(Semaphore::new(cfg.max_concurrent_upstream.max(1))),
             token_cache: Arc::new(Mutex::new(HashMap::new())),
             db,
             singleflight: Arc::new(SingleFlight::default()),
         }))
+    }
+
+    pub(crate) fn cache_index(&self) -> ProxyCacheIndex {
+        self.db.clone()
+    }
+
+    pub fn cached_entries_count(&self) -> u64 {
+        self.db.entry_count()
+    }
+
+    pub fn clear_cache_index(&self) -> Result<u64, ProxyError> {
+        self.db.clear_all()
+    }
+
+    pub fn path_prefix(&self) -> Option<&str> {
+        self.path_prefix.as_deref()
+    }
+
+    /// SSRF-safe `/v2/` connectivity & optional credential check for `POST /_admin/proxy/upstreams/test`.
+    pub async fn test_upstream_connection(
+        base_url: &str,
+        username: Option<&str>,
+        password: Option<&str>,
+        block_private_networks: bool,
+    ) -> UpstreamTestResult {
+        let started = std::time::Instant::now();
+        let fail = |msg: String, status_code: Option<u16>, reachable: bool| UpstreamTestResult {
+            reachable,
+            auth_ok: false,
+            status_code,
+            latency_ms: started.elapsed().as_millis() as u64,
+            error: Some(msg),
+        };
+
+        let Ok(url) = Url::parse(base_url.trim()) else {
+            return fail("invalid base_url".to_string(), None, false);
+        };
+        if block_private_networks && url.scheme() != "https" {
+            return fail(
+                "https:// is required when block_private_networks is enabled".to_string(),
+                None,
+                false,
+            );
+        }
+        if !matches!(url.scheme(), "https" | "http") {
+            return fail("base_url must use http:// or https://".to_string(), None, false);
+        }
+        let Some(host) = url.host_str() else {
+            return fail("base_url missing host".to_string(), None, false);
+        };
+        if block_private_networks {
+            if let Ok(ip) = host.parse::<std::net::IpAddr>()
+                && is_blocked_ip(ip)
+            {
+                return fail("private/loopback upstream IP blocked".to_string(), None, false);
+            }
+            if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
+                return fail("localhost upstream blocked".to_string(), None, false);
+            }
+        }
+
+        let mut builder = reqwest::Client::builder()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(10));
+        if block_private_networks {
+            builder = builder.dns_resolver(Arc::new(PrivateIpBlockingResolver));
+        }
+        let Ok(client) = builder.build() else {
+            return fail("failed to build HTTP client".to_string(), None, false);
+        };
+
+        let ping_url = format!("{}/v2/", base_url.trim().trim_end_matches('/'));
+        let mut req = client.get(&ping_url);
+        if let (Some(u), Some(p)) = (username, password)
+            && !u.is_empty()
+        {
+            req = req.basic_auth(u, Some(p));
+        }
+
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => return fail(format!("connection failed: {e}"), None, false),
+        };
+        let status = resp.status();
+        if status.is_success() {
+            return UpstreamTestResult {
+                reachable: true,
+                auth_ok: true,
+                status_code: Some(status.as_u16()),
+                latency_ms: started.elapsed().as_millis() as u64,
+                error: None,
+            };
+        }
+
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            // Check if upstream uses Bearer token challenge and test token endpoint if reachable.
+            if let Some(www) = resp
+                .headers()
+                .get(reqwest::header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok())
+                && let Some(challenge) = parse_bearer_challenge(www)
+            {
+                let mut token_url = match Url::parse(&challenge.realm) {
+                    Ok(u) => u,
+                    Err(_) => {
+                        return fail("invalid bearer realm URL".to_string(), Some(401), true);
+                    }
+                };
+                if block_private_networks && token_url.scheme() != "https" {
+                    return fail(
+                        "non-HTTPS bearer realm blocked".to_string(),
+                        Some(401),
+                        true,
+                    );
+                }
+                let realm_host = token_url.host_str().unwrap_or_default().to_string();
+                if block_private_networks {
+                    if let Ok(ip) = realm_host.parse::<std::net::IpAddr>()
+                        && is_blocked_ip(ip)
+                    {
+                        return fail("private/loopback bearer realm blocked".to_string(), Some(401), true);
+                    }
+                    if realm_host.eq_ignore_ascii_case("localhost")
+                        || realm_host.ends_with(".localhost")
+                    {
+                        return fail("localhost bearer realm blocked".to_string(), Some(401), true);
+                    }
+                }
+                if !challenge.service.is_empty() {
+                    token_url
+                        .query_pairs_mut()
+                        .append_pair("service", &challenge.service);
+                }
+                // ADR-024: only send Basic credentials to the same host or a
+                // subdomain sharing the upstream's registrable base domain (e.g.
+                // auth.docker.io for registry-1.docker.io).
+                let realm_trusted_for_creds = realm_host.eq_ignore_ascii_case(host)
+                    || same_registrable_domain(host, &realm_host);
+                let mut treq = client.get(token_url);
+                if realm_trusted_for_creds
+                    && let (Some(u), Some(p)) = (username, password)
+                    && !u.is_empty()
+                {
+                    treq = treq.basic_auth(u, Some(p));
+                }
+                return match treq.send().await {
+                    Ok(tr) if tr.status().is_success() => UpstreamTestResult {
+                        reachable: true,
+                        auth_ok: true,
+                        status_code: Some(tr.status().as_u16()),
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        error: None,
+                    },
+                    Ok(tr) => UpstreamTestResult {
+                        reachable: true,
+                        auth_ok: false,
+                        status_code: Some(tr.status().as_u16()),
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        error: Some(format!("token endpoint returned HTTP {}", tr.status().as_u16())),
+                    },
+                    Err(e) => fail(format!("token endpoint failed: {e}"), Some(401), true),
+                };
+            }
+
+            return UpstreamTestResult {
+                reachable: true,
+                auth_ok: false,
+                status_code: Some(401),
+                latency_ms: started.elapsed().as_millis() as u64,
+                error: Some("upstream returned 401 Unauthorized".to_string()),
+            };
+        }
+
+        fail(
+            format!("upstream returned HTTP {}", status.as_u16()),
+            Some(status.as_u16()),
+            true,
+        )
     }
 
     pub fn upstream_base_url_for_log(&self) -> Option<&str> {
@@ -135,11 +357,27 @@ impl Proxy {
         let canonical_repo =
             CanonicalRepoName::parse(repo).map_err(|_| ProxyError::RepoNotAllowed)?;
 
-        if !self.allowed_by_prefix_safety(&canonical_repo) {
+        // When path_prefix routing is configured (e.g. "dockerhub"), strip the
+        // prefix only for the upstream fetch repository name while keeping
+        // `local_repo` intact for RBAC and `Link` pagination headers.
+        let default_upstream_repo = if let Some(ref prefix) = self.path_prefix {
+            let pslash = format!("{prefix}/");
+            let stripped = canonical_repo
+                .as_str()
+                .strip_prefix(&pslash)
+                .ok_or(ProxyError::RepoNotAllowed)?;
+            CanonicalRepoName::parse(stripped).map_err(|_| ProxyError::RepoNotAllowed)?
+        } else {
+            canonical_repo.clone()
+        };
+
+        if !self.allowed_by_prefix_safety(&default_upstream_repo) {
             return Err(ProxyError::RepoNotAllowed);
         }
 
-        let matched_rule = self.match_rule(&canonical_repo);
+        let matched_rule = self
+            .match_rule(&canonical_repo)
+            .or_else(|| self.match_rule(&default_upstream_repo));
         let (tag_policy, eviction_policy, upstream_repo) = match (&self.cfg.mode, matched_rule) {
             (ProxyMode::Allowlist, None) => return Err(ProxyError::RepoNotAllowed),
             (_, Some(rule)) => (
@@ -147,12 +385,12 @@ impl Proxy {
                 rule.eviction_policy.clone(),
                 rule.upstream_repo
                     .clone()
-                    .unwrap_or_else(|| canonical_repo.clone()),
+                    .unwrap_or_else(|| default_upstream_repo.clone()),
             ),
             (ProxyMode::Any, None) => (
                 TagPolicy::DigestOnly,
                 EvictionPolicy::Default,
-                canonical_repo.clone(),
+                default_upstream_repo,
             ),
         };
 

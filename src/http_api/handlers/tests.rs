@@ -23,6 +23,8 @@ fn with_admin_creds(mut cfg: Config) -> Config {
         password: Some("secret".to_string()),
         auth_management_enabled: false,
         auth_state_path: PathBuf::new(),
+        proxy_management_enabled: false,
+        proxy_state_path: PathBuf::new(),
     };
     cfg
 }
@@ -648,6 +650,8 @@ fn minimal_config_for_token_tests() -> Config {
             password: None,
             auth_management_enabled: false,
             auth_state_path: PathBuf::new(),
+            proxy_management_enabled: false,
+            proxy_state_path: PathBuf::new(),
         },
         resource_profile: crate::config::ResourceProfile::AiScale,
         memory_budget_bytes: None,

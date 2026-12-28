@@ -299,6 +299,8 @@ pub struct AdminApiConfig {
     pub password: Option<String>,
     pub auth_management_enabled: bool,
     pub auth_state_path: PathBuf,
+    pub proxy_management_enabled: bool,
+    pub proxy_state_path: PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -1157,6 +1159,21 @@ impl Config {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/var/lib/naust/auth.managed.toml"));
+        let admin_api_proxy_management_enabled = env_bool_opt(&[
+            "REGISTRY__ADMIN_API__PROXY_MANAGEMENT_ENABLED",
+            "ADMIN_API_PROXY_MANAGEMENT_ENABLED",
+        ])?
+        .or(file_cfg.admin_api.proxy_management_enabled)
+        .unwrap_or(false);
+        let admin_api_proxy_state_path = env_str_opt(&[
+            "REGISTRY__ADMIN_API__PROXY_STATE_PATH",
+            "ADMIN_API_PROXY_STATE_PATH",
+        ])
+        .or_else(|| file_cfg.admin_api.proxy_state_path.clone())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/lib/naust/proxy.managed.toml"));
 
         let s3_endpoint = env_str_opt(&["REGISTRY__STORAGE__S3__ENDPOINT", "STORAGE_S3_ENDPOINT"])
             .or_else(|| file_cfg.storage.s3.endpoint.clone());
@@ -2065,6 +2082,11 @@ impl Config {
                     message: "Unsafe S3 auth management topology: admin_api.auth_management_enabled = true uses a local managed TOML file and requires storage.s3.single_instance_mode = true (or env S3_SINGLE_INSTANCE_MODE=1).".into(),
                 });
             }
+            if admin_api_proxy_management_enabled && !s3_single_instance_mode {
+                return Err(ConfigError::Conflict {
+                    message: "Unsafe S3 proxy management topology: admin_api.proxy_management_enabled = true uses a local managed TOML file and requires storage.s3.single_instance_mode = true (or env S3_SINGLE_INSTANCE_MODE=1).".into(),
+                });
+            }
         }
 
         if upload_receipt_lifetime_secs < upload_gc_max_age_secs {
@@ -2165,6 +2187,8 @@ impl Config {
                 password: admin_api_password,
                 auth_management_enabled: admin_api_auth_management_enabled,
                 auth_state_path: admin_api_auth_state_path,
+                proxy_management_enabled: admin_api_proxy_management_enabled,
+                proxy_state_path: admin_api_proxy_state_path,
             },
             resource_profile,
             memory_budget_bytes,

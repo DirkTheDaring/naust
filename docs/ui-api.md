@@ -75,6 +75,7 @@ Authorization: Bearer <naust-token>
   "can_catalog": true,
   "is_admin": true,
   "auth_management_enabled": true,
+  "proxy_management_enabled": true,
   "scopes": [
     { "type": "registry", "name": "admin", "actions": ["*"] },
     { "type": "repository", "name": "acme/app", "actions": ["pull", "delete"] }
@@ -90,6 +91,7 @@ Authorization: Bearer <naust-token>
 - `auth_method`: `"bearer"`, `"basic"`, or `"anonymous"`.
 - `is_admin`: `true` when the presented credential holds `registry:admin:*` (Bearer), belongs to an enabled admin user (Basic), or matches `[admin_api]` credentials.
 - `auth_management_enabled`: `true` when `[admin_api] auth_management_enabled = true` is enabled on Naust (use this to show editable RBAC tabs vs. a read-only TOML mode badge).
+- `proxy_management_enabled`: `true` when `[admin_api] proxy_management_enabled = true` is enabled on Naust (use this to show editable Proxy Cache tabs).
 - If unauthenticated: `authenticated: false`, `subject: null`, `auth_method: "anonymous"`, `is_admin: false`, `scopes: []`.
 
 ---
@@ -350,6 +352,30 @@ Enabled when `[admin_api] auth_management_enabled = true` (backed by an atomic, 
 
 *(Visibility precedence: longest path-boundary prefix match wins between explicit public and explicit private prefixes; equal-length ties fail closed to private; unmatched prefixes inherit global `anonymous_pull`.)*
 
+### 5.4 Managed Pull-Through Proxy & Cache Admin API (`/_admin/proxy/*`)
+Enabled when `[admin_api] proxy_management_enabled = true` (backed by an atomic, human-readable TOML file at `/var/lib/naust/proxy.managed.toml`, seeded from `registry.core.toml` on first boot). When disabled, these routes return `404 Not Found`.
+
+- **Authentication:** Same as §5.3 (`scope=registry:admin:*` Bearer token, admin Basic Auth, or `[admin_api]` credentials).
+- **Optimistic concurrency:** Returns `ETag: "<revision>"`, `"revision": <u64>`, and `Cache-Control: no-store`; honors `If-Match` (`412 Precondition Failed` on stale writes).
+- **Credential redaction:** Upstream passwords are never returned in any response — responses include `"username"` and `"has_password": true|false`.
+- **Routing modes:** Each upstream supports host-based routing (`hosts`) and/or Harbor-style `path_prefix` routing (e.g. `path_prefix = "dockerhub"` → `GET /v2/dockerhub/library/alpine/...` fetches `library/alpine` upstream while keeping `dockerhub/library/alpine` for RBAC and `Link` headers). Matching `path_prefix` routes are strictly read-only (`405 Method Not Allowed` on `POST`/`PUT`/`PATCH`/`DELETE`).
+
+#### Upstreams (`/_admin/proxy/upstreams`)
+| Method & Path | Query / Body | Response |
+|---|---|---|
+| `GET /_admin/proxy/upstreams?n=&last=&q=` | Paginated (`Link: rel="next"`), `?q=` searches id/base_url/hosts/path_prefix | `200 OK` `{ "revision", "upstreams": [{ "id", "enabled", "base_url", "hosts", "trust_x_forwarded_host", "path_prefix", "username", "has_password", "max_cache_bytes", "cache_stats": { "used_bytes", "cached_entries" }, "safety": { ... }, "updated_at" }] }` |
+| `POST /_admin/proxy/upstreams` | `{ "id", "enabled": true, "base_url", "hosts": [...], "path_prefix": "dockerhub", "username", "password", "max_cache_bytes", "safety": { ... } }` | `201 Created` `{ "revision", "upstream": { ... } }` (`400` if `id == "test"` or both `hosts` and `path_prefix` empty; `409` on `id`/host/`path_prefix` collision) |
+| `PATCH /_admin/proxy/upstreams/{id}` | Partial update (omit `password` to keep; `"clear_credentials": true` removes creds; `"path_prefix": null` clears prefix) | `200 OK` `{ "revision", "upstream": { ... } }` (hot-swaps live without restart) |
+| `DELETE /_admin/proxy/upstreams/{id}?purge_cache=false` | Optional `purge_cache=true` | `204 No Content` |
+
+#### Test Connection, Policy Overrides & Manual Purge
+| Method & Path | Body | Response |
+|---|---|---|
+| `POST /_admin/proxy/upstreams/test` | `{ "base_url", "username", "password", "upstream_id", "block_private_networks": true }` (reuses stored creds if `upstream_id` given and `password` omitted, only when `base_url` host matches stored upstream — `400` otherwise) | `200 OK` `{ "reachable", "auth_ok", "status_code", "latency_ms", "error" }` (connect-time SSRF-protected, 10s timeout) |
+| `GET /_admin/proxy/repos` | *(none)* | `200 OK` `{ "revision", "repos": [{ "match", "upstream_repo", "tag_policy", "eviction" }] }` |
+| `PUT /_admin/proxy/repos` | `{ "repos": [...] }` | `200 OK` `{ "revision", "repos": [...] }` (rebuilds live proxy wrappers immediately) |
+| `POST /_admin/proxy/upstreams/{id}/purge` | *(none)* | `200 OK` `{ "purged_entries", "reclaimed_bytes" }` (`409 Conflict` if purge/GC is already running for that upstream) |
+
 ---
 
 ## 6. Pagination, Caching & Error Contract
@@ -400,3 +426,6 @@ Common status codes:
 | **Group & Grant Management** | `GET /_admin/groups?n=25&q=...` · `POST /_admin/groups` · `PUT /_admin/groups/{name}` · `DELETE /_admin/groups/{name}[?force=true]` |
 | **Robot Management** | `GET /_admin/robots?n=25&q=...` · `POST /_admin/robots` · `PATCH /_admin/robots/{name}` · `DELETE /_admin/robots/{name}` |
 | **Project Visibility & Access** | `GET /_admin/access?prefix={prefix}` · `PUT /_admin/access/visibility` |
+| **Proxy Caches (List / Create / Edit)** | `GET /_admin/proxy/upstreams?n=25&q=...` · `POST /_admin/proxy/upstreams` · `PATCH /_admin/proxy/upstreams/{id}` · `DELETE /_admin/proxy/upstreams/{id}[?purge_cache=true]` |
+| **Test Upstream Connection** | `POST /_admin/proxy/upstreams/test` |
+| **Proxy Policy Overrides & Purge** | `GET /_admin/proxy/repos` · `PUT /_admin/proxy/repos` · `POST /_admin/proxy/upstreams/{id}/purge` |

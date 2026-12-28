@@ -13,44 +13,57 @@ use crate::task_supervisor::{TaskClassification, TaskSupervisor};
 use super::router::open_fd_count_linux;
 
 pub async fn spawn_proxy_gc(supervisor: &TaskSupervisor, state: AppState) {
-    if !state.config.proxy.enabled {
+    if !state.config.proxy.enabled && state.proxy_admin.is_none() {
         return;
     }
 
-    if !state.config.proxy.upstreams.is_empty() {
+    if !state.config.proxy.upstreams.is_empty() || state.proxy_admin.is_some() {
         let interval = Duration::from_secs(state.config.proxy.gc_interval_secs.max(1));
-        let repo_rules = state.config.proxy.repo_rules.clone();
+        let st_for_loop = state.clone();
 
-        for (i, up) in state.config.proxy.upstreams.iter().enumerate() {
-            let Some(ctx) = state.proxy_upstreams.get(i).cloned() else {
-                continue;
-            };
-            let max_cache_bytes = up.max_cache_bytes;
-            let storage = ctx.cache_storage;
-            let Some(proxy_for_gc) = state.proxy_upstream_engines.get(i).cloned() else {
-                continue;
-            };
-            let repo_rules_for_gc = repo_rules.clone();
-
-            supervisor
-                .spawn_loop(
-                    format!("proxy_gc_upstream_{i}"),
-                    TaskClassification::MaintenanceScheduler,
-                    interval,
-                    None,
-                    move || {
-                        let st = storage.clone();
-                        let rules = repo_rules_for_gc.clone();
-                        let prx = proxy_for_gc.clone();
-                        async move {
-                            proxy_gc_once(&st, max_cache_bytes, &rules, &prx)
-                                .await
-                                .map_err(|e| format!("proxy gc failed: {e}"))
+        supervisor
+            .spawn_loop(
+                "proxy_gc_multi_upstream",
+                TaskClassification::MaintenanceScheduler,
+                interval,
+                None,
+                move || {
+                    let st = st_for_loop.clone();
+                    async move {
+                        let live = st.proxy_snapshot();
+                        for u in &live.upstreams {
+                            let Ok(_guard) = u.purge_lock.try_lock() else {
+                                tracing::debug!(
+                                    upstream_id = %u.id,
+                                    "proxy gc skipped: purge already in progress"
+                                );
+                                continue;
+                            };
+                            match proxy_gc_once_with_usage(
+                                &u.target.cache_storage,
+                                u.max_cache_bytes,
+                                &live.repo_rules,
+                                &u.engine,
+                            )
+                            .await
+                            {
+                                Ok(used_bytes) => {
+                                    u.last_used_bytes.store(used_bytes, Ordering::Relaxed);
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        upstream_id = %u.id,
+                                        error = %err,
+                                        "proxy gc failed for upstream"
+                                    );
+                                }
+                            }
                         }
-                    },
-                )
-                .await;
-        }
+                        Ok(())
+                    }
+                },
+            )
+            .await;
         return;
     }
     let Some(cache_storage) = state.proxy_cache.clone() else {
@@ -91,14 +104,13 @@ pub async fn spawn_proxy_gc(supervisor: &TaskSupervisor, state: AppState) {
 }
 
 pub async fn spawn_proxy_scrub(supervisor: &TaskSupervisor, state: AppState) {
-    if !state.config.proxy.enabled {
-        return;
-    }
-    if !state.config.proxy.scrub_enabled {
+    if (!state.config.proxy.enabled && state.proxy_admin.is_none())
+        || !state.config.proxy.scrub_enabled
+    {
         return;
     }
 
-    if !state.config.proxy.upstreams.is_empty() {
+    if !state.config.proxy.upstreams.is_empty() || state.proxy_admin.is_some() {
         if state.config.storage_backend != StorageBackend::Filesystem {
             tracing::warn!("proxy scrub: only filesystem backend is supported currently");
             return;
@@ -106,41 +118,47 @@ pub async fn spawn_proxy_scrub(supervisor: &TaskSupervisor, state: AppState) {
 
         let interval = Duration::from_secs(state.config.proxy.scrub_interval_secs.max(1));
         let max_files = state.config.proxy.scrub_max_files_per_run.max(1);
+        let st_for_loop = state.clone();
 
-        for (i, up) in state.config.proxy.upstreams.iter().enumerate() {
-            let fs_root = up
-                .cache_fs_root
-                .clone()
-                .unwrap_or_else(|| state.config.fs_root.join(format!("cache-upstream-{i}")));
-
-            supervisor
-                .spawn_loop(
-                    format!("proxy_scrub_upstream_{i}"),
-                    TaskClassification::MaintenanceScheduler,
-                    interval,
-                    None,
-                    move || {
-                        let fs = fs_root.clone();
-                        async move {
-                            match proxy_scrub_once(&fs, max_files).await {
+        supervisor
+            .spawn_loop(
+                "proxy_scrub_multi_upstream",
+                TaskClassification::MaintenanceScheduler,
+                interval,
+                None,
+                move || {
+                    let st = st_for_loop.clone();
+                    async move {
+                        let live = st.proxy_snapshot();
+                        for u in &live.upstreams {
+                            let Some(ref fs_root) = u.cache_fs_root else {
+                                continue;
+                            };
+                            match proxy_scrub_once(fs_root, max_files).await {
                                 Ok((scanned, removed)) => {
                                     if removed > 0 {
                                         tracing::info!(
-                                            upstream_index = i,
+                                            upstream_id = %u.id,
                                             scanned,
                                             removed,
                                             "proxy scrub: removed corrupt cache files"
                                         );
                                     }
-                                    Ok(())
                                 }
-                                Err(err) => Err(format!("proxy scrub failed: {err}")),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        upstream_id = %u.id,
+                                        error = %err,
+                                        "proxy scrub failed"
+                                    );
+                                }
                             }
                         }
-                    },
-                )
-                .await;
-        }
+                        Ok(())
+                    }
+                },
+            )
+            .await;
         return;
     }
     // Recorded residual (remediation A3/R2): scrub verifies on-disk content
@@ -313,6 +331,16 @@ pub(super) async fn proxy_gc_once(
     repo_rules: &[crate::config::ProxyRepoRule],
     proxy: &crate::proxy::Proxy,
 ) -> Result<(), String> {
+    let _ = proxy_gc_once_with_usage(storage, max_cache_bytes, repo_rules, proxy).await?;
+    Ok(())
+}
+
+pub(super) async fn proxy_gc_once_with_usage(
+    storage: &Arc<dyn storage::ports::ProxyStoragePort>,
+    max_cache_bytes: u64,
+    repo_rules: &[crate::config::ProxyRepoRule],
+    proxy: &crate::proxy::Proxy,
+) -> Result<u64, String> {
     use crate::storage::ports::CacheEvictionPort as _;
 
     let protected = crate::cache_eviction::compute_protected_blobs(
@@ -356,7 +384,7 @@ pub(super) async fn proxy_gc_once(
             max_cache_bytes,
             "proxy eviction: cache within budget"
         );
-        return Ok(());
+        return Ok(plan.total_bytes);
     }
 
     let mut evicted: u64 = 0;
@@ -400,7 +428,7 @@ pub(super) async fn proxy_gc_once(
             "proxy eviction: protected content alone exceeds the cache budget"
         );
     }
-    Ok(())
+    Ok(plan.total_bytes.saturating_sub(freed_bytes))
 }
 
 
@@ -612,6 +640,11 @@ pub fn reload_auth_from_config_paths(state: &AppState) -> Result<(), String> {
             let oidc_issuers = new_auth.oidc.issuers.len();
             state.reload_auth(new_auth);
             state.auth_metrics.inc_auth_config_reloads();
+            if let Some(ref managed_proxy) = state.proxy_admin
+                && let Err(err) = managed_proxy.reload_from_disk()
+            {
+                tracing::warn!(error = %err, "managed proxy reload failed on SIGHUP; keeping previous valid proxy state");
+            }
             tracing::info!(
                 users = users_count,
                 robots = robots_count,

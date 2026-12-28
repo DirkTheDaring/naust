@@ -12,7 +12,7 @@ use time::format_description::well_known::Rfc3339;
 use url::form_urlencoded;
 
 use super::errors;
-use crate::request_routing::v2_route_mode_for_request;
+use crate::http_api::routing::OciRoute;
 
 // Family handlers split out of this dispatcher (remediation R4); re-exported so
 // existing paths (incl. the sidecar tests) keep resolving.
@@ -95,11 +95,16 @@ pub async fn v2_dispatch(
     let request_host = headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok());
-    let route_mode = v2_route_mode_for_request(&state.config.proxy, &headers);
-    let proxy_ctx = state.proxy_context_for_request(&headers);
-
     let full_path = format!("/v2/{rest}");
-    let route = crate::http_api::routing::OciRoute::parse(&full_path);
+    let route = OciRoute::parse(&full_path);
+    let route_repo = route.repository().map(|r| r.as_str());
+    let (route_mode, proxy_ctx, matched_by_path_prefix) =
+        state.resolve_proxy_for_request(&headers, route_repo);
+
+    // Harbor-style path_prefix proxy namespaces are strictly read-only (ProxyOnly).
+    if matched_by_path_prefix && method != Method::GET && method != Method::HEAD {
+        return errors::method_not_allowed("GET, HEAD");
+    }
 
     match route {
         crate::http_api::routing::OciRoute::InvalidRepoName { .. } => {

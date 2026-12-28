@@ -468,7 +468,10 @@ where
 
     let mut proxy_upstreams: Vec<ProxyTarget> = Vec::new();
     let mut proxy_upstream_engines: Vec<Arc<crate::proxy::Proxy>> = Vec::new();
-    if config.proxy.enabled && !config.proxy.upstreams.is_empty() {
+    if config.proxy.enabled
+        && !config.proxy.upstreams.is_empty()
+        && !config.admin_api.proxy_management_enabled
+    {
         for (i, up) in config.proxy.upstreams.iter().enumerate() {
             let mut per = config.proxy.clone();
             per.upstreams = vec![];
@@ -643,6 +646,68 @@ where
     } else {
         None
     };
+    let proxy_live = Arc::new(std::sync::RwLock::new(Arc::new(
+        crate::proxy_admin::ProxyLiveState::default(),
+    )));
+    let proxy_admin = if config.admin_api.proxy_management_enabled {
+        let svc = crate::proxy_admin::ManagedProxyService::open_or_seed(
+            config.admin_api.proxy_state_path.clone(),
+            config.clone(),
+            proxy_live.clone(),
+        )
+        .map_err(|msg| {
+            crate::storage::StorageError::backend(format!(
+                "managed proxy state initialization failed: {msg}"
+            ))
+        })?;
+        Some(Arc::new(svc))
+    } else {
+        if !proxy_upstreams.is_empty() {
+            let live_upstreams: Vec<crate::proxy_admin::LiveUpstreamRuntime> = config
+                .proxy
+                .upstreams
+                .iter()
+                .enumerate()
+                .filter_map(|(i, u)| {
+                    let target = proxy_upstreams.get(i)?.clone();
+                    let engine = proxy_upstream_engines.get(i)?.clone();
+                    let cache_fs_root = if config.storage_backend == StorageBackend::Filesystem {
+                        Some(
+                            u.cache_fs_root
+                                .clone()
+                                .unwrap_or_else(|| {
+                                    config.fs_root.join(format!("cache-upstream-{i}"))
+                                }),
+                        )
+                    } else {
+                        None
+                    };
+                    Some(crate::proxy_admin::LiveUpstreamRuntime {
+                        id: format!("upstream-{i}"),
+                        enabled: true,
+                        hosts: u.hosts.clone(),
+                        trust_x_forwarded_host: u.trust_x_forwarded_host,
+                        path_prefix: None,
+                        max_cache_bytes: u.max_cache_bytes,
+                        cache_fs_root,
+                        target,
+                        engine,
+                        purge_lock: Arc::new(tokio::sync::Mutex::new(())),
+                        last_used_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                    })
+                })
+                .collect();
+            if let Ok(mut guard) = proxy_live.write() {
+                *guard = Arc::new(crate::proxy_admin::ProxyLiveState {
+                    enabled: config.proxy.enabled,
+                    upstreams: live_upstreams,
+                    repo_rules: config.proxy.repo_rules.clone(),
+                });
+            }
+        }
+        None
+    };
+
     let oidc_jwks = Arc::new(crate::oidc::OidcJwksCache::new());
     let state = AppState {
         transfer_policy: Arc::new(crate::http_api::policy::HttpTransferPolicy::from(
@@ -651,6 +716,8 @@ where
         auth: auth.clone(),
         auth_live: auth_live.clone(),
         auth_admin,
+        proxy_live,
+        proxy_admin,
         token_svc: Arc::new(crate::token_service::TokenService::new_live(
             auth_live,
             oidc_jwks,
@@ -752,6 +819,21 @@ pub(crate) fn build_test_app_state(
     } else {
         None
     };
+    let proxy_live = Arc::new(std::sync::RwLock::new(Arc::new(
+        crate::proxy_admin::ProxyLiveState::default(),
+    )));
+    let proxy_admin = if cfg.admin_api.proxy_management_enabled {
+        Some(Arc::new(
+            crate::proxy_admin::ManagedProxyService::open_or_seed(
+                cfg.admin_api.proxy_state_path.clone(),
+                cfg.clone(),
+                proxy_live.clone(),
+            )
+            .expect("managed proxy store in test"),
+        ))
+    } else {
+        None
+    };
     let oidc_jwks = Arc::new(crate::oidc::OidcJwksCache::new());
     AppState {
         transfer_policy: Arc::new(crate::http_api::policy::HttpTransferPolicy::from(
@@ -760,6 +842,8 @@ pub(crate) fn build_test_app_state(
         auth: auth.clone(),
         auth_live: auth_live.clone(),
         auth_admin,
+        proxy_live,
+        proxy_admin,
         token_svc: Arc::new(crate::token_service::TokenService::new_live(
             auth_live,
             oidc_jwks,

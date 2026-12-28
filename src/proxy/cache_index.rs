@@ -1,4 +1,4 @@
-use redb::{ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -10,12 +10,12 @@ const REDB_FILENAME: &str = "index.redb";
 /// Embedded `redb`-backed metadata index for the pull-through proxy cache
 /// (tag freshness metadata, blob/manifest/tag access timestamps, and parsed manifest refs).
 #[derive(Clone)]
-pub(super) struct ProxyCacheIndex {
+pub(crate) struct ProxyCacheIndex {
     db: Arc<redb::Database>,
 }
 
 impl ProxyCacheIndex {
-    pub(super) fn open(path: &Path) -> Result<Self, ProxyError> {
+    pub(crate) fn open(path: &Path) -> Result<Self, ProxyError> {
         let db_file = if path.is_file() {
             path.to_path_buf()
         } else {
@@ -55,5 +55,42 @@ impl ProxyCacheIndex {
             let _ = table.insert(key, value);
         }
         let _ = txn.commit();
+    }
+
+    /// O(1) count of metadata entries currently stored in the proxy index.
+    pub(crate) fn entry_count(&self) -> u64 {
+        let Ok(txn) = self.db.begin_read() else {
+            return 0;
+        };
+        let Ok(table) = txn.open_table(TABLE_PROXY_CACHE) else {
+            return 0;
+        };
+        table.len().unwrap_or(0)
+    }
+
+    /// Clears all metadata entries in a single ACID write transaction (used by manual cache purge).
+    pub(crate) fn clear_all(&self) -> Result<u64, ProxyError> {
+        let txn = self
+            .db
+            .begin_write()
+            .map_err(|e| ProxyError::Internal(e.to_string()))?;
+        let cleared = {
+            let mut table = txn
+                .open_table(TABLE_PROXY_CACHE)
+                .map_err(|e| ProxyError::Internal(e.to_string()))?;
+            let count = table.len().unwrap_or(0);
+            let keys: Vec<String> = table
+                .iter()
+                .map_err(|e| ProxyError::Internal(e.to_string()))?
+                .filter_map(|r| r.ok().map(|(k, _)| k.value().to_string()))
+                .collect();
+            for k in keys {
+                let _ = table.remove(k.as_str());
+            }
+            count
+        };
+        txn.commit()
+            .map_err(|e| ProxyError::Internal(e.to_string()))?;
+        Ok(cleared)
     }
 }
