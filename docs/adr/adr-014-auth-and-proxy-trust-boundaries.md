@@ -1,6 +1,6 @@
 # ADR-014: Auth and proxy trust boundaries
 
-* **Status:** Accepted (2026-09-26). Clauses 2, 3, and 5 are amended by [ADR-015](adr-015-catalog-credential-and-scope-match.md) (2026-09-26): catalog has one predicate, upstream Basic is not sent to content-allowlist hosts, and `*` is not a repository match.
+* **Status:** Superseded by [ADR-024](adr-024-security-and-trust-boundaries.md) (consolidated with ADR-015 & ADR-016 into a single authoritative security specification; originally Accepted 2026-09-26)
 * **Scope:** Anonymous token minting, private-name matching, catalog visibility, proxy egress, upstream credential hosts, redirect default, token signing-key lifetime, constant-time comparison of configured secrets
 
 ## Problem

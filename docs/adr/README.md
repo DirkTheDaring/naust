@@ -1,30 +1,98 @@
-# Architecture decision records
+# Architecture Decision Records (Naust)
 
-Accepted decisions, in order. **Naming note (2026-09-26, ADR-012):** the product was renamed `registry-rust`→`naust` and `registry-core`→`naust-core`; ADR-001…011 retain the pre-rename names and paths as historical records. **All nine ADRs were claim-verified against the source at `2718bc16` (2026-09-19):** decision end-states hold throughout; per-file "Claim-verification note" sections on ADR-001/003/005/008/009 record the handful of literal drifts found (a constructor signature, two renamed/removed helper names, a never-named `ProxyService` symbol, authoring-time line counts, one post-ADR error variant). IDs and historical rationale are preserved; each file may carry dated *reconciliation addenda* (2026-09-19) noting where the implementation has since moved — addenda never rewrite the original decision. Implementation status does not retire a decision record. No ADR is currently superseded; candidate *retrospective* ADRs (unratified) are listed in [`../technical-debt.md`](../technical-debt.md) §6 and must not be treated as accepted decisions.
+Naust follows a **Hexagonal (Ports & Adapters)** architecture with pure domain value types, segregated storage/index/upstream ports, transport-free application services, and strict server/CLI composition roots.
 
-| ADR | Decision (one line) | Status | Addendum |
-|---|---|---|---|
-| [001](adr-001-first-refactoring-boundary.md) | First refactoring slice = `ConsistencyCoordinator` encapsulation, not storage-trait segregation | Accepted | scope note (per-root coordinator) |
-| [002](adr-002-application-service-boundary.md) | Application mutation services; thin HTTP mutation handlers | Accepted | §3.5 superseded by ADR-004; method-name coexistence; KI-07 |
-| [003](adr-003-storage-capability-ports.md) | Segregate omnibus `Storage` into capability ports; migrate production consumers | Accepted | AppState reader views later removed by ADR-004; omnibus-as-vehicle fact; Q1 open |
-| [004](adr-004-application-read-services.md) | Five application read/query services; proxy encapsulation | Accepted | field-name map; residual accessors |
-| [005](adr-005-server-runtime-composition-root.md) | `src/runtime.rs` as server composition root; narrow supervisor | Accepted | §2.1 self-corrected in-file; §2.3 error-enum drift noted |
-| [006](adr-006-cli-runtime-composition.md) | `MaintenanceRuntime` + `CommandPolicy` safety taxonomy | Accepted | KI-06 (`CommandIntent` divergence) |
-| [007](adr-007-manifest-compatibility-consolidation.md) | 10-line deprecated `manifest_publication` re-export shim | Accepted | — (conforms exactly) |
-| [008](adr-008-http-transport-test-topology.md) | File-backed `#[cfg(test)]` sidecar test modules | Accepted | — |
-| [009](adr-009-structured-storage-error-taxonomy.md) | Structured `StorageErrorKind`; 0.9.0 release boundary | Accepted | tag `v0.9.0` created 2026-09-06 (after authoring); publication open → GATE-O13 |
-| [010](adr-010-naust-core-crate-boundary.md) | `naust-core` crate boundary: workspace split, proxy `UpstreamFetcher` seam, core-owned policy types, allowlist gate | Accepted | §2.1 layout addendum (root package stays at repo root) |
-| [011](adr-011-service-census-and-server-decomposition.md) | Service census (7 core + 2 server); `/token` + admin-GC facades; handler decomposition; KI-26 residues recorded | Accepted | — |
-| [012](adr-012-product-naming-naust.md) | Product renamed **Naust**; crates `naust`/`naust-core`; MIT license; historical docs keep old names | Accepted | — |
-| [013](adr-013-gate-authority-and-closures.md) | Gate authority = maintainer; GATE-O03/04/05/06/15/16/FSD06 closed; TAG-DEC-01…06 + D7 ratified; REQ-013 dropped, REQ-014 ratified | Accepted | — |
-| [014](adr-014-auth-and-proxy-trust-boundaries.md) | Anonymous tokens stay exact and public; catalog uses one visibility decision; proxy egress and credential hosts are explicit | Accepted | clauses 2, 3, 5 amended by ADR-015 |
-| [015](adr-015-catalog-credential-and-scope-match.md) | One catalog predicate; upstream Basic stays off content hosts; repository `*` authorizes nothing | Accepted | amends ADR-014; `library/` alias removed by ADR-016 |
-| [016](adr-016-mac-egress-and-repo-identity.md) | Separate upload-state MAC key; block NAT64-to-private and CGNAT; repository grants use the stored name | Accepted | amends ADR-015 clause 3 |
-| [017](adr-017-ship-what-ci-can-prove.md) | Packaging inputs match `make rpm`/`make deb`; compose stays on loopback with an explicit signing key; `/healthz` and `/metrics` are unauthenticated | Accepted | — |
-| [018](adr-018-request-path-capacity.md) | Cap rejected upload drains, serve blob ranges from the requested offset, and return 429 when `/v2` slots are full | Accepted | — |
-| [019](adr-019-naust-auth-crate-boundary.md) | `naust-auth` crate boundary: pure authentication, Argon2id credentials, token signing/verification, and RBAC primitives | Accepted | — |
-| [020](adr-020-unbounded-blob-capacity-and-ai-image-support.md) | Unbounded default blob capacity (`max_upload_bytes = 0`), 64 MiB S3 multipart part size, and decoupled streaming timeouts for AI container scale | Accepted | — |
-| [021](adr-021-adaptive-resource-policy-and-threadpool-autotuning.md) | Adaptive Resource Policy Engine & Threadpool Auto-Tuning: auto-tunes worker/blocking threads, concurrency slots, and S3 parts to CPU and memory budgets with explicit override precedence | Accepted | — |
-| [022](adr-022-naust-storage-crate-renaming.md) | Storage Crate Renaming: renamed `storage-core`, `storage-fs`, and `storage-s3` to `naust-storage-core`, `naust-storage-fs`, and `naust-storage-s3` for unified ecosystem branding and crates.io publishing | Accepted | — |
+> **Conventions:** ADR numbers are immutable and never reused. Older records (`ADR-001…011`) retain pre-rename names (`registry-rust`/`registry-core`) as historical records ([ADR-012](adr-012-product-naming-naust.md)). Superseded and historical records are separated at the bottom so active architectural decisions can be read cleanly by concern.
 
-Context: current architecture [`../architecture/README.md`](../architecture/README.md) · requirements [`../requirements.md`](../requirements.md) · remaining work [`../technical-debt.md`](../technical-debt.md).
+---
+
+## Architecture at a Glance
+
+```text
+naust-types              Pure OCI value objects (CanonicalRepoName, Digest, RepositoryAccessPattern)
+naust-storage-core       Domain-free ObjectStore & read/write contracts + reusable contract suite
+  ├── naust-storage-fs   Linux openat2 descriptor-relative filesystem adapter
+  └── naust-storage-s3   S3 object-store adapter
+
+naust-auth               -> naust-types               (Argon2id, HMAC tokens, RBAC, rate limiting; zero HTTP/FS/net)
+naust-core               -> naust-types,              (Domain engines, ports, 7 application services; zero HTTP/auth/CLI/config)
+                            naust-storage-{core,fs,s3}
+naust (server + CLI)     -> naust-core, naust-auth,   (Axum HTTP, reqwest proxy, CLI, TLS/ACME, config, composition roots)
+                            naust-types, naust-storage-*, acmecert-core
+```
+
+**Five load-bearing invariants:**
+1. **One `ConsistencyCoordinator` per composition root** — every mutation engine and GC revalidator in a root shares the same coordinator ([ADR-001](adr-001-first-refactoring-boundary.md), [ADR-005](adr-005-server-runtime-composition-root.md)).
+2. **Ports invert all external boundaries** — storage (`StorageWiring`, [ADR-003](adr-003-storage-capability-ports.md)), pull-through upstream (`UpstreamFetcher`, [ADR-010](adr-010-naust-core-crate-boundary.md)), reference index (`RefIndexPort`, [ADR-023](adr-023-crate-graph-and-domain-ports.md)), and proxy manifest-ref cache (`ManifestRefLookup`, [ADR-023](adr-023-crate-graph-and-domain-ports.md)).
+3. **Transport-free core & auth** — `naust-core` and `naust-auth` contain zero HTTP, CLI (`clap`), or server-config dependencies ([ADR-010](adr-010-naust-core-crate-boundary.md), [ADR-019](adr-019-naust-auth-crate-boundary.md), [ADR-023](adr-023-crate-graph-and-domain-ports.md)).
+4. **Fail-closed safety & explicit trust boundaries** — single catalog predicate, exact repository scopes, separate upload-state MAC key, and connect-time SSRF/egress defense ([ADR-024](adr-024-security-and-trust-boundaries.md)).
+5. **Single-writer & safe CLI maintenance** — offline maintenance commands declare a `CommandPolicy` and unwind locks deterministically ([ADR-006](adr-006-cli-runtime-composition.md)).
+
+---
+
+## 1. System & Crate Boundaries
+
+| ADR | Aspect / Decision | Status |
+|---|---|---|
+| **[023](adr-023-crate-graph-and-domain-ports.md)** | **Start here:** Current crate graph (`naust-types`, `vendor/` layout), `RefIndexPort` (`sled` isolation), `ManifestRefLookup`, removal of `clap` from `naust-core`, and server module splits | **Active** |
+| [010](adr-010-naust-core-crate-boundary.md) | `naust-core` crate boundary, `UpstreamFetcher` proxy seam, core-owned policy types, boundary allowlist gate | Active *(§2.1, §2.5 amended by [023](adr-023-crate-graph-and-domain-ports.md))* |
+| [019](adr-019-naust-auth-crate-boundary.md) | `naust-auth` crate boundary: pure Argon2id credentials, HMAC tokens, RBAC, and `AuthConfig` | Active *(§2.1 amended by [023](adr-023-crate-graph-and-domain-ports.md))* |
+
+## 2. Application Layer & Composition Roots
+
+| ADR | Aspect / Decision | Status |
+|---|---|---|
+| **[011](adr-011-service-census-and-server-decomposition.md)** | **Start here:** Service census (7 core + 2 server services), handler decomposition, and policy snapshots | **Active** *(§4 residues 1–2 closed by [019](adr-019-naust-auth-crate-boundary.md)/[023](adr-023-crate-graph-and-domain-ports.md))* |
+| [002](adr-002-application-service-boundary.md) | Application mutation services (`BlobMutationService`, `ManifestMutationService`) and thin HTTP mutation handlers | Active *(§3.5 refined by [004](adr-004-application-read-services.md))* |
+| [004](adr-004-application-read-services.md) | Five application read/query services and proxy encapsulation | Active |
+| [005](adr-005-server-runtime-composition-root.md) | `src/runtime.rs` as authoritative server composition root and narrow supervisor boundary | Active |
+| [006](adr-006-cli-runtime-composition.md) | `MaintenanceRuntime`, `CommandPolicy` safety taxonomy, and typed CLI exit codes | Active |
+
+## 3. Storage, Consistency & Error Model
+
+| ADR | Aspect / Decision | Status |
+|---|---|---|
+| [003](adr-003-storage-capability-ports.md) | Segregated storage capability ports (`BlobCasReader`, `ManifestStore`, `TagStore`, `GcServiceStoragePort`, etc.) | Active |
+| [009](adr-009-structured-storage-error-taxonomy.md) | Structured `StorageErrorKind` taxonomy eliminating string-matching error control flow | Active |
+
+## 4. Security & Trust Boundaries
+
+| ADR | Aspect / Decision | Status |
+|---|---|---|
+| **[024](adr-024-security-and-trust-boundaries.md)** | **Authoritative:** Token format & MAC domain separation, exact repo scopes, private-name boundary matching, single `authorize_catalog` predicate, connect-time SSRF/NAT64/CGNAT egress defense, and credential-vs-content host split | **Active** *(supersedes [014](adr-014-auth-and-proxy-trust-boundaries.md), [015](adr-015-catalog-credential-and-scope-match.md), [016](adr-016-mac-egress-and-repo-identity.md))* |
+
+## 5. Capacity, Scaling & Runtime Resource Policy
+
+| ADR | Aspect / Decision | Status |
+|---|---|---|
+| [018](adr-018-request-path-capacity.md) | Bounded rejected-upload drains, offset-based blob range serving, and fast-fail `429` on `/v2` slot saturation | Active |
+| [020](adr-020-unbounded-blob-capacity-and-ai-image-support.md) | Unbounded default blob capacity (`max_upload_bytes = 0`), 64 MiB S3 multipart parts, and decoupled streaming timeouts for AI container scale | Active |
+| [021](adr-021-adaptive-resource-policy-and-threadpool-autotuning.md) | Adaptive resource policy engine & threadpool auto-tuning to CPU/memory budgets with explicit override precedence | Active |
+
+## 6. Governance, Packaging & Naming (Operational Decisions)
+
+| ADR | Aspect / Decision | Status |
+|---|---|---|
+| [012](adr-012-product-naming-naust.md) | Product renamed **Naust**; MIT license; historical docs retain pre-rename names | Active |
+| [013](adr-013-gate-authority-and-closures.md) | Maintainer gate authority; closures of GATE-O03/04/05/06/15/16/FSD06; Linux-only `openat2` FS posture; TAG-DEC-01…06 ratifications | Active |
+| [017](adr-017-ship-what-ci-can-prove.md) | Packaging inputs match `make rpm`/`make deb`; compose loopback + explicit signing key; unauthenticated `/healthz` & `/metrics` | Active |
+| [022](adr-022-naust-storage-crate-renaming.md) | Storage crates renamed to `naust-storage-{core,fs,s3}` for unified ecosystem branding | Active |
+
+---
+
+## 7. Superseded, Historical & Convention Records
+
+*(Preserved for audit trail and historical rationale — skip when onboarding to the current architecture.)*
+
+| ADR | Original Topic | Status |
+|---|---|---|
+| [001](adr-001-first-refactoring-boundary.md) | Wave-1 refactoring slice selection (`ConsistencyCoordinator` first) | **Historical** *(per-root coordinator invariant still holds)* |
+| [007](adr-007-manifest-compatibility-consolidation.md) | 10-line deprecated `manifest_publication` re-export shim | **Superseded** by [ADR-010](adr-010-naust-core-crate-boundary.md) §2.6 *(shim deleted)* |
+| [008](adr-008-http-transport-test-topology.md) | File-backed `#[cfg(test)]` sidecar test modules | **Convention** *(test layout guideline)* |
+| [014](adr-014-auth-and-proxy-trust-boundaries.md) | Initial auth and proxy trust boundaries | **Superseded** by [ADR-024](adr-024-security-and-trust-boundaries.md) |
+| [015](adr-015-catalog-credential-and-scope-match.md) | Catalog predicate, credential hosts, and exact repository scopes | **Superseded** by [ADR-024](adr-024-security-and-trust-boundaries.md) |
+| [016](adr-016-mac-egress-and-repo-identity.md) | MAC domains, NAT64/CGNAT egress, and exact `library/` repo identity | **Superseded** by [ADR-024](adr-024-security-and-trust-boundaries.md) |
+
+---
+
+Related docs: current architecture [`../architecture/README.md`](../architecture/README.md) · requirements [`../requirements.md`](../requirements.md) · remaining work [`../technical-debt.md`](../technical-debt.md).

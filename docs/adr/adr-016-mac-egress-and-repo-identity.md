@@ -1,6 +1,6 @@
 # ADR-016: MAC domains, egress special ranges, and repository identity
 
-* **Status:** Accepted (2026-09-26)
+* **Status:** Superseded by [ADR-024](adr-024-security-and-trust-boundaries.md) (consolidated with ADR-014 & ADR-015 into a single authoritative security specification; originally Accepted 2026-09-26)
 * **Amends:** [ADR-015](adr-015-catalog-credential-and-scope-match.md) clause 3 (the `library/` alias)
 * **Scope:** The three medium findings from the security-architecture pass. Does not decide multi-instance sled.
 

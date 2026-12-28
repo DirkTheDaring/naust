@@ -1,6 +1,6 @@
 # ADR-011: Service Census and Server Decomposition Closure (KI-26)
 
-* **Status:** Accepted (2026-09-26; remediation plan R4, `plans/technical-debt-remediation-plan.md`)
+* **Status:** Accepted (2026-09-26; §4 residues 1 & 2 subsequently closed by [ADR-019](adr-019-naust-auth-crate-boundary.md) and [ADR-023](adr-023-crate-graph-and-domain-ports.md))
 * **Authors:** Senior Software Architect
 * **Scope:** Final application-service census, `/token` and admin-GC facade closure, handler-family decomposition, recorded residues of the Wave-1 coupling item KI-26
 * **Refines:** ADR-002/ADR-004 (application services), ADR-010 (crate boundary)

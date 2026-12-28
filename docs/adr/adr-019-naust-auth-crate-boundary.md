@@ -1,6 +1,6 @@
 # ADR-019: `naust-auth` Crate Boundary — Pure Authentication & RBAC Primitives
 
-* **Status:** Accepted
+* **Status:** Accepted (§2.1 topology amended by [ADR-023](adr-023-crate-graph-and-domain-ports.md): `naust-auth` now depends solely on `naust-types`, not `naust-core`)
 * **Date:** 2026-09-27
 * **Authors:** Senior Software Architect
 * **Scope:** Crate topology, security domain model, credential verification, RBAC evaluation, token issuance & verification, transport-free invariant, dependency posture, stability posture.

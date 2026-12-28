@@ -1,6 +1,6 @@
 # ADR-010: `registry-core` Crate Boundary — Registry Primitives as a Separate Crate
 
-* **Status:** Accepted (execution starting at `master` @ `be40792`)
+* **Status:** Accepted (execution starting at `master` @ `be40792`; §2.1 & §2.5 amended by [ADR-023](adr-023-crate-graph-and-domain-ports.md))
 * **Date:** 2026-09-26
 * **Authors:** Senior Software Architect
 * **Scope:** Crate topology, core/server module partition, proxy seam, core-owned policy types, backend feature disposition, dependency posture, stability posture, explicit non-goals

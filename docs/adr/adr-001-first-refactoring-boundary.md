@@ -1,6 +1,6 @@
 # ADR-001: Selection and Design of the First Architectural Refactoring Boundary
 
-* **Status:** Accepted
+* **Status:** Historical (Wave-1 refactoring sequencing record; its lasting concurrency invariant — one `ConsistencyCoordinator` per composition root — remains active)
 * **Date:** 2026-08-26
 * **Authors:** Senior Software Architect (OCI Distribution & Storage Systems)
 * **Scope:** Concurrency, Application Layering, and Storage Coupling

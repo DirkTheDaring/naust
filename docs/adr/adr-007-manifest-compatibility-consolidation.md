@@ -1,6 +1,6 @@
 # ADR-007: Manifest Compatibility Re-Export Deprecation and Test Consolidation
 
-* **Status:** Accepted
+* **Status:** Superseded by [ADR-010](adr-010-naust-core-crate-boundary.md) §2.6 (`manifest_publication` shim dropped during crate split)
 * **Date:** 2026-09-01
 * **Authors:** Senior Software Architect (OCI Distribution & Storage Systems)
 * **Scope:** Manifest Lifecycle Domain Consolidation, Ghost Compatibility Shim Deprecation, Public Rust API Compatibility, Assertion-Level Test Migration
