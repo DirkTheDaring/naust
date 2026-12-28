@@ -4,10 +4,11 @@
 
 [auth]
 # Authentication transport mechanism:
-# - "token" (default): strictly advertises and requires Docker/OCI token endpoints.
-# - "basic": advertises and requires standard HTTP Basic Auth for pushes/pulls. 
-# - "both": advertises and accepts both methods.
-# strategy = "token"
+# - "token": strictly advertises and requires Docker/OCI token endpoints.
+# - "basic": advertises and requires standard HTTP Basic Auth for pushes/pulls.
+# - "both": advertises and accepts both methods (recommended with naust-ui).
+strategy = "both"
+admin_groups = ["admins"]
 
 # Allow unauthenticated users to download images?
 # Default is true (backward compatible).

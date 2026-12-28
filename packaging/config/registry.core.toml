@@ -55,5 +55,18 @@ enable_delete = false
 [proxy]
 enabled = false
 
+[admin_api]
+# Managed RBAC & Proxy Cache APIs (/_admin/users, /_admin/groups, /_admin/robots,
+# /_admin/access, /_admin/proxy/*) backed by atomic human-readable TOML files
+# under /var/lib/naust/ (seeded from static config on first boot).
+auth_management_enabled = true
+auth_state_path = "/var/lib/naust/auth.managed.toml"
+proxy_management_enabled = true
+proxy_state_path = "/var/lib/naust/proxy.managed.toml"
+# Optional dedicated GC admin API (Basic auth):
+# enabled = false
+# username = "admin"
+# password = "<GENERATE-A-STRONG-PASSWORD>"
+
 [limits]
 # trusted_proxies = ["<YOUR-REVERSE-PROXY-CIDR>"]

@@ -5,11 +5,15 @@
 # from stdin and prints an Argon2id hash).
 
 [auth]
+# Accept both Bearer tokens (for naust-ui / Docker / OIDC) and Basic auth.
+strategy = "both"
 # Anonymous pulls are allowed by default; repositories whose name starts with
 # one of auth.private_name_prefixes still require auth.
 anonymous_pull = true
 # private_name_prefixes = ["private", "secret", "protected", "restricted"]
+# public_name_prefixes = []
 # star_grants_catalog = true
+admin_groups = ["admins"]
 
 [token]
 service = "naust"
@@ -24,11 +28,15 @@ enabled = false
 # [[auth.robots.accounts]]
 # name = "ci-bot"
 # secret_hash = "<OUTPUT-OF-naust-hash-secret>"
-# grants = [{ repo = "myorg/*", actions = ["pull", "push"] }]
+# grants = [{ repo_prefix = "myorg/", actions = ["pull", "push"] }]
 
 [auth.users]
 enabled = false
 # [[auth.users.accounts]]
 # name = "alice"
 # secret_hash = "<OUTPUT-OF-naust-hash-secret>"
-# groups = ["developers"]
+# groups = ["admins"]
+#
+# [[auth.groups]]
+# name = "admins"
+# grants = [{ repo_prefix = "*", actions = ["pull", "push", "delete"] }]

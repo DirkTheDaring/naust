@@ -68,7 +68,7 @@ key = "change-me-secondary"
 [storage]
 backend = "fs"  # "fs" or "s3"
 
-# Persistent blob reference index (sled on local disk).
+# Persistent blob reference index (redb 5 on local disk).
 # Enabled by default even if you omit this block.
 [storage.ref_index]
 enabled = true
@@ -110,14 +110,17 @@ enabled = true
 # schedule_enabled = false
 # schedule_interval_secs = 604800 # 7d
 
-# Admin-only HTTP endpoints (disabled by default)
+# Admin-only HTTP endpoints
 #
-# Enables:
-# - GET  /_admin/gc/health
-# - POST /_admin/gc/plan
-# - POST /_admin/gc/quarantine
-# - POST /_admin/gc/delete
+# Managed RBAC & Proxy Cache APIs (/_admin/users, /_admin/groups, /_admin/robots,
+# /_admin/access, /_admin/proxy/*) are enabled below and backed by atomic,
+# human-readable TOML files (seeded from static config on first boot).
+# Online GC endpoints (/_admin/gc/*) remain opt-in via `enabled = true`.
 [admin_api]
+auth_management_enabled = true
+auth_state_path = "./data/auth.managed.toml"
+proxy_management_enabled = true
+proxy_state_path = "./data/proxy.managed.toml"
 # enabled = false
 # username = "admin"
 # password = "change-me"
