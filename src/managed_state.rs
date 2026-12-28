@@ -1,9 +1,131 @@
-//! Shared atomic TOML persistence (`0600`, temp-file → `fsync` → `rename` + `.prev` backup)
-//! and optimistic concurrency (`If-Match` / `ETag`) helpers for managed server state
-//! (`auth.managed.toml`, `proxy.managed.toml`, `projects.managed.toml`).
+//! Shared atomic TOML persistence (`0600`, temp-file → `fsync` → `rename` + `.prev` backup),
+//! optimistic concurrency (`If-Match` / `ETag`), and generic transactional [`ManagedStore`]
+//! for managed server state (`auth.managed.toml`, `proxy.managed.toml`, `projects.managed.toml`).
 
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+
+/// Contract implemented by a versioned TOML state document managed by [`ManagedStore`].
+pub trait ManagedDocument: Clone + Serialize + DeserializeOwned {
+    fn revision(&self) -> u64;
+    fn set_revision(&mut self, rev: u64);
+}
+
+/// Generic transactional state engine for atomic TOML documents paired with a
+/// hot-swappable `Arc<RwLock<Arc<Live>>>` runtime snapshot.
+///
+/// Enforces the exact lifecycle invariant in one place:
+/// `Open/Seed (fail-closed) -> Lock -> If-Match -> Clone -> Mutate -> Validate -> BumpRev -> AtomicWrite -> SwapLive -> Commit`.
+pub struct ManagedStore<Doc, Live, Err> {
+    path: PathBuf,
+    label: &'static str,
+    live: Arc<RwLock<Arc<Live>>>,
+    state: Mutex<Doc>,
+    validate: fn(&Doc) -> Result<(), Err>,
+    build_live: fn(&Doc) -> Live,
+}
+
+impl<Doc, Live, Err> ManagedStore<Doc, Live, Err>
+where
+    Doc: ManagedDocument,
+{
+    pub fn open_or_seed<SeedFn>(
+        path: PathBuf,
+        label: &'static str,
+        live: Arc<RwLock<Arc<Live>>>,
+        validate: fn(&Doc) -> Result<(), Err>,
+        build_live: fn(&Doc) -> Live,
+        seed: SeedFn,
+    ) -> Result<Self, String>
+    where
+        Err: std::fmt::Display,
+        SeedFn: FnOnce() -> Result<Doc, String>,
+    {
+        let doc = if path.exists() {
+            let raw = std::fs::read_to_string(&path).map_err(|e| {
+                format!(
+                    "failed to read {label} {}: {e} (check permissions or restore .prev backup)",
+                    path.display()
+                )
+            })?;
+            let parsed: Doc = toml::from_str(&raw).map_err(|e| {
+                format!(
+                    "{label} {} is corrupt: {e} (restore from {}.prev or remove to re-seed)",
+                    path.display(),
+                    path.display()
+                )
+            })?;
+            validate(&parsed).map_err(|e| e.to_string())?;
+            parsed
+        } else {
+            let seeded = seed()?;
+            validate(&seeded).map_err(|e| e.to_string())?;
+            write_atomic_toml(&path, &seeded, label)?;
+            seeded
+        };
+
+        let next_live = build_live(&doc);
+        if let Ok(mut guard) = live.write() {
+            *guard = Arc::new(next_live);
+        }
+
+        Ok(Self {
+            path,
+            label,
+            live,
+            state: Mutex::new(doc),
+            validate,
+            build_live,
+        })
+    }
+
+    pub fn reload_from_disk(&self) -> Result<(), String>
+    where
+        Err: std::fmt::Display,
+    {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| format!("{} state lock poisoned", self.label))?;
+        let raw = std::fs::read_to_string(&self.path)
+            .map_err(|e| format!("failed to read {} {}: {e}", self.label, self.path.display()))?;
+        let doc: Doc = toml::from_str(&raw)
+            .map_err(|e| format!("failed to parse {} {}: {e}", self.label, self.path.display()))?;
+        (self.validate)(&doc).map_err(|e| e.to_string())?;
+        let next_live = (self.build_live)(&doc);
+        if let Ok(mut live_guard) = self.live.write() {
+            *live_guard = Arc::new(next_live);
+        }
+        *guard = doc;
+        Ok(())
+    }
+
+    pub fn lock(&self) -> Result<std::sync::MutexGuard<'_, Doc>, String> {
+        self.state
+            .lock()
+            .map_err(|_| format!("{} state lock poisoned", self.label))
+    }
+
+    /// Validates `candidate`, increments its revision, persists atomically to
+    /// disk (`0600` + `.prev`), and swaps the live snapshot.
+    pub fn commit_candidate(
+        &self,
+        candidate: &mut Doc,
+        map_io_err: fn(String) -> Err,
+    ) -> Result<u64, Err> {
+        (self.validate)(candidate)?;
+        let next_rev = candidate.revision().saturating_add(1);
+        candidate.set_revision(next_rev);
+        let next_live = (self.build_live)(candidate);
+        write_atomic_toml(&self.path, candidate, self.label).map_err(map_io_err)?;
+        if let Ok(mut guard) = self.live.write() {
+            *guard = Arc::new(next_live);
+        }
+        Ok(next_rev)
+    }
+}
 
 /// Checks an optional HTTP `If-Match` header against the current monotonic revision.
 /// Returns `Err((expected, current))` on mismatch.

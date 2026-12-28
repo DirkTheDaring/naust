@@ -86,6 +86,10 @@ impl ManifestReadService {
         ttl_secs: u64,
         always_revalidate: bool,
     ) -> Result<bool, ManifestReadError> {
+        use super::tag_revalidation::{
+            RevalidationAction, RevalidationEvent, TagRevalidationMachine,
+        };
+
         let proxy = target.proxy.as_ref();
         let now = crate::upstream::now_unix();
         let current_digest = target
@@ -95,114 +99,49 @@ impl ManifestReadService {
             .ok();
         let meta = proxy.get_tag_meta(decision.local_repo.as_str(), tag);
 
-        if !always_revalidate {
-            if let (Some(d), Some(m)) = (&current_digest, &meta) {
-                if m.expires_at_unix > now && m.digest == d.as_str() {
-                    return Ok(false);
-                }
-            }
-        }
+        let mut sm =
+            TagRevalidationMachine::new(ttl_secs, always_revalidate, now, current_digest, meta);
+        let mut action = sm.start();
 
-        if current_digest.is_none() {
-            let _permit = self.acquire_buffered_body_permit().await?;
-            let res = proxy
-                .fetch_manifest_and_cache(
-                    decision,
-                    tag,
-                    self.max_request_body_bytes,
-                    false,
-                    None,
-                    target.cache_manifest_mutation.as_ref(),
-                )
-                .await;
-            return match res {
-                Ok(_) => Ok(true),
-                Err(crate::upstream::ProxyError::NotFound) => Err(ManifestReadError::TagNotFound),
-                Err(e) => Err(ManifestReadError::Proxy(e)),
-            };
-        }
-
-        // Revalidate via HEAD (conditional if we have an ETag).
-        let if_none_match = meta.as_ref().and_then(|m| m.etag.clone());
-        let head = proxy
-            .fetch_manifest_and_cache(
-                decision,
-                tag,
-                self.max_request_body_bytes,
-                true,
-                if_none_match,
-                target.cache_manifest_mutation.as_ref(),
-            )
-            .await;
-
-        match head {
-            Ok(crate::upstream::FetchManifestResult::NotModified { etag, digest }) => {
-                // If we don't have the manifest locally (or no tag pointer), fetch the body.
-                let mut fetched_body = false;
-                if current_digest.is_none()
-                    || target
-                        .cache_storage
-                        .head_manifest(
-                            decision.local_repo.as_str(),
-                            current_digest.as_ref().unwrap(),
-                        )
-                        .await
-                        .is_err()
-                {
-                    let _permit = self.acquire_buffered_body_permit().await?;
-                    let _ = proxy
+        loop {
+            match action {
+                RevalidationAction::SendHead { if_none_match } => {
+                    let head = proxy
                         .fetch_manifest_and_cache(
                             decision,
                             tag,
                             self.max_request_body_bytes,
-                            false,
-                            None,
+                            true,
+                            if_none_match,
                             target.cache_manifest_mutation.as_ref(),
                         )
                         .await
-                        .map_err(|e| {
-                            tracing::warn!(
-                                error = %e,
-                                repo = %decision.local_repo,
-                                tag,
-                                "proxy: fetch manifest after 304 failed"
-                            );
-                            ManifestReadError::Proxy(e)
+                        .map_err(|e| match e {
+                            crate::upstream::ProxyError::NotFound => ManifestReadError::TagNotFound,
+                            other => ManifestReadError::Proxy(other),
                         })?;
-                    fetched_body = true;
-                }
-
-                if let Some(d) = target
-                    .cache_storage
-                    .resolve_tag(decision.local_repo.as_str(), tag)
-                    .await
-                    .ok()
-                    .or(digest)
-                {
-                    let m = crate::upstream::TagMeta {
-                        digest: d.as_str(),
-                        expires_at_unix: if always_revalidate {
-                            now
-                        } else {
-                            crate::upstream::ttl_expires_at(ttl_secs)
-                        },
-                        etag,
+                    let ev = match head {
+                        crate::upstream::FetchManifestResult::NotModified { etag, digest } => {
+                            RevalidationEvent::HeadNotModified { etag, digest }
+                        }
+                        crate::upstream::FetchManifestResult::HeadOk { etag, digest, .. } => {
+                            RevalidationEvent::HeadOk { etag, digest }
+                        }
+                        crate::upstream::FetchManifestResult::Fetched { digest, etag, .. } => {
+                            RevalidationEvent::BodyFetched { digest, etag }
+                        }
                     };
-                    proxy.put_tag_meta(decision.local_repo.as_str(), tag, &m);
+                    action = sm.on_event(ev);
                 }
-                Ok(fetched_body)
-            }
-            Ok(crate::upstream::FetchManifestResult::HeadOk { etag, digest, .. }) => {
-                let needs_get = match (&current_digest, &digest) {
-                    (Some(local), Some(up)) if local.hex() == up.hex() => target
+                RevalidationAction::CheckLocalManifest { digest } => {
+                    let present = target
                         .cache_storage
-                        .head_manifest(decision.local_repo.as_str(), local)
+                        .head_manifest(decision.local_repo.as_str(), &digest)
                         .await
-                        .is_err(),
-                    _ => true,
-                };
-
-                if needs_get {
+                        .is_ok();
+                    action = sm.on_event(RevalidationEvent::LocalManifestChecked { present });
+                }
+                RevalidationAction::FetchManifestBody => {
                     let _permit = self.acquire_buffered_body_permit().await?;
                     let fetched = proxy
                         .fetch_manifest_and_cache(
@@ -214,57 +153,35 @@ impl ManifestReadService {
                             target.cache_manifest_mutation.as_ref(),
                         )
                         .await
-                        .map_err(|e| {
-                            tracing::warn!(
-                                error = %e,
-                                repo = %decision.local_repo,
-                                tag,
-                                "proxy: fetch manifest failed"
-                            );
-                            ManifestReadError::Proxy(e)
+                        .map_err(|e| match e {
+                            crate::upstream::ProxyError::NotFound => ManifestReadError::TagNotFound,
+                            other => {
+                                tracing::warn!(
+                                    error = %other,
+                                    repo = %decision.local_repo,
+                                    tag,
+                                    "proxy: fetch manifest failed"
+                                );
+                                ManifestReadError::Proxy(other)
+                            }
                         })?;
-                    if let crate::upstream::FetchManifestResult::Fetched { digest, etag, .. } =
-                        fetched
-                    {
-                        let m = crate::upstream::TagMeta {
-                            digest: digest.as_str(),
-                            expires_at_unix: if always_revalidate {
-                                now
-                            } else {
-                                crate::upstream::ttl_expires_at(ttl_secs)
-                            },
-                            etag,
-                        };
+                    match fetched {
+                        crate::upstream::FetchManifestResult::Fetched { digest, etag, .. } => {
+                            action = sm.on_event(RevalidationEvent::BodyFetched { digest, etag });
+                        }
+                        _ => return Ok(true),
+                    }
+                }
+                RevalidationAction::Finish {
+                    fetched_body,
+                    update_meta,
+                } => {
+                    if let Some(m) = update_meta {
                         proxy.put_tag_meta(decision.local_repo.as_str(), tag, &m);
                     }
-                } else if let Some(d) = digest {
-                    let m = crate::upstream::TagMeta {
-                        digest: d.as_str(),
-                        expires_at_unix: if always_revalidate {
-                            now
-                        } else {
-                            crate::upstream::ttl_expires_at(ttl_secs)
-                        },
-                        etag,
-                    };
-                    proxy.put_tag_meta(decision.local_repo.as_str(), tag, &m);
+                    return Ok(fetched_body);
                 }
-                Ok(needs_get)
             }
-            Ok(crate::upstream::FetchManifestResult::Fetched { digest, etag, .. }) => {
-                let m = crate::upstream::TagMeta {
-                    digest: digest.as_str(),
-                    expires_at_unix: if always_revalidate {
-                        now
-                    } else {
-                        crate::upstream::ttl_expires_at(ttl_secs)
-                    },
-                    etag,
-                };
-                proxy.put_tag_meta(decision.local_repo.as_str(), tag, &m);
-                Ok(true)
-            }
-            Err(e) => Err(ManifestReadError::Proxy(e)),
         }
     }
 

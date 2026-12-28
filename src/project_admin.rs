@@ -13,6 +13,7 @@
 
 use crate::auth_admin::{AuthAdminError, ManagedAuthService, SetVisibilityInput};
 use crate::http_api::handlers::format_rfc3339;
+use crate::managed_state::{ManagedDocument, ManagedStore};
 use crate::proxy_admin::ProxyLiveState;
 use naust_auth::AuthConfig;
 use naust_core::lifecycle::{
@@ -21,8 +22,8 @@ use naust_core::lifecycle::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PROJECTS_SCHEMA_VERSION: u32 = 1;
@@ -181,6 +182,16 @@ struct ManagedProjectsDocument {
     policies: NamespacePolicies,
     #[serde(default)]
     projects: Vec<StoredProject>,
+}
+
+impl ManagedDocument for ManagedProjectsDocument {
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn set_revision(&mut self, rev: u64) {
+        self.revision = rev;
+    }
 }
 
 fn default_schema_version() -> u32 {
@@ -378,10 +389,6 @@ fn build_live_state(doc: &ManagedProjectsDocument) -> ProjectLiveState {
     }
 }
 
-fn write_atomic_toml(path: &Path, doc: &ManagedProjectsDocument) -> Result<(), String> {
-    crate::managed_state::write_atomic_toml(path, doc, "managed projects state")
-}
-
 fn count_repos_by_project(repos: &[String]) -> HashMap<String, usize> {
     let mut counts: HashMap<String, usize> = HashMap::new();
     for repo in repos {
@@ -395,9 +402,7 @@ fn count_repos_by_project(repos: &[String]) -> HashMap<String, usize> {
 }
 
 pub struct ManagedProjectService {
-    path: PathBuf,
-    project_live: Arc<RwLock<Arc<ProjectLiveState>>>,
-    state: Mutex<ManagedProjectsDocument>,
+    store: ManagedStore<ManagedProjectsDocument, ProjectLiveState, ProjectAdminError>,
 }
 
 impl ManagedProjectService {
@@ -408,118 +413,70 @@ impl ManagedProjectService {
         existing_repos: &[String],
         project_live: Arc<RwLock<Arc<ProjectLiveState>>>,
     ) -> Result<Self, String> {
-        let doc = if path.exists() {
-            let raw = std::fs::read_to_string(&path).map_err(|e| {
-                format!(
-                    "failed to read managed projects state {}: {e} (check permissions or restore .prev backup)",
-                    path.display()
-                )
-            })?;
-            let parsed: ManagedProjectsDocument = toml::from_str(&raw).map_err(|e| {
-                format!(
-                    "managed projects state {} is corrupt: {e} (restore from {}.prev or remove to re-seed)",
-                    path.display(),
-                    path.display()
-                )
-            })?;
-            validate_document(&parsed).map_err(|e| e.to_string())?;
-            parsed
-        } else {
-            let now = now_rfc3339();
-            let mut orgs: Vec<String> = count_repos_by_project(existing_repos)
-                .into_keys()
-                .filter(|o| validate_project_name(o).is_ok())
-                .collect();
-            orgs.sort();
-            orgs.dedup();
-            let projects: Vec<StoredProject> = orgs
-                .into_iter()
-                .map(|name| StoredProject {
-                    name,
-                    description: String::new(),
-                    created_by: "system:backfill".to_string(),
-                    created_at: now.clone(),
-                    updated_at: now.clone(),
-                    storage_quota_bytes: None,
-                    immutability_rules: Vec::new(),
-                    retention: RetentionPolicyConfig::default(),
+        let mut seeded_count: Option<usize> = None;
+        let store = ManagedStore::open_or_seed(
+            path.clone(),
+            "managed projects state",
+            project_live,
+            validate_document,
+            build_live_state,
+            || {
+                let now = now_rfc3339();
+                let mut orgs: Vec<String> = count_repos_by_project(existing_repos)
+                    .into_keys()
+                    .filter(|o| validate_project_name(o).is_ok())
+                    .collect();
+                orgs.sort();
+                orgs.dedup();
+                let projects: Vec<StoredProject> = orgs
+                    .into_iter()
+                    .map(|name| StoredProject {
+                        name,
+                        description: String::new(),
+                        created_by: "system:backfill".to_string(),
+                        created_at: now.clone(),
+                        updated_at: now.clone(),
+                        storage_quota_bytes: None,
+                        immutability_rules: Vec::new(),
+                        retention: RetentionPolicyConfig::default(),
+                    })
+                    .collect();
+                seeded_count = Some(projects.len());
+                Ok(ManagedProjectsDocument {
+                    schema_version: PROJECTS_SCHEMA_VERSION,
+                    revision: 1,
+                    policies: NamespacePolicies::default(),
+                    projects,
                 })
-                .collect();
-            let seeded = ManagedProjectsDocument {
-                schema_version: PROJECTS_SCHEMA_VERSION,
-                revision: 1,
-                policies: NamespacePolicies::default(),
-                projects,
-            };
-            validate_document(&seeded).map_err(|e| e.to_string())?;
-            write_atomic_toml(&path, &seeded)?;
+            },
+        )?;
+        if let Some(count) = seeded_count {
             tracing::info!(
                 path = %path.display(),
-                backfilled_projects = seeded.projects.len(),
+                backfilled_projects = count,
                 "seeded managed projects state from existing storage namespaces"
             );
-            seeded
-        };
-
-        let live = build_live_state(&doc);
-        if let Ok(mut guard) = project_live.write() {
-            *guard = Arc::new(live);
         }
-
-        Ok(Self {
-            path,
-            project_live,
-            state: Mutex::new(doc),
-        })
+        Ok(Self { store })
     }
 
     /// Re-reads and validates `projects.managed.toml` on Unix `SIGHUP` (fail-closed).
     pub fn reload_from_disk(&self) -> Result<(), String> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| "managed projects state lock poisoned".to_string())?;
-        let raw = std::fs::read_to_string(&self.path).map_err(|e| {
-            format!(
-                "failed to read managed projects state {}: {e}",
-                self.path.display()
-            )
-        })?;
-        let doc: ManagedProjectsDocument = toml::from_str(&raw).map_err(|e| {
-            format!(
-                "failed to parse managed projects state {}: {e}",
-                self.path.display()
-            )
-        })?;
-        validate_document(&doc).map_err(|e| e.to_string())?;
-        let live = build_live_state(&doc);
-        if let Ok(mut live_guard) = self.project_live.write() {
-            *live_guard = Arc::new(live);
-        }
-        *guard = doc;
-        Ok(())
+        self.store.reload_from_disk()
     }
 
     fn lock_state(
         &self,
     ) -> Result<std::sync::MutexGuard<'_, ManagedProjectsDocument>, ProjectAdminError> {
-        self.state
-            .lock()
-            .map_err(|_| ProjectAdminError::Internal("managed projects state lock poisoned".into()))
+        self.store.lock().map_err(ProjectAdminError::Internal)
     }
 
     fn commit_locked(
         &self,
         candidate: &mut ManagedProjectsDocument,
     ) -> Result<u64, ProjectAdminError> {
-        validate_document(candidate)?;
-        candidate.revision = candidate.revision.saturating_add(1);
-        let next_live = build_live_state(candidate);
-        write_atomic_toml(&self.path, candidate).map_err(ProjectAdminError::Internal)?;
-        if let Ok(mut guard) = self.project_live.write() {
-            *guard = Arc::new(next_live);
-        }
-        Ok(candidate.revision)
+        self.store
+            .commit_candidate(candidate, ProjectAdminError::Internal)
     }
 
     fn stored_to_dto(

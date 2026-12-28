@@ -25,7 +25,7 @@ pub struct RepoDecision {
 }
 
 /// Cached tag metadata for proxy freshness decisions (moved from `proxy`).
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TagMeta {
     pub digest: String,
     pub expires_at_unix: u64,

@@ -89,6 +89,74 @@ pub enum PreDeleteValidation {
     Protected(GcProtectionReason),
 }
 
+/// Explicit per-blob lifecycle states across the 3-phase Blob GC engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlobGcState {
+    Active,
+    Eligible,
+    Quarantined,
+    Restored,
+    Deleted,
+}
+
+/// Pure evidence collected across the 5 fail-closed GC safety axes:
+/// 1. Active upload pin lease
+/// 2. Repository blob membership count
+/// 3. Policy reachability (tags/manifests)
+/// 4. Active manifest lifecycle WAL journal
+/// 5. Minimum retention age
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FiveAxisEvidence {
+    pub has_active_pin: bool,
+    pub membership_count: usize,
+    pub policy_reachable: bool,
+    pub active_journal: Option<(String, String)>,
+    pub age_satisfied: bool,
+}
+
+/// Pure, deterministic 5-axis fail-closed safety evaluator.
+pub fn evaluate_five_axes(evidence: &FiveAxisEvidence) -> PreDeleteValidation {
+    if evidence.has_active_pin {
+        return PreDeleteValidation::Protected(GcProtectionReason::ActiveUploadPin);
+    }
+    if evidence.membership_count > 0 {
+        return PreDeleteValidation::Protected(GcProtectionReason::RepositoryMembership {
+            count: evidence.membership_count,
+        });
+    }
+    if evidence.policy_reachable {
+        return PreDeleteValidation::Protected(GcProtectionReason::ManifestOrTagReachable);
+    }
+    if let Some((ref repository, ref op_id)) = evidence.active_journal {
+        return PreDeleteValidation::Protected(GcProtectionReason::ActiveLifecycleJournal {
+            repository: repository.clone(),
+            op_id: op_id.clone(),
+        });
+    }
+    if !evidence.age_satisfied {
+        return PreDeleteValidation::Protected(GcProtectionReason::PolicyAgeProtected);
+    }
+    PreDeleteValidation::Eligible
+}
+
+/// Pure state transition function for a GC blob candidate.
+pub fn transition_gc_state(
+    current: BlobGcState,
+    validation: &PreDeleteValidation,
+) -> BlobGcState {
+    match (current, validation) {
+        (BlobGcState::Active, PreDeleteValidation::Eligible) => BlobGcState::Eligible,
+        (BlobGcState::Active, PreDeleteValidation::Protected(_)) => BlobGcState::Active,
+        (BlobGcState::Eligible, PreDeleteValidation::Eligible) => BlobGcState::Quarantined,
+        (BlobGcState::Eligible, PreDeleteValidation::Protected(_)) => BlobGcState::Active,
+        (BlobGcState::Quarantined, PreDeleteValidation::Eligible) => BlobGcState::Deleted,
+        (BlobGcState::Quarantined, PreDeleteValidation::Protected(_)) => BlobGcState::Restored,
+        (BlobGcState::Restored, PreDeleteValidation::Eligible) => BlobGcState::Eligible,
+        (BlobGcState::Restored, PreDeleteValidation::Protected(_)) => BlobGcState::Active,
+        (BlobGcState::Deleted, _) => BlobGcState::Deleted,
+    }
+}
+
 /// Authoritative pre-delete candidate revalidation executed immediately before physical deletion.
 ///
 /// Invariants:
@@ -106,18 +174,23 @@ pub(crate) async fn revalidate_candidate_before_delete(
     policy_ctx: &mut PolicyContext,
     _guard: &crate::consistency::GcRevalidationGuard,
 ) -> Result<PreDeleteValidation, GcCandidateDeletionError> {
-    // 1. Ref-index health check
+    // 1. Ref-index health check (fail closed)
     idx.check_health()?;
 
-    // 2. In-flight upload pins
-    if policy_ctx.is_pinned(&candidate.digest, now)? {
-        return Ok(PreDeleteValidation::Protected(
-            GcProtectionReason::ActiveUploadPin,
-        ));
+    // Short-circuit expensive scans as soon as an earlier axis protects the blob,
+    // routing every decision through `evaluate_five_axes`.
+    let has_active_pin = policy_ctx.is_pinned(&candidate.digest, now)?;
+    if has_active_pin {
+        return Ok(evaluate_five_axes(&FiveAxisEvidence {
+            has_active_pin: true,
+            membership_count: 0,
+            policy_reachable: false,
+            active_journal: None,
+            age_satisfied: true,
+        }));
     }
 
-    // 3. Authoritative repository-membership count
-    let mem_count = storage
+    let membership_count = storage
         .count_repo_blob_memberships(&candidate.digest)
         .await
         .map_err(
@@ -126,25 +199,34 @@ pub(crate) async fn revalidate_candidate_before_delete(
                 source,
             },
         )?;
-    if mem_count > 0 {
-        return Ok(PreDeleteValidation::Protected(
-            GcProtectionReason::RepositoryMembership { count: mem_count },
-        ));
+    if membership_count > 0 {
+        return Ok(evaluate_five_axes(&FiveAxisEvidence {
+            has_active_pin: false,
+            membership_count,
+            policy_reachable: false,
+            active_journal: None,
+            age_satisfied: true,
+        }));
     }
 
-    // 4. Reachability from tags/manifests under current policy
-    if policy_ctx.is_referenced(&candidate.digest).await? {
-        return Ok(PreDeleteValidation::Protected(
-            GcProtectionReason::ManifestOrTagReachable,
-        ));
+    let policy_reachable = policy_ctx.is_referenced(&candidate.digest).await?;
+    if policy_reachable {
+        return Ok(evaluate_five_axes(&FiveAxisEvidence {
+            has_active_pin: false,
+            membership_count: 0,
+            policy_reachable: true,
+            active_journal: None,
+            age_satisfied: true,
+        }));
     }
 
-    // 5. Active WAL Lifecycle Journals
+    // 4. Active WAL Lifecycle Journals
     let repos = storage
         .list_repositories()
         .await
         .map_err(GcCandidateDeletionError::RepositoryEnumeration)?;
 
+    let mut active_journal = None;
     for repo in repos {
         match storage.read_lifecycle_journal(&repo).await {
             Ok(Some(journal_bytes)) => {
@@ -159,12 +241,8 @@ pub(crate) async fn revalidate_candidate_before_delete(
                 if rec.target_digest == candidate.digest
                     || rec.subject_digest.as_ref() == Some(&candidate.digest)
                 {
-                    return Ok(PreDeleteValidation::Protected(
-                        GcProtectionReason::ActiveLifecycleJournal {
-                            repository: repo.clone(),
-                            op_id: rec.op_id,
-                        },
-                    ));
+                    active_journal = Some((repo.clone(), rec.op_id));
+                    break;
                 }
             }
             Ok(None) => {}
@@ -177,7 +255,13 @@ pub(crate) async fn revalidate_candidate_before_delete(
         }
     }
 
-    Ok(PreDeleteValidation::Eligible)
+    Ok(evaluate_five_axes(&FiveAxisEvidence {
+        has_active_pin: false,
+        membership_count: 0,
+        policy_reachable: false,
+        active_journal,
+        age_satisfied: true,
+    }))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -235,5 +319,81 @@ pub(crate) async fn execute_guarded_gc_deletion(
             digest: candidate.digest.clone(),
             source,
         }),
+    }
+}
+
+#[cfg(test)]
+mod state_machine_tests {
+    use super::*;
+
+    fn clear_evidence() -> FiveAxisEvidence {
+        FiveAxisEvidence {
+            has_active_pin: false,
+            membership_count: 0,
+            policy_reachable: false,
+            active_journal: None,
+            age_satisfied: true,
+        }
+    }
+
+    #[test]
+    fn five_axes_fail_closed_on_each_axis() {
+        assert_eq!(
+            evaluate_five_axes(&clear_evidence()),
+            PreDeleteValidation::Eligible
+        );
+
+        let mut e = clear_evidence();
+        e.has_active_pin = true;
+        assert_eq!(
+            evaluate_five_axes(&e),
+            PreDeleteValidation::Protected(GcProtectionReason::ActiveUploadPin)
+        );
+
+        let mut e = clear_evidence();
+        e.membership_count = 2;
+        assert_eq!(
+            evaluate_five_axes(&e),
+            PreDeleteValidation::Protected(GcProtectionReason::RepositoryMembership { count: 2 })
+        );
+
+        let mut e = clear_evidence();
+        e.policy_reachable = true;
+        assert_eq!(
+            evaluate_five_axes(&e),
+            PreDeleteValidation::Protected(GcProtectionReason::ManifestOrTagReachable)
+        );
+
+        let mut e = clear_evidence();
+        e.active_journal = Some(("acme/app".into(), "op-1".into()));
+        assert_eq!(
+            evaluate_five_axes(&e),
+            PreDeleteValidation::Protected(GcProtectionReason::ActiveLifecycleJournal {
+                repository: "acme/app".into(),
+                op_id: "op-1".into(),
+            })
+        );
+
+        let mut e = clear_evidence();
+        e.age_satisfied = false;
+        assert_eq!(
+            evaluate_five_axes(&e),
+            PreDeleteValidation::Protected(GcProtectionReason::PolicyAgeProtected)
+        );
+    }
+
+    #[test]
+    fn gc_state_transitions_cover_quarantine_restore_and_delete() {
+        let ok = PreDeleteValidation::Eligible;
+        let prot = PreDeleteValidation::Protected(GcProtectionReason::ActiveUploadPin);
+
+        assert_eq!(transition_gc_state(BlobGcState::Active, &ok), BlobGcState::Eligible);
+        assert_eq!(transition_gc_state(BlobGcState::Active, &prot), BlobGcState::Active);
+        assert_eq!(transition_gc_state(BlobGcState::Eligible, &ok), BlobGcState::Quarantined);
+        assert_eq!(transition_gc_state(BlobGcState::Eligible, &prot), BlobGcState::Active);
+        assert_eq!(transition_gc_state(BlobGcState::Quarantined, &ok), BlobGcState::Deleted);
+        assert_eq!(transition_gc_state(BlobGcState::Quarantined, &prot), BlobGcState::Restored);
+        assert_eq!(transition_gc_state(BlobGcState::Restored, &ok), BlobGcState::Eligible);
+        assert_eq!(transition_gc_state(BlobGcState::Deleted, &prot), BlobGcState::Deleted);
     }
 }

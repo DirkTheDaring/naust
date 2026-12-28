@@ -3,8 +3,9 @@ use crate::registry::digest::Digest;
 use crate::registry::validation::is_valid_repo_name;
 use crate::storage::StorageError;
 use crate::storage::upload_session::{
-    FinalizeOutcome, UploadAppendResult, UploadByteStream, UploadOffsetPrecondition,
-    UploadSessionId, UploadSessionState, UploadStreamError, UploadTransitionError,
+    FinalizeOutcome, PreparedFinalize, UploadAppendResult, UploadByteStream,
+    UploadOffsetPrecondition, UploadSessionId, UploadSessionState, UploadStreamError,
+    UploadTransitionError,
 };
 use crate::upload_lifecycle::state::{StateTokenError, UploadStateData};
 use std::sync::Arc;
@@ -159,6 +160,217 @@ pub struct FinalizeResult {
     pub digest: Digest,
     pub size: u64,
     pub already_existed: bool,
+}
+
+/// Zero-cost typestate pipeline enforcing the load-bearing 7-step blob upload
+/// finalization order at compile time:
+/// 1. `begin` (`PreparedStage`)
+/// 2. `heal_ref_index` (`IndexHealedStage`) — MUST precede pin gate
+/// 3. `acquire_pin` (`PinnedStage`)
+/// 4. `mark_index_dirty` (`DirtyMarkedStage`)
+/// 5. `commit_under_guard` (`CommittedStage`, holds `MutationGuard`)
+/// 6. `update_and_flush_index` (`IndexUpdatedStage`, drops `MutationGuard`)
+/// 7. `release_pin_and_finish` (`FinalizeResult`)
+struct FinalizePipeline<S> {
+    prepared: PreparedFinalize,
+    state: S,
+}
+
+struct PreparedStage;
+struct IndexHealedStage;
+struct PinnedStage {
+    pin_guard: Option<PinLeaseGuard>,
+}
+struct DirtyMarkedStage {
+    pin_guard: Option<PinLeaseGuard>,
+}
+struct CommittedStage {
+    pin_guard: Option<PinLeaseGuard>,
+    outcome: FinalizeOutcome,
+    _mutation_guard: crate::consistency::MutationGuard,
+}
+struct IndexUpdatedStage {
+    pin_guard: Option<PinLeaseGuard>,
+    outcome: FinalizeOutcome,
+}
+
+impl FinalizePipeline<PreparedStage> {
+    async fn begin(
+        storage: &Arc<dyn crate::storage::BlobUploadCoordinatorStoragePort>,
+        session: &UploadSessionId,
+        trailing_stream: Option<UploadByteStream>,
+        expected_digest: &Digest,
+        max_upload_bytes: u64,
+        abort_on_digest_mismatch: bool,
+    ) -> Result<Self, CoordinatorError> {
+        let prepared = storage
+            .begin_finalize(
+                session,
+                UploadOffsetPrecondition::CurrentForServerComposedMonolithicOperation,
+                trailing_stream,
+                expected_digest,
+                max_upload_bytes,
+                abort_on_digest_mismatch,
+            )
+            .await?;
+        Ok(Self {
+            prepared,
+            state: PreparedStage,
+        })
+    }
+
+    async fn heal_ref_index(
+        self,
+        storage: &Arc<dyn crate::storage::BlobUploadCoordinatorStoragePort>,
+        ref_index: Option<&Arc<dyn RefIndexPort>>,
+    ) -> Result<FinalizePipeline<IndexHealedStage>, CoordinatorError> {
+        if let Some(idx) = ref_index {
+            idx.ensure_healthy_or_rebuild(storage, true, false)
+                .await
+                .map_err(|e| CoordinatorError::Storage(map_ref_index_error(e)))?;
+        }
+        Ok(FinalizePipeline {
+            prepared: self.prepared,
+            state: IndexHealedStage,
+        })
+    }
+}
+
+impl FinalizePipeline<IndexHealedStage> {
+    async fn acquire_pin(
+        self,
+        ref_index: Option<&Arc<dyn RefIndexPort>>,
+        expected_digest: &Digest,
+        gc_pin_duration_secs: u64,
+    ) -> Result<FinalizePipeline<PinnedStage>, CoordinatorError> {
+        let pin_guard = if let Some(idx) = ref_index {
+            Some(
+                PinLeaseGuard::acquire_and_start(
+                    Arc::clone(idx),
+                    expected_digest,
+                    &self.prepared.operation_id,
+                    gc_pin_duration_secs,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        Ok(FinalizePipeline {
+            prepared: self.prepared,
+            state: PinnedStage { pin_guard },
+        })
+    }
+}
+
+impl FinalizePipeline<PinnedStage> {
+    fn mark_index_dirty(
+        self,
+        ref_index: Option<&Arc<dyn RefIndexPort>>,
+    ) -> Result<FinalizePipeline<DirtyMarkedStage>, CoordinatorError> {
+        if let Some(idx) = ref_index {
+            idx.mark_dirty()
+                .map_err(|e| CoordinatorError::Storage(map_ref_index_error(e)))?;
+        }
+        Ok(FinalizePipeline {
+            prepared: self.prepared,
+            state: DirtyMarkedStage {
+                pin_guard: self.state.pin_guard,
+            },
+        })
+    }
+}
+
+impl FinalizePipeline<DirtyMarkedStage> {
+    async fn commit_under_guard(
+        self,
+        storage: &Arc<dyn crate::storage::BlobUploadCoordinatorStoragePort>,
+        consistency: &crate::consistency::ConsistencyCoordinator,
+    ) -> Result<FinalizePipeline<CommittedStage>, CoordinatorError> {
+        let mut pin_guard = self.state.pin_guard;
+        let mutation_guard = consistency.acquire_mutation().await;
+        let outcome = if let Some(ref mut guard) = pin_guard {
+            tokio::select! {
+                outcome_res = storage.commit_finalize(&self.prepared) => {
+                    outcome_res?
+                }
+                failure_err = guard.wait_for_failure() => {
+                    drop(mutation_guard);
+                    guard.stop().await;
+                    let err = resolve_pin_failure_or_fallback(failure_err);
+                    return Err(CoordinatorError::Storage(err));
+                }
+            }
+        } else {
+            storage.commit_finalize(&self.prepared).await?
+        };
+        Ok(FinalizePipeline {
+            prepared: self.prepared,
+            state: CommittedStage {
+                pin_guard,
+                outcome,
+                _mutation_guard: mutation_guard,
+            },
+        })
+    }
+}
+
+impl FinalizePipeline<CommittedStage> {
+    fn update_and_flush_index(
+        self,
+        ref_index: Option<&Arc<dyn RefIndexPort>>,
+        expected_digest: &Digest,
+        repo: &str,
+    ) -> Result<FinalizePipeline<IndexUpdatedStage>, CoordinatorError> {
+        if let Some(idx) = ref_index {
+            idx.record_membership(expected_digest, repo)
+                .map_err(|e| CoordinatorError::Storage(map_ref_index_error(e)))?;
+            idx.flush()
+                .map_err(|e| CoordinatorError::Storage(map_ref_index_error(e)))?;
+            idx.mark_ready()
+                .map_err(|e| CoordinatorError::Storage(map_ref_index_error(e)))?;
+        }
+        // `_mutation_guard` is dropped here as `self.state` is destructured.
+        Ok(FinalizePipeline {
+            prepared: self.prepared,
+            state: IndexUpdatedStage {
+                pin_guard: self.state.pin_guard,
+                outcome: self.state.outcome,
+            },
+        })
+    }
+}
+
+impl FinalizePipeline<IndexUpdatedStage> {
+    async fn release_pin_and_finish(
+        mut self,
+        expected_digest: &Digest,
+        finalize_grace_secs: u64,
+    ) -> FinalizeResult {
+        if let Some(ref mut guard) = self.state.pin_guard {
+            guard.stop().await;
+            if finalize_grace_secs > 0 && matches!(self.state.outcome, FinalizeOutcome::Published(_))
+            {
+                let until = SystemTime::now() + Duration::from_secs(finalize_grace_secs);
+                if let Err(err) = guard.grace_pin(until) {
+                    tracing::warn!(error = %err, "failed to place finalize grace pin");
+                }
+            }
+            let _ = guard.release_pin();
+        }
+        match self.state.outcome {
+            FinalizeOutcome::Published(meta) => FinalizeResult {
+                digest: expected_digest.clone(),
+                size: meta.size,
+                already_existed: false,
+            },
+            FinalizeOutcome::AlreadyFinalized(meta) => FinalizeResult {
+                digest: expected_digest.clone(),
+                size: meta.size,
+                already_existed: true,
+            },
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -603,112 +815,34 @@ impl BlobUploadCoordinator {
             )));
         }
 
-        // STEP 1: Begin finalize in storage backend (verifies digest against expected, sets Finalizing)
-        let prepared = self
-            .storage
-            .begin_finalize(
-                &session,
-                UploadOffsetPrecondition::CurrentForServerComposedMonolithicOperation,
-                trailing_stream,
-                expected_digest,
-                self.config.max_upload_bytes,
-                self.config.abort_on_digest_mismatch,
-            )
-            .await?;
+        // Execute the 7-step ordered finalization via zero-cost typestate pipeline:
+        // PreparedStage -> IndexHealedStage -> PinnedStage -> DirtyMarkedStage
+        // -> CommittedStage (holds MutationGuard) -> IndexUpdatedStage -> FinalizeResult.
+        let result = FinalizePipeline::begin(
+            &self.storage,
+            &session,
+            trailing_stream,
+            expected_digest,
+            self.config.max_upload_bytes,
+            self.config.abort_on_digest_mismatch,
+        )
+        .await?
+        .heal_ref_index(&self.storage, self.ref_index.as_ref())
+        .await?
+        .acquire_pin(
+            self.ref_index.as_ref(),
+            expected_digest,
+            self.config.gc_pin_duration_secs,
+        )
+        .await?
+        .mark_index_dirty(self.ref_index.as_ref())?
+        .commit_under_guard(&self.storage, &self.consistency)
+        .await?
+        .update_and_flush_index(self.ref_index.as_ref(), expected_digest, repo)?
+        .release_pin_and_finish(expected_digest, self.config.finalize_grace_secs)
+        .await;
 
-        // STEP 2: Ensure the reverse index is healthy BEFORE the pin gate.
-        // The pin acquisition fails closed on an unhealthy index, so the
-        // documented BUILDING/dirty recovery (auto-rebuild) must run first —
-        // with the historical order (pin gate, then heal) a failed rebuild
-        // left blob finalization permanently refusing with "ref-index
-        // unhealthy before acquiring GC pin" while the self-heal four lines
-        // below it was unreachable (the BUILDING-wedge repair; the heal call
-        // itself is unchanged).
-        if let Some(ref idx) = self.ref_index {
-            idx.ensure_healthy_or_rebuild(&self.storage, true, false)
-                .await
-                .map_err(|e| CoordinatorError::Storage(map_ref_index_error(e)))?;
-        }
-
-        // STEP 3: Durably pin the verified digest in BlobRefIndex to protect against concurrent online GC
-        let mut pin_guard = if let Some(ref idx) = self.ref_index {
-            Some(
-                PinLeaseGuard::acquire_and_start(
-                    Arc::clone(idx),
-                    expected_digest,
-                    &prepared.operation_id,
-                    self.config.gc_pin_duration_secs,
-                )
-                .await?,
-            )
-        } else {
-            None
-        };
-
-        // STEP 4: Durably mark reverse index dirty before storage mutation
-        if let Some(ref idx) = self.ref_index {
-            idx.mark_dirty()
-                .map_err(|e| CoordinatorError::Storage(map_ref_index_error(e)))?;
-        }
-
-        // STEP 5: Commit finalize in storage backend under the consistency coordinator
-        let _guard = self.consistency.acquire_mutation().await;
-        let outcome = if let Some(ref mut guard) = pin_guard {
-            tokio::select! {
-                outcome_res = self.storage.commit_finalize(&prepared) => {
-                    outcome_res?
-                }
-                failure_err = guard.wait_for_failure() => {
-                    drop(_guard);
-                    guard.stop().await;
-                    let err = resolve_pin_failure_or_fallback(failure_err);
-                    return Err(CoordinatorError::Storage(err));
-                }
-            }
-        } else {
-            self.storage.commit_finalize(&prepared).await?
-        };
-
-        // STEP 6: Update reverse index, flush, and mark ready
-        if let Some(ref idx) = self.ref_index {
-            idx.record_membership(expected_digest, repo)
-                .map_err(|e| CoordinatorError::Storage(map_ref_index_error(e)))?;
-            idx.flush()
-                .map_err(|e| CoordinatorError::Storage(map_ref_index_error(e)))?;
-            idx.mark_ready()
-                .map_err(|e| CoordinatorError::Storage(map_ref_index_error(e)))?;
-        }
-        drop(_guard);
-
-        // STEP 7: Stop renewal and release the operational pin. Freshly
-        // published content first receives a fixed-TTL grace pin (REQ-012):
-        // pins auto-expire, so no release path is needed for it.
-        if let Some(ref mut guard) = pin_guard {
-            guard.stop().await;
-            if self.config.finalize_grace_secs > 0
-                && matches!(outcome, FinalizeOutcome::Published(_))
-            {
-                let until =
-                    SystemTime::now() + Duration::from_secs(self.config.finalize_grace_secs);
-                if let Err(err) = guard.grace_pin(until) {
-                    tracing::warn!(error = %err, "failed to place finalize grace pin");
-                }
-            }
-            let _ = guard.release_pin();
-        }
-
-        match outcome {
-            FinalizeOutcome::Published(meta) => Ok(FinalizeResult {
-                digest: expected_digest.clone(),
-                size: meta.size,
-                already_existed: false,
-            }),
-            FinalizeOutcome::AlreadyFinalized(meta) => Ok(FinalizeResult {
-                digest: expected_digest.clone(),
-                size: meta.size,
-                already_existed: true,
-            }),
-        }
+        Ok(result)
     }
 
     /// Performs a single-request monolithic upload or fast session creation.

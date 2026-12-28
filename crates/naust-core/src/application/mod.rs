@@ -6,6 +6,7 @@ pub mod manifest;
 pub mod manifest_read;
 pub mod proxy;
 pub mod referrers;
+pub(crate) mod tag_revalidation;
 pub mod tags;
 
 pub use blob::BlobMutationService;
