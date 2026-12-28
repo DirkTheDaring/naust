@@ -1,12 +1,19 @@
-use bytes::Bytes;
+mod cache_index;
+mod egress;
+mod patterns;
+#[cfg(test)]
+mod tests;
+
+pub use patterns::{
+    ProxyAllowedPrefix, ProxyHostPattern, ProxyHostPatternError, ProxyRepoPattern,
+    ProxyRepoPatternError,
+};
+
 use futures_util::StreamExt;
 use reqwest::redirect::Policy;
 use sha2::Digest as _;
 use std::{
     collections::HashMap,
-    fmt,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    str::FromStr,
     sync::Arc,
     time::Duration,
 };
@@ -15,209 +22,12 @@ use url::Url;
 
 use crate::{
     config::{EvictionPolicy, ProxyConfig, ProxyMode, ProxyRepoRule, RedirectPolicy, TagPolicy},
-    registry::canonical_name::{CanonicalRepoName, RepoNameError},
+    registry::canonical_name::CanonicalRepoName,
     registry::digest::Digest,
 };
 
-/// Host pattern for proxy upstream routing.
-///
-/// Invariants:
-/// - `All`: wildcard `*` matches all hosts.
-/// - `DomainWildcard(suffix)`: domain wildcard pattern starting with `*.` (e.g. `*.docker.io`).
-///   Matches subdomains (e.g. `sub.docker.io`, `a.b.docker.io`). Does NOT match bare `docker.io`.
-/// - `Exact(host)`: exact host matching (e.g. `docker.io`, `registry.company.com`).
-///   Case-insensitive ASCII matching.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum ProxyHostPattern {
-    All,
-    DomainWildcard(String),
-    Exact(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum ProxyHostPatternError {
-    #[error("empty proxy host pattern")]
-    Empty,
-    #[error("invalid wildcard in proxy host pattern: '{0}'")]
-    InvalidWildcard(String),
-}
-
-impl ProxyHostPattern {
-    pub fn parse(s: &str) -> Result<Self, ProxyHostPatternError> {
-        let trimmed = s.trim().to_ascii_lowercase();
-        if trimmed.is_empty() {
-            return Err(ProxyHostPatternError::Empty);
-        }
-        if trimmed == "*" {
-            return Ok(Self::All);
-        }
-        if let Some(suffix) = trimmed.strip_prefix("*.") {
-            if suffix.is_empty() || suffix.contains('*') {
-                return Err(ProxyHostPatternError::InvalidWildcard(trimmed));
-            }
-            return Ok(Self::DomainWildcard(suffix.to_string()));
-        }
-        if trimmed.contains('*') {
-            return Err(ProxyHostPatternError::InvalidWildcard(trimmed));
-        }
-        Ok(Self::Exact(trimmed))
-    }
-
-    pub fn matches(&self, host: &str) -> bool {
-        let host_norm = host.trim().to_ascii_lowercase();
-        if host_norm.is_empty() {
-            return false;
-        }
-        match self {
-            Self::All => true,
-            Self::Exact(exact) => exact == &host_norm,
-            Self::DomainWildcard(suffix) => {
-                if host_norm.ends_with(suffix) && host_norm.len() > suffix.len() {
-                    let prefix_part = &host_norm[..host_norm.len() - suffix.len()];
-                    prefix_part.ends_with('.')
-                } else {
-                    false
-                }
-            }
-        }
-    }
-}
-
-impl fmt::Display for ProxyHostPattern {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::All => write!(f, "*"),
-            Self::DomainWildcard(s) => write!(f, "*.{s}"),
-            Self::Exact(s) => write!(f, "{s}"),
-        }
-    }
-}
-
-impl FromStr for ProxyHostPattern {
-    type Err = ProxyHostPatternError;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s)
-    }
-}
-
-/// Repository pattern for proxy routing and caching rules.
-///
-/// Invariants:
-/// - `All`: wildcard `*` matches any repository.
-/// - `Subtree(prefix)`: pattern `prefix/*` (e.g. `library/*`, `org/sub/*`).
-///   Matches repository names strictly under `{prefix}/` (e.g. `library/ubuntu`) and `{prefix}`.
-///   Never matches sibling names (e.g. `library-secret`).
-/// - `Exact(repo)`: pattern `repo` (e.g. `library/ubuntu`).
-///   Matches iff `repo == candidate`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum ProxyRepoPattern {
-    All,
-    Subtree(CanonicalRepoName),
-    Exact(CanonicalRepoName),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum ProxyRepoPatternError {
-    #[error("empty proxy repository pattern")]
-    Empty,
-    #[error("invalid repository name in proxy pattern: {0}")]
-    InvalidRepoName(#[from] RepoNameError),
-    #[error("invalid wildcard syntax in proxy repository pattern: '{0}'")]
-    InvalidSyntax(String),
-}
-
-impl ProxyRepoPattern {
-    pub fn parse(s: &str) -> Result<Self, ProxyRepoPatternError> {
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            return Err(ProxyRepoPatternError::Empty);
-        }
-        if trimmed == "*" {
-            return Ok(Self::All);
-        }
-        if let Some(base) = trimmed.strip_suffix("/*") {
-            if base.is_empty() {
-                return Err(ProxyRepoPatternError::Empty);
-            }
-            let canonical = CanonicalRepoName::parse(base)?;
-            Ok(Self::Subtree(canonical))
-        } else if trimmed.contains('*') {
-            Err(ProxyRepoPatternError::InvalidSyntax(trimmed.to_string()))
-        } else {
-            let canonical = CanonicalRepoName::parse(trimmed)?;
-            Ok(Self::Exact(canonical))
-        }
-    }
-
-    pub fn matches(&self, candidate: &CanonicalRepoName) -> bool {
-        match self {
-            Self::All => true,
-            Self::Exact(exact) => exact == candidate,
-            Self::Subtree(prefix) => {
-                if prefix == candidate {
-                    return true;
-                }
-                let cand_str = candidate.as_str();
-                let prefix_str = prefix.as_str();
-                if cand_str.starts_with(prefix_str) {
-                    let next_byte = cand_str.as_bytes().get(prefix_str.len());
-                    next_byte == Some(&b'/')
-                } else {
-                    false
-                }
-            }
-        }
-    }
-}
-
-impl fmt::Display for ProxyRepoPattern {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::All => write!(f, "*"),
-            Self::Subtree(ns) => write!(f, "{}/*", ns.as_str()),
-            Self::Exact(exact) => write!(f, "{}", exact.as_str()),
-        }
-    }
-}
-
-impl FromStr for ProxyRepoPattern {
-    type Err = ProxyRepoPatternError;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::parse(s)
-    }
-}
-
-/// Allowed repository namespace prefix for proxy safety checks.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ProxyAllowedPrefix(pub CanonicalRepoName);
-
-impl ProxyAllowedPrefix {
-    pub fn parse(s: &str) -> Result<Self, RepoNameError> {
-        let trimmed = s.trim().trim_end_matches('/');
-        let canonical = CanonicalRepoName::parse(trimmed)?;
-        Ok(Self(canonical))
-    }
-
-    pub fn matches(&self, candidate: &CanonicalRepoName) -> bool {
-        let cand_str = candidate.as_str();
-        let prefix_str = self.0.as_str();
-        if cand_str == prefix_str {
-            return true;
-        }
-        if cand_str.starts_with(prefix_str) {
-            let next_byte = cand_str.as_bytes().get(prefix_str.len());
-            next_byte == Some(&b'/')
-        } else {
-            false
-        }
-    }
-}
-
-impl fmt::Display for ProxyAllowedPrefix {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/", self.0.as_str())
-    }
-}
+use cache_index::ProxyCacheIndex;
+use egress::{PrivateIpBlockingResolver, is_blocked_ip, parse_bearer_challenge};
 
 #[derive(Clone)]
 pub struct Proxy {
@@ -230,7 +40,7 @@ pub struct Proxy {
     credential_hosts: Vec<String>,
     upstream_sem: Arc<Semaphore>,
     token_cache: Arc<Mutex<HashMap<String, CachedToken>>>,
-    db: sled::Db,
+    db: ProxyCacheIndex,
     singleflight: Arc<SingleFlight>,
 }
 
@@ -292,7 +102,7 @@ impl Proxy {
             .build()
             .map_err(|e| ProxyError::Internal(e.to_string()))?;
 
-        let db = sled::open(&cfg.index_path).map_err(|e| ProxyError::Internal(e.to_string()))?;
+        let db = ProxyCacheIndex::open(&cfg.index_path)?;
 
         Ok(Some(Self {
             cfg: cfg.clone(),
@@ -791,41 +601,38 @@ impl Proxy {
     pub fn get_tag_meta(&self, repo: &str, tag: &str) -> Option<TagMeta> {
         let key = format!("tagmeta::{repo}::{tag}");
         self.db
-            .get(key)
-            .ok()
-            .flatten()
+            .get(&key)
             .and_then(|v| serde_json::from_slice::<TagMeta>(&v).ok())
     }
 
     pub fn put_tag_meta(&self, repo: &str, tag: &str, meta: &TagMeta) {
         let key = format!("tagmeta::{repo}::{tag}");
         if let Ok(v) = serde_json::to_vec(meta) {
-            let _ = self.db.insert(key, v);
-            let _ = self.db.flush();
+            self.db.insert(&key, &v);
         }
     }
 
     pub fn note_blob_access(&self, digest: &Digest) {
         let key = format!("blobaccess::{}", digest.hex());
         let ts = Self::now_unix();
-        let _ = self.db.insert(key, ts.to_be_bytes().to_vec());
+        self.db.insert(&key, &ts.to_be_bytes());
     }
 
     pub fn note_manifest_access(&self, repo: &str, digest: &Digest) {
         let key = format!("manifestaccess::{repo}::{}", digest.hex());
         let ts = Self::now_unix();
-        let _ = self.db.insert(key, ts.to_be_bytes().to_vec());
+        self.db.insert(&key, &ts.to_be_bytes());
     }
 
     pub fn note_tag_access(&self, repo: &str, tag: &str) {
         let key = format!("tagaccess::{repo}::{tag}");
         let ts = Self::now_unix();
-        let _ = self.db.insert(key, ts.to_be_bytes().to_vec());
+        self.db.insert(&key, &ts.to_be_bytes());
     }
 
     pub fn get_tag_last_access(&self, repo: &str, tag: &str) -> Option<u64> {
         let key = format!("tagaccess::{repo}::{tag}");
-        let v = self.db.get(key).ok().flatten()?;
+        let v = self.db.get(&key)?;
         if v.len() != 8 {
             return None;
         }
@@ -841,22 +648,20 @@ impl Proxy {
 
         let key = format!("manifestrefs::{repo}::{}", digest.hex());
         if let Ok(encoded) = serde_json::to_vec(&refs) {
-            let _ = self.db.insert(key, encoded);
+            self.db.insert(&key, &encoded);
         }
     }
 
     pub fn get_manifest_refs(&self, repo: &str, digest: &Digest) -> Option<ManifestRefs> {
         let key = format!("manifestrefs::{repo}::{}", digest.hex());
         self.db
-            .get(key)
-            .ok()
-            .flatten()
+            .get(&key)
             .and_then(|v| serde_json::from_slice::<ManifestRefs>(&v).ok())
     }
 
     pub fn get_blob_last_access(&self, digest: &Digest) -> Option<u64> {
         let key = format!("blobaccess::{}", digest.hex());
-        let v = self.db.get(key).ok().flatten()?;
+        let v = self.db.get(&key)?;
         if v.len() != 8 {
             return None;
         }
@@ -1163,161 +968,8 @@ impl SingleFlight {
     }
 }
 
-/// IPv4 embedded in the well-known NAT64 prefix `64:ff9b::/96` (RFC 6052).
-fn nat64_well_known_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
-    let o = v6.octets();
-    let well_known = o[0] == 0x00
-        && o[1] == 0x64
-        && o[2] == 0xff
-        && o[3] == 0x9b
-        && o[4..12].iter().all(|b| *b == 0);
-    if well_known {
-        Some(Ipv4Addr::new(o[12], o[13], o[14], o[15]))
-    } else {
-        None
-    }
-}
 
-fn canonical_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4() {
-                return IpAddr::V4(v4);
-            }
-            if let Some(v4) = nat64_well_known_ipv4(v6) {
-                return IpAddr::V4(v4);
-            }
-            IpAddr::V6(v6)
-        }
-        other => other,
-    }
-}
-
-/// Carrier-grade NAT, `100.64.0.0/10` (RFC 6598).
-fn is_cgnat(v4: Ipv4Addr) -> bool {
-    let o = v4.octets();
-    o[0] == 100 && (64..128).contains(&o[1])
-}
-
-fn is_blocked_ip(ip: IpAddr) -> bool {
-    match canonical_ip(ip) {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || is_cgnat(v4)
-                || v4.is_link_local()
-                || v4.is_broadcast()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unique_local()
-                || v6.is_unicast_link_local()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-        }
-    }
-}
-
-/// DNS resolver that never returns a blocked address. reqwest connects to
-/// these results, so a later lookup cannot rebind onto a private IP.
-struct PrivateIpBlockingResolver;
-
-impl reqwest::dns::Resolve for PrivateIpBlockingResolver {
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_owned();
-        Box::pin(async move {
-            let looked_up = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { Box::new(err) })?;
-            let allowed: Vec<SocketAddr> = looked_up
-                .filter(|addr| !is_blocked_ip(addr.ip()))
-                .map(|mut addr| {
-                    addr.set_port(0);
-                    addr
-                })
-                .collect();
-            if allowed.is_empty() {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionAborted,
-                    "resolved addresses are blocked by private-network policy",
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            Ok(Box::new(allowed.into_iter()) as reqwest::dns::Addrs)
-        })
-    }
-}
-
-#[allow(dead_code)]
-async fn read_response_limited(resp: reqwest::Response, limit: usize) -> Result<Bytes, ProxyError> {
-    if let Some(len) = resp.content_length()
-        && len > limit as u64
-    {
-        return Err(ProxyError::TooLarge);
-    }
-
-    let initial_capacity = resp
-        .content_length()
-        .unwrap_or(0)
-        .min(limit as u64)
-        .min(1024 * 1024) as usize;
-    let mut buf: Vec<u8> = Vec::with_capacity(initial_capacity);
-    let mut stream = resp.bytes_stream();
-    while let Some(next) = stream.next().await {
-        let chunk = next.map_err(|e| ProxyError::Upstream(e.to_string()))?;
-        if chunk.is_empty() {
-            continue;
-        }
-        if buf.len().saturating_add(chunk.len()) > limit {
-            return Err(ProxyError::TooLarge);
-        }
-        buf.extend_from_slice(&chunk);
-    }
-    Ok(Bytes::from(buf))
-}
-
-#[derive(Debug)]
-struct BearerChallenge {
-    realm: String,
-    service: String,
-    scope: Option<String>,
-}
-
-fn parse_bearer_challenge(header: &str) -> Option<BearerChallenge> {
-    // Example: Bearer realm="https://auth.docker.io/token",service="registry.docker.io",scope="repository:library/alpine:pull"
-    let header = header.trim();
-    if !header.to_ascii_lowercase().starts_with("bearer ") {
-        return None;
-    }
-    let rest = header[7..].trim();
-    let mut realm = None;
-    let mut service = None;
-    let mut scope = None;
-    for part in rest.split(',') {
-        let part = part.trim();
-        let (k, v) = part.split_once('=')?;
-        let k = k.trim().to_ascii_lowercase();
-        let mut v = v.trim().to_string();
-        if v.starts_with('"') && v.ends_with('"') && v.len() >= 2 {
-            v = v[1..v.len() - 1].to_string();
-        }
-        match k.as_str() {
-            "realm" => realm = Some(v),
-            "service" => service = Some(v),
-            "scope" => scope = Some(v),
-            _ => {}
-        }
-    }
-    Some(BearerChallenge {
-        realm: realm?,
-        service: service?,
-        scope,
-    })
-}
-
-/// Core upstream seam (ADR-010 §2.2): the application layer consumes the
+/// Core upstream seam (ADR-010 §2.2): the application layer consumes this
 /// engine exclusively through this impl.
 #[async_trait::async_trait]
 impl crate::upstream::UpstreamFetcher for Proxy {
@@ -1404,206 +1056,3 @@ impl crate::cache_eviction::ManifestRefLookup for Proxy {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    fn create_test_proxy() -> (Proxy, TempDir) {
-        let temp_dir = TempDir::new().unwrap();
-        let db_path = temp_dir.path().join("proxy.db");
-        let cfg = ProxyConfig {
-            enabled: true,
-            mode: ProxyMode::Allowlist,
-            upstream_base_url: Some("http://localhost:5000".to_string()),
-            upstream_username: None,
-            upstream_password: None,
-            allowed_upstream_hosts: vec!["localhost".to_string()],
-            token_realm_hosts: vec!["auth.example.test".to_string()],
-            allowed_repo_prefixes: vec![],
-            block_private_networks: false,
-            redirect_policy: RedirectPolicy::AnyPublic,
-            max_concurrent_upstream: 10,
-            index_path: db_path,
-            cache_fs_root: None,
-            cache_s3_prefix: None,
-            gc_interval_secs: 0,
-            scrub_enabled: false,
-            scrub_interval_secs: 0,
-            scrub_max_files_per_run: 0,
-            max_cache_bytes: None,
-            repo_rules: vec![],
-            upstreams: vec![],
-            routing_proxy_hosts: vec![],
-            routing_trust_x_forwarded_host: false,
-        };
-        let proxy = Proxy::new(&cfg).unwrap().unwrap();
-        (proxy, temp_dir)
-    }
-
-    #[test]
-    fn mapped_ipv4_addresses_are_blocked_like_ipv4() {
-        let mapped_loopback: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
-        let mapped_link_local: IpAddr = "::ffff:169.254.169.254".parse().unwrap();
-        let mapped_public: IpAddr = "::ffff:1.1.1.1".parse().unwrap();
-        let public_v6: IpAddr = "2606:4700:4700::1111".parse().unwrap();
-        assert!(is_blocked_ip(mapped_loopback));
-        assert!(is_blocked_ip(mapped_link_local));
-        assert!(!is_blocked_ip(mapped_public));
-        assert!(!is_blocked_ip(public_v6));
-        assert!(is_blocked_ip("127.0.0.1".parse().unwrap()));
-    }
-
-    #[test]
-    fn nat64_to_a_blocked_ipv4_and_cgnat_are_blocked() {
-        let nat64_loopback: IpAddr = "64:ff9b::7f00:1".parse().unwrap();
-        let nat64_private: IpAddr = "64:ff9b::c0a8:1".parse().unwrap();
-        let nat64_public: IpAddr = "64:ff9b::101:101".parse().unwrap();
-        let cgnat_low: IpAddr = "100.64.0.1".parse().unwrap();
-        let cgnat_high: IpAddr = "100.127.255.1".parse().unwrap();
-        let below_cgnat: IpAddr = "100.63.255.255".parse().unwrap();
-        let above_cgnat: IpAddr = "100.128.0.1".parse().unwrap();
-        assert!(is_blocked_ip(nat64_loopback));
-        assert!(is_blocked_ip(nat64_private));
-        assert!(!is_blocked_ip(nat64_public));
-        assert!(is_blocked_ip(cgnat_low));
-        assert!(is_blocked_ip(cgnat_high));
-        assert!(!is_blocked_ip(below_cgnat));
-        assert!(!is_blocked_ip(above_cgnat));
-    }
-
-    #[test]
-    fn token_realm_hosts_are_explicit() {
-        let (proxy, _temp) = create_test_proxy();
-        assert!(proxy.is_token_realm_host_allowed("localhost"));
-        assert!(proxy.is_token_realm_host_allowed("auth.example.test"));
-        assert!(!proxy.is_token_realm_host_allowed("evil.example.test"));
-        assert!(!proxy.is_token_realm_host_allowed("auth.docker.io"));
-    }
-
-    #[test]
-    fn content_allowlist_hosts_are_not_credential_hosts() {
-        let temp_dir = TempDir::new().unwrap();
-        let cfg = ProxyConfig {
-            enabled: true,
-            mode: ProxyMode::Allowlist,
-            upstream_base_url: Some("https://registry.example.test".to_string()),
-            upstream_username: Some("user".to_string()),
-            upstream_password: Some("secret".to_string()),
-            allowed_upstream_hosts: vec![
-                "registry.example.test".to_string(),
-                "cdn.example.test".to_string(),
-            ],
-            token_realm_hosts: vec!["auth.example.test".to_string()],
-            allowed_repo_prefixes: vec![],
-            block_private_networks: false,
-            redirect_policy: RedirectPolicy::SameHost,
-            max_concurrent_upstream: 10,
-            index_path: temp_dir.path().join("proxy.db"),
-            cache_fs_root: None,
-            cache_s3_prefix: None,
-            gc_interval_secs: 0,
-            scrub_enabled: false,
-            scrub_interval_secs: 0,
-            scrub_max_files_per_run: 0,
-            max_cache_bytes: None,
-            repo_rules: vec![],
-            upstreams: vec![],
-            routing_proxy_hosts: vec![],
-            routing_trust_x_forwarded_host: false,
-        };
-        let proxy = Proxy::new(&cfg).unwrap().unwrap();
-        assert!(
-            proxy
-                .upstream_host_allow
-                .iter()
-                .any(|h| h == "cdn.example.test")
-        );
-        assert!(proxy.is_token_realm_host_allowed("registry.example.test"));
-        assert!(proxy.is_token_realm_host_allowed("auth.example.test"));
-        assert!(!proxy.is_token_realm_host_allowed("cdn.example.test"));
-    }
-
-    #[test]
-    fn test_index_manifest_handles_oci_artifact_blobs_and_subject() {
-        let (proxy, _temp) = create_test_proxy();
-        let repo = "library/artifact";
-        let digest = Digest::parse(
-            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        )
-        .unwrap();
-        let blob_digest = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        let subject_digest =
-            "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
-
-        let artifact_json = serde_json::json!({
-            "schemaVersion": 2,
-            "mediaType": "application/vnd.oci.artifact.manifest.v1+json",
-            "blobs": [{ "digest": blob_digest }],
-            "subject": { "digest": subject_digest }
-        });
-        let bytes = serde_json::to_vec(&artifact_json).unwrap();
-
-        proxy.index_manifest(repo, &digest, &bytes);
-        let refs = proxy
-            .get_manifest_refs(repo, &digest)
-            .expect("indexed refs");
-
-        let blob_refs: Vec<String> = refs.blob_references().map(|d| d.as_str()).collect();
-        assert_eq!(blob_refs, vec![blob_digest]);
-
-        let manifest_refs: Vec<String> = refs.manifest_references().map(|d| d.as_str()).collect();
-        assert_eq!(manifest_refs, vec![subject_digest]);
-    }
-
-    #[test]
-    fn test_index_manifest_handles_image_manifest_and_index() {
-        let (proxy, _temp) = create_test_proxy();
-        let repo = "library/image";
-        let img_digest = Digest::parse(
-            "sha256:1111111111111111111111111111111111111111111111111111111111111111",
-        )
-        .unwrap();
-        let cfg_digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
-        let layer_digest =
-            "sha256:3333333333333333333333333333333333333333333333333333333333333333";
-
-        let img_json = serde_json::json!({
-            "schemaVersion": 2,
-            "config": { "digest": cfg_digest },
-            "layers": [{ "digest": layer_digest }]
-        });
-        proxy.index_manifest(repo, &img_digest, &serde_json::to_vec(&img_json).unwrap());
-
-        let refs = proxy
-            .get_manifest_refs(repo, &img_digest)
-            .expect("indexed image refs");
-        let blob_refs: Vec<String> = refs.blob_references().map(|d| d.as_str()).collect();
-        assert_eq!(blob_refs, vec![cfg_digest, layer_digest]);
-    }
-
-    #[test]
-    fn test_index_manifest_rejects_malformed_and_does_not_index_partial_graph() {
-        let (proxy, _temp) = create_test_proxy();
-        let repo = "library/malformed";
-        let digest = Digest::parse(
-            "sha256:1111111111111111111111111111111111111111111111111111111111111111",
-        )
-        .unwrap();
-
-        // Mixed valid and invalid layer digest
-        let malformed_json = serde_json::json!({
-            "schemaVersion": 2,
-            "config": { "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222" },
-            "layers": [
-                { "digest": "sha256:invalid-hex" }
-            ]
-        });
-        proxy.index_manifest(repo, &digest, &serde_json::to_vec(&malformed_json).unwrap());
-
-        assert!(
-            proxy.get_manifest_refs(repo, &digest).is_none(),
-            "malformed manifest must not be indexed in proxy db"
-        );
-    }
-}

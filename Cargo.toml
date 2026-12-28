@@ -35,12 +35,12 @@ futures-util = "0.3"
 hex = "0.4"
 hmac = "0.13"
 libc = "0.2"
+redb = "5"
 regex = "1"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
-sled = "0.34"
 tempfile = "3"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting"] }
@@ -76,7 +76,7 @@ clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "json", "stream", "query"] }
 regex.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
-sled.workspace = true
+redb.workspace = true
 serde.workspace = true
 serde_ignored = "0.1"
 serde_json.workspace = true

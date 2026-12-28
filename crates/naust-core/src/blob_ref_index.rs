@@ -54,30 +54,258 @@ pub enum RefIndexError {
     NotFound(PathBuf),
 }
 
-impl From<sled::Error> for RefIndexError {
-    fn from(err: sled::Error) -> Self {
-        match err {
-            sled::Error::Io(io_err) => Self::Io(io_err),
-            sled::Error::Corruption { .. } => Self::Corrupt(err.to_string()),
-            sled::Error::Unsupported(_) => Self::Configuration(err.to_string()),
-            sled::Error::ReportableBug(_) | sled::Error::CollectionNotFound(_) => {
-                Self::Internal(err.to_string())
-            }
+use redb::{ReadableDatabase, ReadableTable, TableDefinition};
+
+const TABLE_META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta");
+const TABLE_TAG_TO_ROOT: TableDefinition<&[u8], &[u8]> = TableDefinition::new("tag_to_root");
+const TABLE_ROOT_COUNTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("root_counts");
+const TABLE_REPO_ROOTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("repo_roots");
+const TABLE_REV_EDGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("rev_edges");
+const TABLE_PINS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("pins");
+const TABLE_REPO_MEMBERSHIPS: TableDefinition<&[u8], &[u8]> =
+    TableDefinition::new("repo_memberships");
+
+const REDB_FILENAME: &str = "index.redb";
+
+fn map_redb_storage_error(err: redb::StorageError) -> RefIndexError {
+    match err {
+        redb::StorageError::Io(io_err) => RefIndexError::Io(io_err),
+        redb::StorageError::Corrupted(msg) => RefIndexError::Corrupt(msg),
+        redb::StorageError::Unsupported => {
+            RefIndexError::Configuration("redb unsupported storage operation".to_string())
         }
+        other => RefIndexError::Internal(other.to_string()),
+    }
+}
+
+impl From<redb::StorageError> for RefIndexError {
+    fn from(err: redb::StorageError) -> Self {
+        map_redb_storage_error(err)
+    }
+}
+
+impl From<redb::DatabaseError> for RefIndexError {
+    fn from(err: redb::DatabaseError) -> Self {
+        match err {
+            redb::DatabaseError::Storage(se) => map_redb_storage_error(se),
+            redb::DatabaseError::DatabaseAlreadyOpen => {
+                RefIndexError::Internal(err.to_string())
+            }
+            redb::DatabaseError::UpgradeRequired(_) => {
+                RefIndexError::Configuration(err.to_string())
+            }
+            other => RefIndexError::Internal(other.to_string()),
+        }
+    }
+}
+
+impl From<redb::TransactionError> for RefIndexError {
+    fn from(err: redb::TransactionError) -> Self {
+        match err {
+            redb::TransactionError::Storage(se) => map_redb_storage_error(se),
+            other => RefIndexError::Internal(other.to_string()),
+        }
+    }
+}
+
+impl From<redb::TableError> for RefIndexError {
+    fn from(err: redb::TableError) -> Self {
+        match err {
+            redb::TableError::Storage(se) => map_redb_storage_error(se),
+            other => RefIndexError::Internal(other.to_string()),
+        }
+    }
+}
+
+impl From<redb::CommitError> for RefIndexError {
+    fn from(err: redb::CommitError) -> Self {
+        match err {
+            redb::CommitError::Storage(se) => map_redb_storage_error(se),
+            other => RefIndexError::Internal(other.to_string()),
+        }
+    }
+}
+
+/// Thin ACID handle around the shared `redb::Database` (writes commit durably).
+#[derive(Clone)]
+struct RedbDb {
+    inner: Arc<redb::Database>,
+}
+
+impl RedbDb {
+    fn flush(&self) -> Result<(), RefIndexError> {
+        // Every redb write transaction commits durably on disk; flush is a no-op.
+        let _ = &self.inner;
+        Ok(())
+    }
+}
+
+/// Thin byte-slice table adapter over a `redb::Database` table.
+#[derive(Clone)]
+struct RedbTree {
+    db: Arc<redb::Database>,
+    def: TableDefinition<'static, &'static [u8], &'static [u8]>,
+}
+
+impl RedbTree {
+    fn get(&self, key: impl AsRef<[u8]>) -> Result<Option<Vec<u8>>, RefIndexError> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(self.def)?;
+        Ok(table.get(key.as_ref())?.map(|g| g.value().to_vec()))
+    }
+
+    fn contains_key(&self, key: impl AsRef<[u8]>) -> Result<bool, RefIndexError> {
+        let txn = self.db.begin_read()?;
+        let table = txn.open_table(self.def)?;
+        Ok(table.get(key.as_ref())?.is_some())
+    }
+
+    fn insert(
+        &self,
+        key: impl AsRef<[u8]>,
+        value: impl AsRef<[u8]>,
+    ) -> Result<Option<Vec<u8>>, RefIndexError> {
+        let txn = self.db.begin_write()?;
+        let prev = {
+            let mut table = txn.open_table(self.def)?;
+            table
+                .insert(key.as_ref(), value.as_ref())?
+                .map(|g| g.value().to_vec())
+        };
+        txn.commit()?;
+        Ok(prev)
+    }
+
+    fn remove(&self, key: impl AsRef<[u8]>) -> Result<Option<Vec<u8>>, RefIndexError> {
+        let txn = self.db.begin_write()?;
+        let prev = {
+            let mut table = txn.open_table(self.def)?;
+            table.remove(key.as_ref())?.map(|g| g.value().to_vec())
+        };
+        txn.commit()?;
+        Ok(prev)
+    }
+
+    fn clear(&self) -> Result<(), RefIndexError> {
+        let txn = self.db.begin_write()?;
+        let _ = txn.delete_table(self.def)?;
+        {
+            let _ = txn.open_table(self.def)?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    fn iter(&self) -> std::vec::IntoIter<Result<(Vec<u8>, Vec<u8>), RefIndexError>> {
+        let res = (|| -> Result<Vec<(Vec<u8>, Vec<u8>)>, RefIndexError> {
+            let txn = self.db.begin_read()?;
+            let table = txn.open_table(self.def)?;
+            let mut out = Vec::new();
+            for entry in table.iter()? {
+                let (k, v) = entry?;
+                out.push((k.value().to_vec(), v.value().to_vec()));
+            }
+            Ok(out)
+        })();
+        match res {
+            Ok(rows) => rows.into_iter().map(Ok).collect::<Vec<_>>().into_iter(),
+            Err(err) => vec![Err(err)].into_iter(),
+        }
+    }
+
+    fn scan_prefix(
+        &self,
+        prefix: impl AsRef<[u8]>,
+    ) -> std::vec::IntoIter<Result<(Vec<u8>, Vec<u8>), RefIndexError>> {
+        let prefix = prefix.as_ref();
+        let res = (|| -> Result<Vec<(Vec<u8>, Vec<u8>)>, RefIndexError> {
+            let txn = self.db.begin_read()?;
+            let table = txn.open_table(self.def)?;
+            let mut out = Vec::new();
+            for entry in table.range(prefix..)? {
+                let (k, v) = entry?;
+                let kb = k.value();
+                if !kb.starts_with(prefix) {
+                    break;
+                }
+                out.push((kb.to_vec(), v.value().to_vec()));
+            }
+            Ok(out)
+        })();
+        match res {
+            Ok(rows) => rows.into_iter().map(Ok).collect::<Vec<_>>().into_iter(),
+            Err(err) => vec![Err(err)].into_iter(),
+        }
+    }
+
+    fn update_and_fetch<F>(
+        &self,
+        key: impl AsRef<[u8]>,
+        mut f: F,
+    ) -> Result<Option<Vec<u8>>, RefIndexError>
+    where
+        F: FnMut(Option<&[u8]>) -> Option<Vec<u8>>,
+    {
+        let key = key.as_ref();
+        let txn = self.db.begin_write()?;
+        let new_val = {
+            let mut table = txn.open_table(self.def)?;
+            let old = table.get(key)?.map(|g| g.value().to_vec());
+            let next = f(old.as_deref());
+            match &next {
+                Some(v) => {
+                    table.insert(key, v.as_slice())?;
+                }
+                None => {
+                    table.remove(key)?;
+                }
+            }
+            next
+        };
+        txn.commit()?;
+        Ok(new_val)
+    }
+
+    fn fetch_and_update<F>(
+        &self,
+        key: impl AsRef<[u8]>,
+        mut f: F,
+    ) -> Result<Option<Vec<u8>>, RefIndexError>
+    where
+        F: FnMut(Option<&[u8]>) -> Option<Vec<u8>>,
+    {
+        let key = key.as_ref();
+        let txn = self.db.begin_write()?;
+        let old_val = {
+            let mut table = txn.open_table(self.def)?;
+            let old = table.get(key)?.map(|g| g.value().to_vec());
+            let next = f(old.as_deref());
+            match &next {
+                Some(v) => {
+                    table.insert(key, v.as_slice())?;
+                }
+                None => {
+                    table.remove(key)?;
+                }
+            }
+            old
+        };
+        txn.commit()?;
+        Ok(old_val)
     }
 }
 
 #[derive(Clone)]
 pub struct BlobRefIndex {
-    db: sled::Db,
-    meta: sled::Tree,
-    tag_to_root: sled::Tree,
-    root_counts: sled::Tree,
+    db: RedbDb,
+    meta: RedbTree,
+    tag_to_root: RedbTree,
+    root_counts: RedbTree,
     /// Per-repository root provenance: `repo \0 digest` -> (manifest flag, tag_refs).
-    repo_roots: sled::Tree,
-    rev_edges: sled::Tree,
-    pins: sled::Tree,
-    repo_memberships: sled::Tree,
+    repo_roots: RedbTree,
+    rev_edges: RedbTree,
+    pins: RedbTree,
+    repo_memberships: RedbTree,
     fail_mark_dirty: Arc<std::sync::atomic::AtomicBool>,
     fail_mark_ready: Arc<std::sync::atomic::AtomicBool>,
     /// Test-only discovery-limit override; production code never sets this
@@ -282,25 +510,52 @@ impl DiscoveryBudget {
 }
 
 impl BlobRefIndex {
+    fn db_file_path(path: &Path) -> PathBuf {
+        if path.is_file() {
+            path.to_path_buf()
+        } else {
+            path.join(REDB_FILENAME)
+        }
+    }
+
     pub fn open(path: PathBuf) -> Result<Self, RefIndexError> {
-        let db = sled::open(path)?;
-        let meta = db.open_tree("meta")?;
-        let tag_to_root = db.open_tree("tag_to_root")?;
-        let root_counts = db.open_tree("root_counts")?;
-        let repo_roots = db.open_tree("repo_roots")?;
-        let rev_edges = db.open_tree("rev_edges")?;
-        let pins = db.open_tree("pins")?;
-        let repo_memberships = db.open_tree("repo_memberships")?;
+        let db_file = if path.is_file() {
+            path
+        } else {
+            std::fs::create_dir_all(&path).map_err(RefIndexError::Io)?;
+            path.join(REDB_FILENAME)
+        };
+        let inner = Arc::new(redb::Database::create(&db_file)?);
+
+        // Pre-create all 7 tables in one write transaction so read transactions never see TableDoesNotExist.
+        {
+            let txn = inner.begin_write()?;
+            let _ = txn.open_table(TABLE_META)?;
+            let _ = txn.open_table(TABLE_TAG_TO_ROOT)?;
+            let _ = txn.open_table(TABLE_ROOT_COUNTS)?;
+            let _ = txn.open_table(TABLE_REPO_ROOTS)?;
+            let _ = txn.open_table(TABLE_REV_EDGES)?;
+            let _ = txn.open_table(TABLE_PINS)?;
+            let _ = txn.open_table(TABLE_REPO_MEMBERSHIPS)?;
+            txn.commit()?;
+        }
+
+        let make_tree = |def| RedbTree {
+            db: Arc::clone(&inner),
+            def,
+        };
 
         Ok(Self {
-            db,
-            meta,
-            tag_to_root,
-            root_counts,
-            repo_roots,
-            rev_edges,
-            pins,
-            repo_memberships,
+            db: RedbDb {
+                inner: Arc::clone(&inner),
+            },
+            meta: make_tree(TABLE_META),
+            tag_to_root: make_tree(TABLE_TAG_TO_ROOT),
+            root_counts: make_tree(TABLE_ROOT_COUNTS),
+            repo_roots: make_tree(TABLE_REPO_ROOTS),
+            rev_edges: make_tree(TABLE_REV_EDGES),
+            pins: make_tree(TABLE_PINS),
+            repo_memberships: make_tree(TABLE_REPO_MEMBERSHIPS),
             fail_mark_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fail_mark_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             test_discovery_limits: Arc::new(std::sync::Mutex::new(None)),
@@ -310,7 +565,7 @@ impl BlobRefIndex {
 
     /// Open an existing index if it exists on disk, returning NotFound without creating files if absent.
     pub fn open_existing(path: &Path) -> Result<Self, RefIndexError> {
-        if !path.exists() {
+        if !Self::db_file_path(path).exists() {
             return Err(RefIndexError::NotFound(path.to_path_buf()));
         }
         Self::open(path.to_path_buf())
@@ -318,7 +573,7 @@ impl BlobRefIndex {
 
     /// Check health of an index on disk without creating files if absent.
     pub fn check_path_health(path: &Path) -> Result<(), RefIndexError> {
-        if !path.exists() {
+        if !Self::db_file_path(path).exists() {
             return Err(RefIndexError::NotFound(path.to_path_buf()));
         }
         let idx = Self::open(path.to_path_buf())?;
@@ -479,12 +734,12 @@ impl BlobRefIndex {
             .meta
             .get(META_STATE)?
             .ok_or_else(|| RefIndexError::Corrupt("missing state".to_string()))?;
-        if state.as_ref() == META_STATE_DIRTY {
+        if state.as_slice() == META_STATE_DIRTY {
             return Err(RefIndexError::Corrupt(
                 "index marked dirty (rebuild required)".to_string(),
             ));
         }
-        if state.as_ref() != META_STATE_READY {
+        if state.as_slice() != META_STATE_READY {
             return Err(RefIndexError::Corrupt(
                 "index not ready (previous rebuild incomplete?)".to_string(),
             ));
@@ -963,7 +1218,7 @@ impl BlobRefIndex {
             .tag_to_root
             .scan_prefix(prefix)
             .filter_map(|r| r.ok())
-            .filter(|(_k, v)| v.as_ref() == digest_bytes)
+            .filter(|(_k, v)| v.as_slice() == digest_bytes)
             .map(|(k, _v)| k.to_vec())
             .collect();
         for k in tags_to_remove {
@@ -1249,7 +1504,7 @@ impl BlobRefIndex {
         let key = tag_key(repo, tag);
         let prev = self.tag_to_root.insert(&key, new_root_str.as_bytes())?;
         match prev {
-            Some(prev_v) if prev_v.as_ref() == new_root_str.as_bytes() => Ok(()),
+            Some(prev_v) if prev_v.as_slice() == new_root_str.as_bytes() => Ok(()),
             Some(prev_v) => {
                 if let Ok(prev_str) = std::str::from_utf8(&prev_v) {
                     let prev_str = prev_str.to_string();
@@ -1580,28 +1835,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn from_sled_error_maps_all_variants() {
+    fn from_redb_error_maps_all_variants() {
         assert!(matches!(
-            RefIndexError::from(sled::Error::Io(std::io::Error::new(
+            RefIndexError::from(redb::StorageError::Io(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "denied"
             ))),
             RefIndexError::Io(_)
         ));
         assert!(matches!(
-            RefIndexError::from(sled::Error::Corruption { at: None, bt: () }),
+            RefIndexError::from(redb::StorageError::Corrupted("corrupt".to_string())),
             RefIndexError::Corrupt(_)
         ));
         assert!(matches!(
-            RefIndexError::from(sled::Error::Unsupported("unsupported".to_string())),
+            RefIndexError::from(redb::StorageError::Unsupported),
             RefIndexError::Configuration(_)
         ));
         assert!(matches!(
-            RefIndexError::from(sled::Error::ReportableBug("bug".to_string())),
-            RefIndexError::Internal(_)
-        ));
-        assert!(matches!(
-            RefIndexError::from(sled::Error::CollectionNotFound(sled::IVec::from(b"meta"))),
+            RefIndexError::from(redb::StorageError::DatabaseClosed),
             RefIndexError::Internal(_)
         ));
     }
@@ -2513,7 +2764,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(path);
     }
 
-    fn snapshot_tree(tree: &sled::Tree) -> Vec<(Vec<u8>, Vec<u8>)> {
+    fn snapshot_tree(tree: &RedbTree) -> Vec<(Vec<u8>, Vec<u8>)> {
         tree.iter()
             .map(|r| r.expect("iter"))
             .map(|(k, v)| (k.to_vec(), v.to_vec()))
@@ -2971,7 +3222,7 @@ mod tests {
             .get(tag_key(repo, "latest"))
             .unwrap()
             .unwrap();
-        assert_eq!(tag_val.as_ref(), root_index.as_str().as_bytes());
+        assert_eq!(tag_val.as_slice(), root_index.as_str().as_bytes());
 
         // Reverse edges are navigable and blobs are reachable
         assert!(idx.is_blob_referenced(&layer).expect("layer reachable"));
@@ -3332,7 +3583,7 @@ mod tests {
 
         // State remains BUILDING; health check fails
         let state = idx.meta.get(META_STATE).unwrap().unwrap();
-        assert_eq!(state.as_ref(), META_STATE_BUILDING);
+        assert_eq!(state.as_slice(), META_STATE_BUILDING);
 
         let err = idx.check_health().expect_err("should be corrupt/building");
         match err {

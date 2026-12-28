@@ -103,9 +103,9 @@ These six invariants are architectural law — any change that weakens them requ
 - **All new storage/metadata features target `naust-storage-core::ObjectStore`** so `FsStorage` and `S3Storage` stay at parity.
 - **Internal omnibus `Storage` trait** remains an implementation detail inside `naust-core` (never exposed to consumers) and may be retired incrementally as remaining families move onto `ObjectStore` domains.
 
-### 5.2 Local Index Strategy (Retire `sled 0.34`)
-- `sled 0.34` is unmaintained beta software and is Naust's primary long-term durability dependency risk.
-- With `RefIndexPort` now in place ([ADR-023](../adr/adr-023-crate-graph-and-domain-ports.md)), the strategic path is to introduce a **`redb` (pure Rust ACID) or SQLite (WAL)** implementation of `RefIndexPort` — and move the pull-through proxy's cache index onto the same engine — so Naust has **one** actively maintained embedded KV/metadata store and drops `sled` completely.
+### 5.2 Local Index Strategy (`redb 5` — `sled` Retired)
+- Both `BlobRefIndex` (behind `RefIndexPort`) and the pull-through proxy cache index (`src/proxy/cache_index.rs`) run on **`redb 5`** (pure Rust, ACID MVCC transactions, zero C/native dependencies, actively maintained).
+- Unmaintained `sled 0.34` has been completely removed from the workspace and `Cargo.lock`.
 
 ### 5.3 Pull-Through Proxy Strategy
 - Treat pull-through caching as a cohesive, modular server adapter (`src/proxy/{mod,client,egress,patterns,cache_index}.rs`) implementing `naust-core`'s `UpstreamFetcher` and `ManifestRefLookup` ports — not a parallel mini-registry with ad-hoc storage/eviction logic.
@@ -125,8 +125,8 @@ These six invariants are architectural law — any change that weakens them requ
 
 | Horizon | Goal | Key Deliverables | Exit Criteria |
 |---|---|---|---|
-| **Horizon 1: Structural Clarity** *(Current)* | Eliminate remaining monoliths and keep docs/workspace aligned | 1. Unified Cargo workspace (`crates/naust-*`) *(Done)*<br>2. `RefIndexPort` + `ManifestRefLookup` + clean ADR index *(Done)*<br>3. Decompose `src/proxy.rs` into `src/proxy/{mod,client,egress,patterns,cache_index}.rs`<br>4. Keep `docs/architecture/README.md` synced to workspace | Zero server files > 1,000 prod lines (outside `config/mod.rs` loader); `cargo test --workspace` green |
-| **Horizon 2: Durability Modernization** *(Next)* | Eliminate unmaintained `sled 0.34` dependency | 1. Implement `redb` (or SQLite WAL) adapter for `RefIndexPort`<br>2. Migrate proxy cache index to the same store<br>3. Add one-shot auto-rebuild / migration path on startup<br>4. Remove `sled` from `Cargo.toml` | `sled` removed from `Cargo.lock`; crash/adversarial GC & lifecycle suites 100% green |
+| **Horizon 1: Structural Clarity** *(Done)* | Eliminate remaining monoliths and keep docs/workspace aligned | 1. Unified Cargo workspace (`crates/naust-*`) *(Done)*<br>2. `RefIndexPort` + `ManifestRefLookup` + clean ADR index *(Done)*<br>3. Decompose `src/proxy.rs` into `src/proxy/{mod,patterns,egress,cache_index,tests}.rs` *(Done)*<br>4. Keep `docs/architecture/README.md` synced to workspace *(Done)* | All workspace & integration tests green |
+| **Horizon 2: Durability Modernization** *(Done)* | Eliminate unmaintained `sled 0.34` dependency | 1. Migrate `BlobRefIndex` (`RefIndexPort`) to `redb 5` *(Done)*<br>2. Migrate proxy cache index (`src/proxy/cache_index.rs`) to `redb 5` *(Done)*<br>3. Remove `sled` from `Cargo.toml` and `Cargo.lock` *(Done)* | `sled` removed from `Cargo.lock`; crash/adversarial GC & lifecycle suites 100% green |
 | **Horizon 3: Enterprise Self-Hosting** *(Later)* | High-leverage operational features without breaking zero-ops | 1. Stateless OIDC/JWKS verifier in `crates/naust-auth`<br>2. Live RBAC config reload (SIGHUP / watch, matching TLS reload)<br>3. Expanded Prometheus metrics for GC/pin/upload health | Federated CI pulls/pushes work without static robot secrets; zero external DBs added |
 
 ---

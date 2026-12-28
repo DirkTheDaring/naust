@@ -20,12 +20,12 @@ hex.workspace = true
 hmac.workspace = true
 libc.workspace = true
 naust-types.workspace = true
+redb.workspace = true
 regex.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-sled.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "fs", "io-util", "time"] }
