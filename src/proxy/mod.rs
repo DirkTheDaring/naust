@@ -42,52 +42,25 @@ pub struct UpstreamTestResult {
     pub status_code: Option<u16>,
     pub latency_ms: u64,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discovered_token_realm_host: Option<String>,
     pub warnings: Vec<UpstreamWarning>,
 }
 
-/// Evaluates actionable configuration warnings for a proxy upstream (surfaced on both
-/// `GET /_admin/proxy/upstreams` and `POST /_admin/proxy/upstreams/test`).
+/// Evaluates generic, vendor-agnostic configuration warnings for a proxy upstream
+/// (surfaced on both `GET /_admin/proxy/upstreams` and `POST /_admin/proxy/upstreams/test`).
 pub fn evaluate_upstream_warnings(
-    base_url: &str,
     redirect_policy: &str,
     enabled: bool,
     has_routing_matcher: bool,
 ) -> Vec<UpstreamWarning> {
     let mut warnings = Vec::new();
-    let host = Url::parse(base_url.trim())
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-        .unwrap_or_default();
-
-    if host == "k8s.gcr.io" {
-        warnings.push(UpstreamWarning {
-            code: "DEPRECATED_UPSTREAM".to_string(),
-            message: "k8s.gcr.io is retired and redirects to registry.k8s.io; use https://registry.k8s.io instead.".to_string(),
-        });
-    }
-
     let policy = redirect_policy.trim().to_ascii_lowercase();
-    let blocks_cross_host = matches!(policy.as_str(), "same_host" | "disabled");
-    let uses_external_cdn = matches!(
-        host.as_str(),
-        "registry-1.docker.io"
-            | "index.docker.io"
-            | "docker.io"
-            | "ghcr.io"
-            | "quay.io"
-            | "gcr.io"
-            | "registry.k8s.io"
-            | "mcr.microsoft.com"
-            | "public.ecr.aws"
-            | "nvcr.io"
-    ) || host.ends_with(".gcr.io")
-        || host.ends_with(".pkg.dev");
-
-    if blocks_cross_host && uses_external_cdn {
+    if matches!(policy.as_str(), "same_host" | "disabled") {
         warnings.push(UpstreamWarning {
             code: "REDIRECT_POLICY_BLOCKS_CDN".to_string(),
             message: format!(
-                "redirect_policy is '{policy}', which blocks cross-host CDN blob downloads used by {host}; set redirect_policy to 'any_public'."
+                "redirect_policy is '{policy}', which blocks cross-host redirects; OCI registries commonly redirect blob downloads to external CDNs or object storage, so set redirect_policy to 'any_public' unless your upstream serves blobs directly."
             ),
         });
     }
@@ -171,13 +144,7 @@ impl Proxy {
         } else {
             cfg.allowed_upstream_hosts.clone()
         };
-        let mut credential_hosts = vec![upstream_host.clone()];
-        // Docker Hub (`registry-1.docker.io`) serves Bearer tokens from its dedicated
-        // `auth.docker.io` realm; trust it automatically while keeping ADR-015 explicit
-        // allowlisting for all other registries.
-        if upstream_host.eq_ignore_ascii_case("registry-1.docker.io") {
-            credential_hosts.push("auth.docker.io".to_string());
-        }
+        let mut credential_hosts = vec![upstream_host];
         for host in &cfg.token_realm_hosts {
             if !credential_hosts
                 .iter()
@@ -247,6 +214,7 @@ impl Proxy {
             status_code,
             latency_ms: started.elapsed().as_millis() as u64,
             error: Some(msg),
+            discovered_token_realm_host: None,
             warnings: Vec::new(),
         };
 
@@ -307,8 +275,22 @@ impl Proxy {
                 status_code: Some(status.as_u16()),
                 latency_ms: started.elapsed().as_millis() as u64,
                 error: None,
+                discovered_token_realm_host: None,
                 warnings: Vec::new(),
             };
+        }
+
+        if status.is_redirection() {
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("<missing Location>");
+            return fail(
+                format!("upstream returned HTTP {} redirecting to {loc}", status.as_u16()),
+                Some(status.as_u16()),
+                true,
+            );
         }
 
         if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -350,26 +332,44 @@ impl Proxy {
                         .query_pairs_mut()
                         .append_pair("service", &challenge.service);
                 }
-                // ADR-015 / ADR-024: only send Basic credentials to the exact upstream
-                // host, Docker Hub's official `auth.docker.io` realm, or an explicitly
-                // allowlisted `token_realm_hosts` entry (never a naive 2-label suffix match).
+                // ADR-015 / ADR-024: only trust the exact upstream host or an explicitly
+                // allowlisted `token_realm_hosts` entry (zero hardcoded vendor hostnames).
                 let has_credentials = matches!(
                     (username, password),
                     (Some(u), Some(p)) if !u.trim().is_empty() && !p.trim().is_empty()
                 );
-                let realm_trusted_for_creds = realm_host.eq_ignore_ascii_case(host)
-                    || (host.eq_ignore_ascii_case("registry-1.docker.io")
-                        && realm_host.eq_ignore_ascii_case("auth.docker.io"))
+                let discovered_token_realm_host = if !realm_host.is_empty()
+                    && !realm_host.eq_ignore_ascii_case(host)
+                {
+                    Some(realm_host.clone())
+                } else {
+                    None
+                };
+                let realm_allowed = realm_host.eq_ignore_ascii_case(host)
                     || token_realm_hosts
                         .iter()
                         .any(|h| h.eq_ignore_ascii_case(&realm_host));
-                if has_credentials && !realm_trusted_for_creds {
-                    return fail(
-                        "bearer token realm host is not in trusted token_realm_hosts; credentials not sent"
-                            .to_string(),
-                        Some(401),
-                        true,
-                    );
+                let mut warnings = Vec::new();
+                if !realm_allowed {
+                    warnings.push(UpstreamWarning {
+                        code: "TOKEN_REALM_HOST_NOT_ALLOWED".to_string(),
+                        message: format!(
+                            "upstream Bearer auth uses realm host '{realm_host}', which is not in safety.token_realm_hosts; add '{realm_host}' to safety.token_realm_hosts so pulls succeed."
+                        ),
+                    });
+                }
+                if has_credentials && !realm_allowed {
+                    return UpstreamTestResult {
+                        reachable: true,
+                        auth_ok: false,
+                        status_code: Some(401),
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        error: Some(format!(
+                            "bearer token realm host '{realm_host}' is not in safety.token_realm_hosts; credentials not sent"
+                        )),
+                        discovered_token_realm_host,
+                        warnings,
+                    };
                 }
                 let mut treq = client.get(token_url);
                 if has_credentials
@@ -384,13 +384,13 @@ impl Proxy {
                         status_code: Some(tr.status().as_u16()),
                         latency_ms: started.elapsed().as_millis() as u64,
                         error: None,
-                        warnings: Vec::new(),
+                        discovered_token_realm_host,
+                        warnings,
                     },
-                    // Registries like ghcr.io (403) and quay.io (401) reject unscoped
-                    // anonymous `/token` probes even though anonymous public pulls with
-                    // `scope=repository:<repo>:pull` succeed. When no credentials were
-                    // provided, a reachable OCI Bearer token endpoint returning 401/403
-                    // confirms the upstream is healthy for anonymous pull-through.
+                    // Registries that require a per-repository `scope` reject unscoped
+                    // anonymous `/token` probes with 401/403 even though anonymous public
+                    // pulls succeed. When no credentials were provided, a reachable OCI
+                    // Bearer token endpoint returning 401/403 confirms reachability.
                     Ok(tr)
                         if !has_credentials
                             && matches!(
@@ -404,7 +404,8 @@ impl Proxy {
                             status_code: Some(tr.status().as_u16()),
                             latency_ms: started.elapsed().as_millis() as u64,
                             error: None,
-                            warnings: Vec::new(),
+                            discovered_token_realm_host,
+                            warnings,
                         }
                     }
                     Ok(tr) => UpstreamTestResult {
@@ -416,9 +417,18 @@ impl Proxy {
                             "token endpoint returned HTTP {}",
                             tr.status().as_u16()
                         )),
-                        warnings: Vec::new(),
+                        discovered_token_realm_host,
+                        warnings,
                     },
-                    Err(e) => fail(format!("token endpoint failed: {e}"), Some(401), true),
+                    Err(e) => UpstreamTestResult {
+                        reachable: true,
+                        auth_ok: false,
+                        status_code: Some(401),
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        error: Some(format!("token endpoint failed: {e}")),
+                        discovered_token_realm_host,
+                        warnings,
+                    },
                 };
             }
 
@@ -428,6 +438,7 @@ impl Proxy {
                 status_code: Some(401),
                 latency_ms: started.elapsed().as_millis() as u64,
                 error: Some("upstream returned 401 Unauthorized".to_string()),
+                discovered_token_realm_host: None,
                 warnings: Vec::new(),
             };
         }

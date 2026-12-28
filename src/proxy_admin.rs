@@ -280,6 +280,8 @@ pub struct TestUpstreamInput {
     pub block_private_networks: bool,
     #[serde(default)]
     pub redirect_policy: Option<String>,
+    #[serde(default)]
+    pub token_realm_hosts: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1128,7 +1130,6 @@ impl ManagedProxyService {
                 .as_deref()
                 .is_some_and(|p| !p.trim().is_empty());
         let warnings = evaluate_upstream_warnings(
-            &u.base_url,
             &u.safety.redirect_policy,
             u.enabled,
             has_routing_matcher,
@@ -1390,13 +1391,18 @@ impl ManagedProxyService {
                     .redirect_policy
                     .clone()
                     .unwrap_or_else(|| stored.safety.redirect_policy.clone());
-                (u, p, rp, stored.safety.token_realm_hosts.clone())
+                let realms = input
+                    .token_realm_hosts
+                    .clone()
+                    .unwrap_or_else(|| stored.safety.token_realm_hosts.clone());
+                (u, p, rp, realms)
             } else {
                 let rp = input
                     .redirect_policy
                     .clone()
                     .unwrap_or_else(default_redirect_policy_str);
-                (input.username, input.password, rp, Vec::new())
+                let realms = input.token_realm_hosts.clone().unwrap_or_default();
+                (input.username, input.password, rp, realms)
             };
 
         let mut res = Proxy::test_upstream_connection(
@@ -1407,12 +1413,11 @@ impl ManagedProxyService {
             &token_realm_hosts,
         )
         .await;
-        res.warnings = evaluate_upstream_warnings(
-            &input.base_url,
+        res.warnings.extend(evaluate_upstream_warnings(
             &effective_redirect_policy,
             true,
             true,
-        );
+        ));
         Ok(res)
     }
 
