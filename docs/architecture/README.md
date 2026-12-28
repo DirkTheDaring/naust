@@ -1,16 +1,21 @@
 # Current architecture
 
 - **Role:** canonical description of what `naust` implements — components, responsibilities, boundaries, and important flows. Supersedes the archived living inventory (`../outdated/architecture/current-state.md`) and any archived note that disagrees.
-- **Audited code revision:** `master` @ `2718bc16`, **amended 2026-09-26 for the ADR-010 crate split (commits `eafd5c7…9aa1164`)**: topology, layering state, and source paths below reflect the split; flow semantics (§5) and claims marked *(sibling)* were not re-audited and stand as of `2718bc16`.
-- Related: requirements [`../requirements.md`](../requirements.md) · decisions [`../adr/README.md`](../adr/README.md) · remaining work [`../technical-debt.md`](../technical-debt.md) · data model [`data-model.md`](data-model.md) · operations [`../operations.md`](../operations.md). Status of gates/issues lives only in the technical-debt register.
+- **Updated:** 2026-12-28 — reflects the unified Cargo workspace (`crates/naust-*`), `naust-types`, `naust-auth`, `RefIndexPort`, `ManifestRefLookup`, and decomposed `src/supervisor/` + `src/config/` ([ADR-023](../adr/adr-023-crate-graph-and-domain-ports.md), [ADR-024](../adr/adr-024-security-and-trust-boundaries.md)).
+- Related: **north-star strategy [`STRATEGY.md`](STRATEGY.md)** · decisions [`../adr/README.md`](../adr/README.md) · requirements [`../requirements.md`](../requirements.md) · remaining work [`../technical-debt.md`](../technical-debt.md) · data model [`data-model.md`](data-model.md) · operations [`../operations.md`](../operations.md).
 
 ## 1. What the process is
 
-**Two crates in sibling repositories (ADR-010; layout per ADR-012 addendum):** `naust-core` (own repository `DirkTheDaring/naust-core`, path-dep `../naust-core`, 0.1.0, explicitly unstable) holds the registry-object primitives — value types, storage ports + both backends, upload/manifest/membership/GC engines, ref-index, consistency, transport-neutral application services, `policy` types, and the `upstream::UpstreamFetcher` seam. The root package remains the `naust` server binary (0.9.0, edition 2024): HTTP transport, auth/RBAC, config, TLS/ACME, the reqwest proxy engine, CLI, and both composition roots. The server's `lib.rs` re-exports core modules under their historical `naust::…` paths. A boundary gate (`make core-boundary`) plus the compiler enforce that core never references server modules. `naust-core/examples/minimal_registry.rs` demonstrates a complete registry composed from core alone.
+**Unified Cargo workspace (ADR-010, ADR-019, ADR-023):** All internal crates live in one repository under `crates/` sharing `[workspace.dependencies]` and a single root `Cargo.lock`:
+- `crates/naust-types`: pure OCI value types (`CanonicalRepoName`, `Digest`, `RepositoryAccessPattern`).
+- `crates/naust-storage-core`, `crates/naust-storage-fs`, `crates/naust-storage-s3`: domain-free `ObjectStore` contract + Linux `openat2` FS and S3 adapters.
+- `crates/naust-auth`: pure authentication, Argon2id credentials, HMAC-SHA256 tokens, RBAC, and rate limiting (depends only on `naust-types`).
+- `crates/naust-core`: registry-object primitives — storage ports + FS/S3 backends, `RefIndexPort`, upload/manifest/membership/GC/eviction engines, consistency, transport-neutral application services, `policy` types, and `UpstreamFetcher`/`ManifestRefLookup` seams (zero HTTP/auth/CLI/config).
+- Root `naust` (binary + lib, edition 2024): Axum HTTP transport, `src/auth.rs`, `src/config/`, `src/supervisor/`, `src/tls_manager.rs` (with vendored `vendor/acmecert`), `src/proxy.rs`, `src/cli/`, and both composition roots. A boundary gate (`make core-boundary`) plus `rustc` enforce that `naust-core` never references server modules.
 
-One binary with clap subcommands. Inbound HTTP is hand-routed Axum (`/v2`, `/token`, `/_meta`, optional `/_admin/gc`); the `/v2` parser also handles two non-standard extensions — tag delete via `/v2/<name>/tags/reference/<tag>` and `_oci/ext/discover` (`src/http_api/routing.rs`). No OpenAPI or protobuf in tree.
+One binary with clap subcommands. Inbound HTTP is hand-routed Axum (`/v2/{*rest}`, `/token`, `/_meta`, optional `/_admin/gc`); the `/v2` parser also handles tag delete via `/v2/<name>/tags/reference/<tag>` and `_oci/ext/discover` (`src/http_api/routing.rs`). No OpenAPI or protobuf in tree.
 
-Persistence: `FsStorage` or `S3Storage` for content; a sled `BlobRefIndex`; an optional pull-through proxy cache with its own storage root and sled index. Identity/RBAC is config-file only (Basic + HMAC-signed Bearer tokens, robots, users/groups). Path dependencies: `storage-core`/`storage-fs`/`storage-s3` (now consumed by `naust-core`) and `acmecert-core` (server-only) (sibling repos).
+Persistence: `FsStorage` or `S3Storage` for content; a `RefIndexPort` (currently backed by `sled` `BlobRefIndex`); an optional pull-through proxy cache with its own storage root and index. Identity/RBAC is config-file only (Basic + HMAC-signed Bearer tokens, robots, users/groups).
 
 ## 2. Components and dependencies
 
@@ -59,7 +64,7 @@ Evidence for every edge: audit passes A–C (`../outdated/audit/2026-09-19-doc-r
 
 | Component | Responsibility | Key sources |
 |---|---|---|
-| Supervisor | Process lifecycle: TLS/ACME startup provisioning, router construction, worker spawning (reaper, GC scheduler, proxy GC/scrub), graceful shutdown (flush → authority release). Contains zero concrete-storage references | `src/supervisor.rs` |
+| Supervisor | Process lifecycle: TLS/ACME startup (`tls_bootstrap.rs`), router & middleware (`router.rs`), workers (`workers.rs`: reaper, GC scheduler, proxy GC/scrub), graceful shutdown (`mod.rs`). Contains zero concrete-storage references | `src/supervisor/` |
 | Server composition root | 8-phase startup: storage wiring → mutation authority → membership readiness preflight (fail-closed) → ref-index open/heal → proxy init → coordinator + GcService → service assembly → `AppState` | `src/runtime.rs` (`build_server_runtime`, `assemble_application_services`) |
 | CLI composition root | `MaintenanceRuntime` + six-variant `CommandPolicy` (Pure … BreakGlass); strict lock order FsRootLock → RuntimeMutationAuthority; builds its own coordinator per operation | `src/cli/runtime.rs`, `src/cli/policy.rs` |
 | HTTP transport | Parse/auth/delegate/format. Dispatcher (`handlers.rs`) + family handlers (`blobs.rs`/`manifests.rs`/`uploads.rs`); transfer knobs via the `HttpTransferPolicy` snapshot; `/token` → `TokenService`, `/_admin/gc` → `GcAdminService` (ADR-011; KI-26 closed with recorded residues) | `src/http_api/`, `src/token_service.rs`, `src/gc_admin.rs` |

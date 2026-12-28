@@ -95,4 +95,4 @@ naust (server + CLI)     -> naust-core, naust-auth,   (Axum HTTP, reqwest proxy,
 
 ---
 
-Related docs: current architecture [`../architecture/README.md`](../architecture/README.md) · requirements [`../requirements.md`](../requirements.md) · remaining work [`../technical-debt.md`](../technical-debt.md).
+Related docs: **architectural strategy [`../architecture/STRATEGY.md`](../architecture/STRATEGY.md)** · current architecture [`../architecture/README.md`](../architecture/README.md) · requirements [`../requirements.md`](../requirements.md) · remaining work [`../technical-debt.md`](../technical-debt.md).
