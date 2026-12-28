@@ -276,3 +276,40 @@ use std::net::IpAddr;
         assert_eq!(anon_err.status_code, Some(500));
         assert!(anon_err.error.is_some());
     }
+
+    #[test]
+    fn evaluate_upstream_warnings_flags_cdn_redirect_policy_and_deprecated_upstreams() {
+        // Known CDN registry with same_host -> REDIRECT_POLICY_BLOCKS_CDN
+        let w = super::evaluate_upstream_warnings(
+            "https://registry-1.docker.io",
+            "same_host",
+            true,
+            true,
+        );
+        assert_eq!(w.len(), 1);
+        assert_eq!(w[0].code, "REDIRECT_POLICY_BLOCKS_CDN");
+
+        // Same registry with any_public -> no warnings
+        let ok = super::evaluate_upstream_warnings(
+            "https://registry-1.docker.io",
+            "any_public",
+            true,
+            true,
+        );
+        assert!(ok.is_empty());
+
+        // Retired k8s.gcr.io with disabled redirect_policy -> DEPRECATED_UPSTREAM + REDIRECT_POLICY_BLOCKS_CDN
+        let dep = super::evaluate_upstream_warnings("https://k8s.gcr.io", "disabled", true, true);
+        let codes: Vec<&str> = dep.iter().map(|x| x.code.as_str()).collect();
+        assert_eq!(codes, vec!["DEPRECATED_UPSTREAM", "REDIRECT_POLICY_BLOCKS_CDN"]);
+
+        // Enabled upstream with no host or path_prefix -> NO_ROUTING_MATCHER
+        let unroutable = super::evaluate_upstream_warnings(
+            "https://internal.example.com",
+            "same_host",
+            true,
+            false,
+        );
+        assert_eq!(unroutable.len(), 1);
+        assert_eq!(unroutable[0].code, "NO_ROUTING_MATCHER");
+    }

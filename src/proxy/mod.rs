@@ -29,6 +29,12 @@ use crate::{
 pub(crate) use cache_index::ProxyCacheIndex;
 use egress::{PrivateIpBlockingResolver, is_blocked_ip, parse_bearer_challenge};
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct UpstreamWarning {
+    pub code: String,
+    pub message: String,
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct UpstreamTestResult {
     pub reachable: bool,
@@ -36,6 +42,64 @@ pub struct UpstreamTestResult {
     pub status_code: Option<u16>,
     pub latency_ms: u64,
     pub error: Option<String>,
+    pub warnings: Vec<UpstreamWarning>,
+}
+
+/// Evaluates actionable configuration warnings for a proxy upstream (surfaced on both
+/// `GET /_admin/proxy/upstreams` and `POST /_admin/proxy/upstreams/test`).
+pub fn evaluate_upstream_warnings(
+    base_url: &str,
+    redirect_policy: &str,
+    enabled: bool,
+    has_routing_matcher: bool,
+) -> Vec<UpstreamWarning> {
+    let mut warnings = Vec::new();
+    let host = Url::parse(base_url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_default();
+
+    if host == "k8s.gcr.io" {
+        warnings.push(UpstreamWarning {
+            code: "DEPRECATED_UPSTREAM".to_string(),
+            message: "k8s.gcr.io is retired and redirects to registry.k8s.io; use https://registry.k8s.io instead.".to_string(),
+        });
+    }
+
+    let policy = redirect_policy.trim().to_ascii_lowercase();
+    let blocks_cross_host = matches!(policy.as_str(), "same_host" | "disabled");
+    let uses_external_cdn = matches!(
+        host.as_str(),
+        "registry-1.docker.io"
+            | "index.docker.io"
+            | "docker.io"
+            | "ghcr.io"
+            | "quay.io"
+            | "gcr.io"
+            | "registry.k8s.io"
+            | "mcr.microsoft.com"
+            | "public.ecr.aws"
+            | "nvcr.io"
+    ) || host.ends_with(".gcr.io")
+        || host.ends_with(".pkg.dev");
+
+    if blocks_cross_host && uses_external_cdn {
+        warnings.push(UpstreamWarning {
+            code: "REDIRECT_POLICY_BLOCKS_CDN".to_string(),
+            message: format!(
+                "redirect_policy is '{policy}', which blocks cross-host CDN blob downloads used by {host}; set redirect_policy to 'any_public'."
+            ),
+        });
+    }
+
+    if enabled && !has_routing_matcher {
+        warnings.push(UpstreamWarning {
+            code: "NO_ROUTING_MATCHER".to_string(),
+            message: "upstream is enabled but has neither hosts nor path_prefix configured, so no client requests can route to it.".to_string(),
+        });
+    }
+
+    warnings
 }
 
 #[derive(Clone)]
@@ -190,6 +254,7 @@ impl Proxy {
             status_code,
             latency_ms: started.elapsed().as_millis() as u64,
             error: Some(msg),
+            warnings: Vec::new(),
         };
 
         let Ok(url) = Url::parse(base_url.trim()) else {
@@ -249,6 +314,7 @@ impl Proxy {
                 status_code: Some(status.as_u16()),
                 latency_ms: started.elapsed().as_millis() as u64,
                 error: None,
+                warnings: Vec::new(),
             };
         }
 
@@ -321,6 +387,7 @@ impl Proxy {
                         status_code: Some(tr.status().as_u16()),
                         latency_ms: started.elapsed().as_millis() as u64,
                         error: None,
+                        warnings: Vec::new(),
                     },
                     // Registries like ghcr.io (403) and quay.io (401) reject unscoped
                     // anonymous `/token` probes even though anonymous public pulls with
@@ -340,6 +407,7 @@ impl Proxy {
                             status_code: Some(tr.status().as_u16()),
                             latency_ms: started.elapsed().as_millis() as u64,
                             error: None,
+                            warnings: Vec::new(),
                         }
                     }
                     Ok(tr) => UpstreamTestResult {
@@ -351,6 +419,7 @@ impl Proxy {
                             "token endpoint returned HTTP {}",
                             tr.status().as_u16()
                         )),
+                        warnings: Vec::new(),
                     },
                     Err(e) => fail(format!("token endpoint failed: {e}"), Some(401), true),
                 };
@@ -362,6 +431,7 @@ impl Proxy {
                 status_code: Some(401),
                 latency_ms: started.elapsed().as_millis() as u64,
                 error: Some("upstream returned 401 Unauthorized".to_string()),
+                warnings: Vec::new(),
             };
         }
 

@@ -365,7 +365,7 @@ Enabled when `[admin_api] proxy_management_enabled = true` (backed by an atomic,
 #### Upstreams (`/_admin/proxy/upstreams`)
 | Method & Path | Query / Body | Response |
 |---|---|---|
-| `GET /_admin/proxy/upstreams?n=&last=&q=` | Paginated (`Link: rel="next"`), `?q=` searches id/base_url/hosts/path_prefix | `200 OK` `{ "revision", "upstreams": [{ "id", "enabled", "base_url", "hosts", "trust_x_forwarded_host", "path_prefix", "username", "has_password", "max_cache_bytes", "cache_stats": { "used_bytes", "cached_entries" }, "safety": { ... }, "updated_at" }] }` |
+| `GET /_admin/proxy/upstreams?n=&last=&q=` | Paginated (`Link: rel="next"`), `?q=` searches id/base_url/hosts/path_prefix | `200 OK` `{ "revision", "upstreams": [{ "id", "enabled", "base_url", "hosts", "trust_x_forwarded_host", "path_prefix", "username", "has_password", "max_cache_bytes", "cache_stats": { "used_bytes", "cached_entries" }, "safety": { ... }, "warnings": [{ "code", "message" }], "updated_at" }] }` |
 | `POST /_admin/proxy/upstreams` | `{ "id", "enabled": true, "base_url", "hosts": [...], "path_prefix": "dockerhub", "username", "password", "max_cache_bytes", "safety": { ... } }` | `201 Created` `{ "revision", "upstream": { ... } }` (`400` if `id == "test"` or both `hosts` and `path_prefix` empty; `409` on `id`/host/`path_prefix` collision) |
 | `PATCH /_admin/proxy/upstreams/{id}` | Partial update (omit `password` to keep; `"clear_credentials": true` removes creds; `"path_prefix": null` clears prefix) | `200 OK` `{ "revision", "upstream": { ... } }` (hot-swaps live without restart) |
 | `DELETE /_admin/proxy/upstreams/{id}?purge_cache=false` | Optional `purge_cache=true` | `204 No Content` |
@@ -373,10 +373,15 @@ Enabled when `[admin_api] proxy_management_enabled = true` (backed by an atomic,
 #### Test Connection, Policy Overrides & Manual Purge
 | Method & Path | Body | Response |
 |---|---|---|
-| `POST /_admin/proxy/upstreams/test` | `{ "base_url", "username", "password", "upstream_id", "block_private_networks": true }` (reuses stored creds if `upstream_id` given and `password` omitted, only when `base_url` host matches stored upstream — `400` otherwise) | `200 OK` `{ "reachable", "auth_ok", "status_code", "latency_ms", "error" }` (connect-time SSRF-protected, 10s timeout) |
+| `POST /_admin/proxy/upstreams/test` | `{ "base_url", "username", "password", "upstream_id", "block_private_networks": true, "redirect_policy" }` (reuses stored creds and `redirect_policy` if `upstream_id` given and omitted, only when `base_url` host matches stored upstream — `400` otherwise) | `200 OK` `{ "reachable", "auth_ok", "status_code", "latency_ms", "error", "warnings": [{ "code", "message" }] }` (connect-time SSRF-protected, 10s timeout) |
 | `GET /_admin/proxy/repos` | *(none)* | `200 OK` `{ "revision", "repos": [{ "match", "upstream_repo", "tag_policy", "eviction" }] }` |
 | `PUT /_admin/proxy/repos` | `{ "repos": [...] }` | `200 OK` `{ "revision", "repos": [...] }` (rebuilds live proxy wrappers immediately) |
 | `POST /_admin/proxy/upstreams/{id}/purge` | *(none)* | `200 OK` `{ "purged_entries", "reclaimed_bytes" }` (`409 Conflict` if purge/GC is already running for that upstream) |
+
+- **Configuration warnings (`warnings` array on upstreams & `/test`):**
+  - `REDIRECT_POLICY_BLOCKS_CDN`: `redirect_policy` is `"same_host"` or `"disabled"` for a known CDN-redirecting registry (`registry-1.docker.io`, `ghcr.io`, `quay.io`, `gcr.io`, `*.gcr.io`, `registry.k8s.io`, `*.pkg.dev`, `mcr.microsoft.com`, `public.ecr.aws`, `nvcr.io`) — blob downloads will fail unless set to `"any_public"`.
+  - `DEPRECATED_UPSTREAM`: `base_url` points to retired `k8s.gcr.io` (use `https://registry.k8s.io`).
+  - `NO_ROUTING_MATCHER`: upstream is enabled with neither `hosts` nor `path_prefix`.
 
 ---
 

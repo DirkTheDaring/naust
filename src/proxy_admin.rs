@@ -18,6 +18,7 @@ use crate::config::{
 use crate::http_api::handlers::format_rfc3339;
 use crate::proxy::{
     Proxy, ProxyAllowedPrefix, ProxyHostPattern, ProxyRepoPattern, UpstreamTestResult,
+    UpstreamWarning, evaluate_upstream_warnings,
 };
 use crate::registry::canonical_name::CanonicalRepoName;
 use crate::storage::ports::ProxyStoragePort;
@@ -204,6 +205,7 @@ pub struct UpstreamDto {
     pub max_cache_bytes: u64,
     pub cache_stats: CacheStatsDto,
     pub safety: ProxySafetyDto,
+    pub warnings: Vec<UpstreamWarning>,
     pub updated_at: String,
 }
 
@@ -276,6 +278,8 @@ pub struct TestUpstreamInput {
     pub upstream_id: Option<String>,
     #[serde(default = "default_true")]
     pub block_private_networks: bool,
+    #[serde(default)]
+    pub redirect_policy: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1122,6 +1126,16 @@ impl ManagedProxyService {
                 used_bytes: 0,
                 cached_entries: 0,
             });
+        let has_routing_matcher = !u.hosts.is_empty()
+            || u.path_prefix
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty());
+        let warnings = evaluate_upstream_warnings(
+            &u.base_url,
+            &u.safety.redirect_policy,
+            u.enabled,
+            has_routing_matcher,
+        );
         UpstreamDto {
             id: u.id.clone(),
             enabled: u.enabled,
@@ -1134,6 +1148,7 @@ impl ManagedProxyService {
             max_cache_bytes: u.max_cache_bytes,
             cache_stats: stats,
             safety: u.safety.clone(),
+            warnings,
             updated_at: u.updated_at.clone(),
         }
     }
@@ -1350,7 +1365,9 @@ impl ManagedProxyService {
         &self,
         input: TestUpstreamInput,
     ) -> Result<UpstreamTestResult, ProxyAdminError> {
-        let (username, password) = if let Some(ref uid) = input.upstream_id {
+        let (username, password, effective_redirect_policy) = if let Some(ref uid) =
+            input.upstream_id
+        {
             let doc = self.lock_state()?;
             let stored = doc
                 .upstreams
@@ -1373,18 +1390,33 @@ impl ManagedProxyService {
             }
             let u = input.username.or_else(|| stored.username.clone());
             let p = input.password.or_else(|| stored.password.clone());
-            (u, p)
+            let rp = input
+                .redirect_policy
+                .clone()
+                .unwrap_or_else(|| stored.safety.redirect_policy.clone());
+            (u, p, rp)
         } else {
-            (input.username, input.password)
+            let rp = input
+                .redirect_policy
+                .clone()
+                .unwrap_or_else(default_redirect_policy_str);
+            (input.username, input.password, rp)
         };
 
-        Ok(Proxy::test_upstream_connection(
+        let mut res = Proxy::test_upstream_connection(
             &input.base_url,
             username.as_deref(),
             password.as_deref(),
             input.block_private_networks,
         )
-        .await)
+        .await;
+        res.warnings = evaluate_upstream_warnings(
+            &input.base_url,
+            &effective_redirect_policy,
+            true,
+            true,
+        );
+        Ok(res)
     }
 
     pub fn list_repo_rules(&self) -> Result<(u64, Vec<RepoRuleDto>), ProxyAdminError> {
