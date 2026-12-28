@@ -541,10 +541,7 @@ where
                 };
 
             proxy_upstream_engines.push(proxy.clone());
-            proxy_upstreams.push(ProxyTarget {
-                proxy,
-                cache_storage: cache,
-            });
+            proxy_upstreams.push(ProxyTarget::new(proxy, cache));
         }
     }
 

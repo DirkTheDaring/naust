@@ -264,10 +264,7 @@ impl AppState {
         };
         let (target, id) = match (self.proxy.as_ref(), self.proxy_cache.as_ref()) {
             (Some(proxy), Some(cache)) if live.upstreams.is_empty() => (
-                Some(ProxyTarget {
-                    proxy: proxy.clone(),
-                    cache_storage: cache.clone(),
-                }),
+                Some(ProxyTarget::new(proxy.clone(), cache.clone())),
                 Some("default".to_string()),
             ),
             _ => (None, None),

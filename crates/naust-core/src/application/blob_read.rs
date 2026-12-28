@@ -29,6 +29,7 @@ pub struct BlobGetResult {
 pub struct BlobReadService {
     blob_reader: Arc<dyn BlobCasReader>,
     membership_reader: Arc<dyn RepositoryBlobMembershipStorage>,
+    #[allow(dead_code)]
     blob_mutation: Arc<BlobMutationService>,
 }
 
@@ -36,7 +37,8 @@ impl BlobReadService {
     pub fn new(
         blob_reader: Arc<dyn BlobCasReader>,
         membership_reader: Arc<dyn RepositoryBlobMembershipStorage>,
-        blob_mutation: Arc<BlobMutationService>,
+        #[allow(dead_code)]
+    blob_mutation: Arc<BlobMutationService>,
     ) -> Self {
         Self {
             blob_reader,
@@ -93,8 +95,8 @@ impl BlobReadService {
         if let Some(target) = proxy_target {
             if let Ok(meta) = target.cache_storage.head_blob(digest).await {
                 target.proxy.note_blob_access(digest);
-                if let Err(e) = self
-                    .blob_mutation
+                if let Err(e) = target
+                    .cache_blob_mutation
                     .link_proxy_blob_membership(repo, digest)
                     .await
                 {
@@ -203,8 +205,8 @@ impl BlobReadService {
                 open_cas_reader(target.cache_storage.as_blob_reader(), digest, range).await
             {
                 target.proxy.note_blob_access(digest);
-                if let Err(e) = self
-                    .blob_mutation
+                if let Err(e) = target
+                    .cache_blob_mutation
                     .link_proxy_blob_membership(repo, digest)
                     .await
                 {
@@ -232,7 +234,7 @@ impl BlobReadService {
                         &decision,
                         digest,
                         &target.cache_storage,
-                        &self.blob_mutation,
+                        target.cache_blob_mutation.as_ref(),
                     )
                     .await
                     .is_ok()

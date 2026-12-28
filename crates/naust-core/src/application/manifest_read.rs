@@ -35,6 +35,7 @@ pub struct ManifestGetResult {
 pub struct ManifestReadService {
     manifest_reader: Arc<dyn ManifestReader>,
     tag_reader: Arc<dyn TagReader>,
+    #[allow(dead_code)]
     manifest_mutation: Arc<ManifestMutationService>,
     max_request_body_bytes: usize,
     buffered_body_sem: Option<Arc<Semaphore>>,
@@ -44,7 +45,8 @@ impl ManifestReadService {
     pub fn new(
         manifest_reader: Arc<dyn ManifestReader>,
         tag_reader: Arc<dyn TagReader>,
-        manifest_mutation: Arc<ManifestMutationService>,
+        #[allow(dead_code)]
+    manifest_mutation: Arc<ManifestMutationService>,
         max_request_body_bytes: usize,
         buffered_body_sem: Option<Arc<Semaphore>>,
     ) -> Self {
@@ -84,15 +86,16 @@ impl ManifestReadService {
     /// or `Ok(false)` if the local cached manifest remained valid (cache hit).
     async fn ensure_tag_fresh(
         &self,
-        proxy: &dyn crate::upstream::UpstreamFetcher,
+        target: &ProxyTarget,
         decision: &crate::upstream::RepoDecision,
         tag: &str,
         ttl_secs: u64,
         always_revalidate: bool,
     ) -> Result<bool, ManifestReadError> {
+        let proxy = target.proxy.as_ref();
         let now = crate::upstream::now_unix();
-        let current_digest = self
-            .tag_reader
+        let current_digest = target
+            .cache_storage
             .resolve_tag(decision.local_repo.as_str(), tag)
             .await
             .ok();
@@ -115,7 +118,7 @@ impl ManifestReadService {
                     self.max_request_body_bytes,
                     false,
                     None,
-                    &self.manifest_mutation,
+                    target.cache_manifest_mutation.as_ref(),
                 )
                 .await;
             return match res {
@@ -134,7 +137,7 @@ impl ManifestReadService {
                 self.max_request_body_bytes,
                 true,
                 if_none_match,
-                &self.manifest_mutation,
+                target.cache_manifest_mutation.as_ref(),
             )
             .await;
 
@@ -143,8 +146,8 @@ impl ManifestReadService {
                 // If we don't have the manifest locally (or no tag pointer), fetch the body.
                 let mut fetched_body = false;
                 if current_digest.is_none()
-                    || self
-                        .manifest_reader
+                    || target
+                        .cache_storage
                         .head_manifest(
                             decision.local_repo.as_str(),
                             current_digest.as_ref().unwrap(),
@@ -160,7 +163,7 @@ impl ManifestReadService {
                             self.max_request_body_bytes,
                             false,
                             None,
-                            &self.manifest_mutation,
+                            target.cache_manifest_mutation.as_ref(),
                         )
                         .await
                         .map_err(|e| {
@@ -175,8 +178,8 @@ impl ManifestReadService {
                     fetched_body = true;
                 }
 
-                if let Some(d) = self
-                    .tag_reader
+                if let Some(d) = target
+                    .cache_storage
                     .resolve_tag(decision.local_repo.as_str(), tag)
                     .await
                     .ok()
@@ -197,8 +200,8 @@ impl ManifestReadService {
             }
             Ok(crate::upstream::FetchManifestResult::HeadOk { etag, digest, .. }) => {
                 let needs_get = match (&current_digest, &digest) {
-                    (Some(local), Some(up)) if local.hex() == up.hex() => self
-                        .manifest_reader
+                    (Some(local), Some(up)) if local.hex() == up.hex() => target
+                        .cache_storage
                         .head_manifest(decision.local_repo.as_str(), local)
                         .await
                         .is_err(),
@@ -214,7 +217,7 @@ impl ManifestReadService {
                             self.max_request_body_bytes,
                             false,
                             None,
-                            &self.manifest_mutation,
+                            target.cache_manifest_mutation.as_ref(),
                         )
                         .await
                         .map_err(|e| {
@@ -355,7 +358,7 @@ impl ManifestReadService {
                         self.max_request_body_bytes,
                         false,
                         None,
-                        &self.manifest_mutation,
+                        target.cache_manifest_mutation.as_ref(),
                     )
                     .await
                 {
@@ -383,7 +386,7 @@ impl ManifestReadService {
             }
             TagPolicy::TtlSeconds(ttl) => {
                 let fetched = self
-                    .ensure_tag_fresh(target.proxy.as_ref(), &decision, reference, ttl, false)
+                    .ensure_tag_fresh(target, &decision, reference, ttl, false)
                     .await?;
                 match target.cache_storage.resolve_tag(repo, reference).await {
                     Ok(d) => Ok((d, fetched)),
@@ -393,7 +396,7 @@ impl ManifestReadService {
             }
             TagPolicy::AlwaysRevalidate => {
                 let fetched = self
-                    .ensure_tag_fresh(target.proxy.as_ref(), &decision, reference, 0, true)
+                    .ensure_tag_fresh(target, &decision, reference, 0, true)
                     .await?;
                 match target.cache_storage.resolve_tag(repo, reference).await {
                     Ok(d) => Ok((d, fetched)),
@@ -478,7 +481,7 @@ impl ManifestReadService {
                         self.max_request_body_bytes,
                         false,
                         None,
-                        &self.manifest_mutation,
+                        target.cache_manifest_mutation.as_ref(),
                     )
                     .await
                 {
@@ -592,7 +595,7 @@ impl ManifestReadService {
                         self.max_request_body_bytes,
                         false,
                         None,
-                        &self.manifest_mutation,
+                        target.cache_manifest_mutation.as_ref(),
                     )
                     .await
                 {

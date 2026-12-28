@@ -369,6 +369,124 @@ use sha2::Digest as _;
     }
 
     #[async_trait::async_trait]
+    impl crate::storage::ports::ManifestStore for InjectedProxyStorage {
+        async fn put_manifest(
+            &self,
+            name: &str,
+            digest: &Digest,
+            bytes: bytes::Bytes,
+        ) -> Result<crate::storage::ManifestMeta, StorageError> {
+            self.inner.put_manifest(name, digest, bytes).await
+        }
+        async fn delete_manifest(&self, name: &str, digest: &Digest) -> Result<(), StorageError> {
+            self.inner.delete_manifest(name, digest).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::storage::ports::TagStore for InjectedProxyStorage {
+        async fn set_tag(&self, name: &str, tag: &str, digest: &Digest) -> Result<(), StorageError> {
+            self.inner.set_tag(name, tag, digest).await
+        }
+        async fn mutate_tag(
+            &self,
+            name: &str,
+            tag: &str,
+            digest: &Digest,
+            policy: crate::storage::TagMutationPolicy,
+        ) -> Result<crate::storage::TagMutation, StorageError> {
+            self.inner.mutate_tag(name, tag, digest, policy).await
+        }
+        async fn delete_tag(&self, name: &str, tag: &str) -> Result<(), StorageError> {
+            self.inner.delete_tag(name, tag).await
+        }
+        async fn delete_tag_conditional(
+            &self,
+            repo: &str,
+            tag: &str,
+            expected_version: Option<&str>,
+        ) -> Result<crate::storage::ConditionalDeleteResult, StorageError> {
+            self.inner
+                .delete_tag_conditional(repo, tag, expected_version)
+                .await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::storage::ports::ReferrersStore for InjectedProxyStorage {
+        async fn add_referrer(
+            &self,
+            name: &str,
+            subject: &Digest,
+            descriptor: crate::storage::ReferrerDescriptor,
+        ) -> Result<(), StorageError> {
+            self.inner.add_referrer(name, subject, descriptor).await
+        }
+        async fn remove_referrer(
+            &self,
+            name: &str,
+            subject: &Digest,
+            referrer: &Digest,
+        ) -> Result<(), StorageError> {
+            self.inner.remove_referrer(name, subject, referrer).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::storage::ports::LifecycleJournalStore for InjectedProxyStorage {
+        async fn read_lifecycle_journal(
+            &self,
+            repo: &str,
+        ) -> Result<Option<bytes::Bytes>, StorageError> {
+            self.inner.read_lifecycle_journal(repo).await
+        }
+        async fn write_lifecycle_journal(
+            &self,
+            repo: &str,
+            bytes: bytes::Bytes,
+        ) -> Result<(), StorageError> {
+            self.inner.write_lifecycle_journal(repo, bytes).await
+        }
+        async fn delete_lifecycle_journal(&self, repo: &str) -> Result<(), StorageError> {
+            self.inner.delete_lifecycle_journal(repo).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::storage::ports::RepositoryLeaseStore for InjectedProxyStorage {
+        async fn acquire_repo_lease(
+            &self,
+            repo: &str,
+            owner_id: &str,
+            lease_id: &str,
+            ttl_secs: u64,
+        ) -> Result<bool, StorageError> {
+            self.inner
+                .acquire_repo_lease(repo, owner_id, lease_id, ttl_secs)
+                .await
+        }
+        async fn renew_repo_lease(
+            &self,
+            repo: &str,
+            owner_id: &str,
+            lease_id: &str,
+            ttl_secs: u64,
+        ) -> Result<bool, StorageError> {
+            self.inner
+                .renew_repo_lease(repo, owner_id, lease_id, ttl_secs)
+                .await
+        }
+        async fn release_repo_lease(
+            &self,
+            repo: &str,
+            owner_id: &str,
+            lease_id: &str,
+        ) -> Result<(), StorageError> {
+            self.inner.release_repo_lease(repo, owner_id, lease_id).await
+        }
+    }
+
+    #[async_trait::async_trait]
     impl RepositoryCatalogReader for InjectedProxyStorage {
         async fn list_repositories(&self) -> Result<Vec<String>, StorageError> {
             self.inner.as_catalog_reader().list_repositories().await

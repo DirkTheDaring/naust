@@ -928,10 +928,7 @@ fn build_live_state(
                 )
             };
 
-        let target = ProxyTarget {
-            proxy: engine.clone(),
-            cache_storage,
-        };
+        let target = ProxyTarget::new(engine.clone(), cache_storage);
         live_upstreams.push(LiveUpstreamRuntime {
             id: u.id.clone(),
             enabled: u.enabled,

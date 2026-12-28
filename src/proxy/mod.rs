@@ -185,7 +185,13 @@ impl Proxy {
         } else {
             cfg.allowed_upstream_hosts.clone()
         };
-        let mut credential_hosts = vec![upstream_host];
+        let mut credential_hosts = vec![upstream_host.clone()];
+        // Docker Hub (`registry-1.docker.io`) serves Bearer tokens from its dedicated
+        // `auth.docker.io` realm; trust it automatically while keeping ADR-015 explicit
+        // allowlisting for all other registries.
+        if upstream_host.eq_ignore_ascii_case("registry-1.docker.io") {
+            credential_hosts.push("auth.docker.io".to_string());
+        }
         for host in &cfg.token_realm_hosts {
             if !credential_hosts
                 .iter()

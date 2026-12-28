@@ -357,12 +357,19 @@ impl<T: ?Sized + CacheEvictionPort + Send + Sync> CacheEvictionPort for Arc<T> {
 pub trait ProxyStoragePort:
     BlobUploadCoordinatorStoragePort
     + BlobIndexStoragePort
+    + ManifestLifecycleStoragePort
     + ReferrersReader
     + CacheEvictionPort
     + Send
     + Sync
 {
     fn as_blob_upload_coordinator_storage_port(&self) -> &dyn BlobUploadCoordinatorStoragePort;
+    fn as_blob_upload_coordinator_storage_port_arc(
+        self: Arc<Self>,
+    ) -> Arc<dyn BlobUploadCoordinatorStoragePort>;
+    fn as_manifest_lifecycle_storage_port(
+        self: Arc<Self>,
+    ) -> Arc<dyn ManifestLifecycleStoragePort>;
     fn as_catalog_reader(&self) -> &dyn RepositoryCatalogReader;
     fn as_tag_reader(&self) -> &dyn TagReader;
     fn as_referrers_reader(&self) -> &dyn ReferrersReader;
@@ -374,12 +381,24 @@ impl<T> ProxyStoragePort for T
 where
     T: BlobUploadCoordinatorStoragePort
         + BlobIndexStoragePort
+        + ManifestLifecycleStoragePort
         + ReferrersReader
         + CacheEvictionPort
         + Send
-        + Sync,
+        + Sync
+        + 'static,
 {
     fn as_blob_upload_coordinator_storage_port(&self) -> &dyn BlobUploadCoordinatorStoragePort {
+        self
+    }
+    fn as_blob_upload_coordinator_storage_port_arc(
+        self: Arc<Self>,
+    ) -> Arc<dyn BlobUploadCoordinatorStoragePort> {
+        self
+    }
+    fn as_manifest_lifecycle_storage_port(
+        self: Arc<Self>,
+    ) -> Arc<dyn ManifestLifecycleStoragePort> {
         self
     }
     fn as_catalog_reader(&self) -> &dyn RepositoryCatalogReader {
