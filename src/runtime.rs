@@ -128,12 +128,10 @@ pub(crate) fn assemble_application_services(
     let blob_read_service = Arc::new(BlobReadService::new(
         storage_facade.blob_reader(),
         storage_wiring.membership_reader(),
-        blob_service.clone(),
     ));
     let manifest_read_service = Arc::new(ManifestReadService::new(
         storage_wiring.manifest_reader(),
         storage_wiring.tag_reader(),
-        manifest_service.clone(),
         config.max_request_body_bytes,
         buffered_body_sem,
     ));
@@ -741,7 +739,10 @@ where
     };
 
     let (audit_log, audit_log_writer) = if config.audit_log.enabled {
-        let (svc, writer) = crate::audit_log::AuditLogService::open(&config.audit_log)
+        let (svc, writer) = crate::audit_log::AuditLogService::open_with_trusted_proxies(
+            &config.audit_log,
+            config.trusted_proxies.clone(),
+        )
             .map_err(|msg| {
                 crate::storage::StorageError::backend(format!(
                     "audit log initialization failed: {msg}"
@@ -914,7 +915,10 @@ pub(crate) fn build_test_app_state(
         None
     };
     let audit_log = if cfg.audit_log.enabled {
-        let (svc, writer) = crate::audit_log::AuditLogService::open(&cfg.audit_log)
+        let (svc, writer) = crate::audit_log::AuditLogService::open_with_trusted_proxies(
+            &cfg.audit_log,
+            cfg.trusted_proxies.clone(),
+        )
             .expect("audit log store in test");
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let token = tokio_util::sync::CancellationToken::new();

@@ -105,12 +105,10 @@ impl TestServices {
         let blob_read = Arc::new(BlobReadService::new(
             wiring.blob_reader(),
             wiring.membership_reader(),
-            blob_mutation.clone(),
         ));
         let manifest_read = Arc::new(ManifestReadService::new(
             wiring.manifest_reader(),
             wiring.tag_reader(),
-            manifest_mutation.clone(),
             4 * 1024 * 1024,
             Some(Arc::new(tokio::sync::Semaphore::new(10))),
         ));
@@ -180,12 +178,10 @@ impl TestServices {
         let blob_read = Arc::new(BlobReadService::new(
             wiring.blob_reader(),
             wiring.membership_reader(),
-            blob_mutation.clone(),
         ));
         let manifest_read = Arc::new(ManifestReadService::new(
             wiring.manifest_reader(),
             wiring.tag_reader(),
-            manifest_mutation.clone(),
             4 * 1024 * 1024,
             Some(Arc::new(tokio::sync::Semaphore::new(10))),
         ));
@@ -481,10 +477,7 @@ async fn test_blob_read_proxy_miss_verified_publication() {
     let services = TestServices::new_fs().await;
     let proxy = create_test_proxy(upstream_url, TagPolicy::TtlSeconds(3600), &services.temp);
 
-    let proxy_target = ProxyTarget {
-        proxy,
-        cache_storage: services.wiring.proxy_storage(),
-    };
+    let proxy_target = ProxyTarget::new(proxy, services.wiring.proxy_storage());
 
     // First read triggers proxy fetch and verified publication
     let get_res = services
@@ -520,10 +513,7 @@ async fn test_blob_read_proxy_digest_mismatch_fails_closed_zero_membership() {
     let services = TestServices::new_fs().await;
     let proxy = create_test_proxy(upstream_url, TagPolicy::TtlSeconds(3600), &services.temp);
 
-    let proxy_target = ProxyTarget {
-        proxy,
-        cache_storage: services.wiring.proxy_storage(),
-    };
+    let proxy_target = ProxyTarget::new(proxy, services.wiring.proxy_storage());
 
     let get_res = services
         .blob_read
@@ -605,10 +595,7 @@ async fn test_blob_read_duplicate_proxy_read_idempotent() {
     let services = TestServices::new_fs().await;
     let proxy = create_test_proxy(upstream_url, TagPolicy::TtlSeconds(3600), &services.temp);
 
-    let proxy_target = ProxyTarget {
-        proxy,
-        cache_storage: services.wiring.proxy_storage(),
-    };
+    let proxy_target = ProxyTarget::new(proxy, services.wiring.proxy_storage());
 
     // First read
     let res1 = services
@@ -820,10 +807,7 @@ async fn test_manifest_read_proxy_cache_miss_and_verified_publication() {
     let services = TestServices::new_fs().await;
     let proxy = create_test_proxy(upstream_url, TagPolicy::TtlSeconds(3600), &services.temp);
 
-    let proxy_target = ProxyTarget {
-        proxy,
-        cache_storage: services.wiring.proxy_storage(),
-    };
+    let proxy_target = ProxyTarget::new(proxy, services.wiring.proxy_storage());
 
     let res = services
         .manifest_read
@@ -888,10 +872,7 @@ async fn test_manifest_read_tag_fresh_ttl_avoids_revalidation() {
     let services = TestServices::new_fs().await;
     let proxy = create_test_proxy(upstream_url, TagPolicy::TtlSeconds(3600), &services.temp);
 
-    let proxy_target = ProxyTarget {
-        proxy,
-        cache_storage: services.wiring.proxy_storage(),
-    };
+    let proxy_target = ProxyTarget::new(proxy, services.wiring.proxy_storage());
 
     // First get fetches from upstream (counter becomes 1)
     let res1 = services
@@ -955,10 +936,7 @@ async fn test_manifest_read_tag_expired_ttl_and_always_revalidate() {
     let services = TestServices::new_fs().await;
     let proxy = create_test_proxy(upstream_url, TagPolicy::AlwaysRevalidate, &services.temp);
 
-    let proxy_target = ProxyTarget {
-        proxy,
-        cache_storage: services.wiring.proxy_storage(),
-    };
+    let proxy_target = ProxyTarget::new(proxy, services.wiring.proxy_storage());
 
     // First get
     services
@@ -1005,10 +983,7 @@ async fn test_manifest_read_digest_mismatch_fails_closed() {
     let services = TestServices::new_fs().await;
     let proxy = create_test_proxy(upstream_url, TagPolicy::TtlSeconds(3600), &services.temp);
 
-    let proxy_target = ProxyTarget {
-        proxy,
-        cache_storage: services.wiring.proxy_storage(),
-    };
+    let proxy_target = ProxyTarget::new(proxy, services.wiring.proxy_storage());
 
     let res = services
         .manifest_read
@@ -1041,10 +1016,7 @@ async fn test_manifest_read_invalid_manifest_and_size_limit_rejection() {
     let services = TestServices::new_fs().await;
     let proxy = create_test_proxy(upstream_url, TagPolicy::TtlSeconds(3600), &services.temp);
 
-    let proxy_target = ProxyTarget {
-        proxy,
-        cache_storage: services.wiring.proxy_storage(),
-    };
+    let proxy_target = ProxyTarget::new(proxy, services.wiring.proxy_storage());
 
     let res = services
         .manifest_read
@@ -3463,12 +3435,10 @@ async fn test_application_read_and_proxy_publication_services_s3_minio() {
     let blob_read = Arc::new(BlobReadService::new(
         wiring.blob_reader(),
         wiring.membership_reader(),
-        blob_mutation.clone(),
     ));
     let manifest_read = Arc::new(ManifestReadService::new(
         wiring.manifest_reader(),
         wiring.tag_reader(),
-        manifest_mutation.clone(),
         4 * 1024 * 1024,
         Some(Arc::new(tokio::sync::Semaphore::new(10))),
     ));
@@ -4031,7 +4001,6 @@ async fn test_http_distinguish_valid_input_storage_error_and_tag_precondition_fa
     let new_manifest_read = Arc::new(ManifestReadService::new(
         app_state.manifest_read_service.manifest_reader().clone(),
         injected_reader,
-        app_state.manifest_service.clone(),
         10 * 1024 * 1024,
         None,
     ));

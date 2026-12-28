@@ -5,33 +5,19 @@
 //! backend-neutral cache purge live in [`crate::proxy_admin::ManagedProxyService`].
 
 use crate::AppState;
+use crate::http_api::admin_common::{if_match_header, json_response, oci_error, record_admin_audit};
 use crate::http_api::handlers::{query_bool, registry_headers, url_encode_component};
 use crate::proxy_admin::{
     CreateUpstreamInput, ManagedProxyService, ProxyAdminError, ReplaceRepoRulesInput,
     TestUpstreamInput, UpdateUpstreamInput,
 };
 use axum::{
-    body::Body,
     extract::{Json, Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use std::collections::HashMap;
 use std::sync::Arc;
-
-fn oci_error(status: StatusCode, code: &str, message: &str) -> Response {
-    let payload = serde_json::json!({
-        "errors": [{
-            "code": code,
-            "message": message,
-        }]
-    });
-    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-    let mut headers = registry_headers();
-    headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
-    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-    (status, headers, Body::from(bytes)).into_response()
-}
 
 fn map_proxy_error(err: ProxyAdminError) -> Response {
     match err {
@@ -56,28 +42,6 @@ fn map_proxy_error(err: ProxyAdminError) -> Response {
     }
 }
 
-fn json_response(status: StatusCode, revision: Option<u64>, payload: serde_json::Value) -> Response {
-    let bytes = match serde_json::to_vec(&payload) {
-        Ok(b) => b,
-        Err(_) => {
-            return oci_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "UNKNOWN",
-                "failed to encode response",
-            );
-        }
-    };
-    let mut headers = registry_headers();
-    headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
-    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-    if let Some(rev) = revision
-        && let Ok(etag) = http::HeaderValue::from_str(&format!("\"{rev}\""))
-    {
-        headers.insert(header::ETAG, etag);
-    }
-    (status, headers, Body::from(bytes)).into_response()
-}
-
 fn require_managed_proxy(
     state: &AppState,
     headers: &HeaderMap,
@@ -91,12 +55,6 @@ fn require_managed_proxy(
     };
     let actor = crate::auth::authorize_admin_actor(state, headers)?;
     Ok((actor, svc))
-}
-
-fn if_match_header(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(header::IF_MATCH)
-        .and_then(|v| v.to_str().ok())
 }
 
 pub async fn list_upstreams(
@@ -177,15 +135,7 @@ fn record_proxy_audit(
     actor: &str,
     detail: Option<String>,
 ) {
-    let mut ev = crate::audit_log::AuditEventInput::new(op, actor.to_string());
-    ev.detail = detail;
-    ev.source_ip = crate::audit_log::extract_source_ip(
-        headers,
-        crate::http_api::handlers::extract_peer_ip(extensions),
-        state.config.audit_log.trust_proxy_headers,
-        &state.config.trusted_proxies,
-    );
-    state.record_audit(ev);
+    record_admin_audit(state, headers, extensions, op, actor, None, detail);
 }
 
 pub async fn create_upstream(

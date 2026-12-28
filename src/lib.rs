@@ -24,6 +24,7 @@ pub use naust_core::{ConsistencyCoordinator, GcRevalidationGuard, MutationGuard}
 pub mod glob;
 pub mod http_api;
 pub mod ip_concurrency;
+pub mod managed_state;
 pub mod oidc;
 pub use naust_core::manifest_lifecycle;
 pub use naust_core::manifest_refs;

@@ -202,15 +202,15 @@ fn record_gc_audit(
     } else {
         format!("admin:{subject}")
     };
-    let mut ev = crate::audit_log::AuditEventInput::new(op, actor);
-    ev.detail = Some(format!("run_id={run_id}"));
-    ev.source_ip = crate::audit_log::extract_source_ip(
+    crate::http_api::admin_common::record_admin_audit(
+        state,
         headers,
-        crate::http_api::handlers::extract_peer_ip(extensions),
-        state.config.audit_log.trust_proxy_headers,
-        &state.config.trusted_proxies,
+        extensions,
+        op,
+        &actor,
+        None,
+        Some(format!("run_id={run_id}")),
     );
-    state.record_audit(ev);
 }
 
 pub async fn admin_gc_plan(

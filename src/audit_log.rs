@@ -7,7 +7,7 @@
 
 use crate::config::AuditLogConfig;
 use crate::http_api::handlers::format_rfc3339;
-use axum::http::HeaderMap;
+use http::HeaderMap;
 use redb::{Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
@@ -331,12 +331,20 @@ pub struct AuditLogService {
     tx: mpsc::Sender<WriterMsg>,
     metrics: Arc<AuditMetrics>,
     trust_proxy_headers: bool,
+    trusted_proxies: Vec<ipnet::IpNet>,
 }
 
 impl AuditLogService {
     /// Opens or creates the `redb 5` audit database, initializes the table, sets `0600`
     /// permissions on Unix, and returns the service handle plus its single background writer.
     pub fn open(cfg: &AuditLogConfig) -> Result<(Arc<Self>, AuditLogWriter), String> {
+        Self::open_with_trusted_proxies(cfg, Vec::new())
+    }
+
+    pub fn open_with_trusted_proxies(
+        cfg: &AuditLogConfig,
+        trusted_proxies: Vec<ipnet::IpNet>,
+    ) -> Result<(Arc<Self>, AuditLogWriter), String> {
         let path = &cfg.path;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -378,6 +386,7 @@ impl AuditLogService {
             tx,
             metrics,
             trust_proxy_headers: cfg.trust_proxy_headers,
+            trusted_proxies,
         });
         let writer = AuditLogWriter {
             db,
@@ -395,6 +404,21 @@ impl AuditLogService {
 
     pub fn trust_proxy_headers(&self) -> bool {
         self.trust_proxy_headers
+    }
+
+    /// Extracts client `source_ip` using this service's configured proxy-header policy
+    /// so HTTP handlers do not need to read `state.config` directly.
+    pub fn extract_source_ip_for_request(
+        &self,
+        headers: &HeaderMap,
+        peer_ip: Option<IpAddr>,
+    ) -> Option<String> {
+        extract_source_ip(
+            headers,
+            peer_ip,
+            self.trust_proxy_headers,
+            &self.trusted_proxies,
+        )
     }
 
     /// Non-blocking enqueue. Never blocks or fails the caller.

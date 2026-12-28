@@ -9,7 +9,6 @@ use crate::storage::StorageError;
 use crate::storage::ports::{ManifestReader, TagReader};
 
 use super::errors::ManifestReadError;
-use super::manifest::ManifestMutationService;
 use super::proxy::ProxyTarget;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,8 +34,6 @@ pub struct ManifestGetResult {
 pub struct ManifestReadService {
     manifest_reader: Arc<dyn ManifestReader>,
     tag_reader: Arc<dyn TagReader>,
-    #[allow(dead_code)]
-    manifest_mutation: Arc<ManifestMutationService>,
     max_request_body_bytes: usize,
     buffered_body_sem: Option<Arc<Semaphore>>,
 }
@@ -45,15 +42,12 @@ impl ManifestReadService {
     pub fn new(
         manifest_reader: Arc<dyn ManifestReader>,
         tag_reader: Arc<dyn TagReader>,
-        #[allow(dead_code)]
-    manifest_mutation: Arc<ManifestMutationService>,
         max_request_body_bytes: usize,
         buffered_body_sem: Option<Arc<Semaphore>>,
     ) -> Self {
         Self {
             manifest_reader,
             tag_reader,
-            manifest_mutation,
             max_request_body_bytes,
             buffered_body_sem,
         }

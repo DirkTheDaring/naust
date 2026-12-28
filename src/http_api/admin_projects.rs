@@ -7,14 +7,17 @@
 //! `enforce_namespace_push_policy` (for `/v2/*` push endpoints).
 
 use crate::AppState;
+use crate::http_api::admin_common::{
+    if_match_header, json_response as admin_json_response, oci_error,
+    record_admin_audit as record_project_audit,
+};
 use crate::http_api::errors;
-use crate::http_api::handlers::{extract_peer_ip, registry_headers, url_encode_component};
+use crate::http_api::handlers::{registry_headers, url_encode_component};
 use crate::project_admin::{
     CreateProjectInput, ManagedProjectService, ProjectAdminError, ProjectCreationPolicy,
     UpdatePoliciesInput, UpdateProjectInput,
 };
 use axum::{
-    body::Body,
     extract::{Json, Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
@@ -22,20 +25,6 @@ use axum::{
 use headers::{Authorization, HeaderMapExt, authorization::Basic};
 use std::collections::HashMap;
 use std::sync::Arc;
-
-fn oci_error(status: StatusCode, code: &str, message: &str) -> Response {
-    let payload = serde_json::json!({
-        "errors": [{
-            "code": code,
-            "message": message,
-        }]
-    });
-    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-    let mut headers = registry_headers();
-    headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
-    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-    (status, headers, Body::from(bytes)).into_response()
-}
 
 fn map_project_error(err: ProjectAdminError) -> Response {
     match err {
@@ -62,27 +51,7 @@ fn map_project_error(err: ProjectAdminError) -> Response {
 }
 
 fn json_response(status: StatusCode, revision: u64, payload: serde_json::Value) -> Response {
-    let bytes = match serde_json::to_vec(&payload) {
-        Ok(b) => b,
-        Err(_) => {
-            return oci_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "UNKNOWN",
-                "failed to encode response",
-            );
-        }
-    };
-    let mut headers = registry_headers();
-    headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
-    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-    if let Ok(etag) = http::HeaderValue::from_str(&format!("\"{revision}\"")) {
-        headers.insert(header::ETAG, etag);
-    }
-    (status, headers, Body::from(bytes)).into_response()
-}
-
-fn if_match_header(headers: &HeaderMap) -> Option<&str> {
-    headers.get(header::IF_MATCH).and_then(|v| v.to_str().ok())
+    admin_json_response(status, Some(revision), payload)
 }
 
 fn require_managed_projects_admin(
@@ -98,27 +67,6 @@ fn require_managed_projects_admin(
     };
     let actor = crate::auth::authorize_admin_actor(state, headers)?;
     Ok((actor, svc))
-}
-
-fn record_project_audit(
-    state: &AppState,
-    headers: &HeaderMap,
-    extensions: &axum::http::Extensions,
-    op: crate::audit_log::AuditOperation,
-    actor: &str,
-    org: Option<String>,
-    detail: Option<String>,
-) {
-    let mut ev = crate::audit_log::AuditEventInput::new(op, actor.to_string());
-    ev.org = org;
-    ev.detail = detail;
-    ev.source_ip = crate::audit_log::extract_source_ip(
-        headers,
-        extract_peer_ip(extensions),
-        state.config.audit_log.trust_proxy_headers,
-        &state.config.trusted_proxies,
-    );
-    state.record_audit(ev);
 }
 
 struct ProjectCreatorAuth {

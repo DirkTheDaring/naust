@@ -288,25 +288,8 @@ fn now_rfc3339() -> String {
 }
 
 fn check_if_match(if_match: Option<&str>, current_rev: u64) -> Result<(), ProjectAdminError> {
-    let Some(raw) = if_match else {
-        return Ok(());
-    };
-    let trimmed = raw.trim();
-    if trimmed == "*" {
-        return Ok(());
-    }
-    let unquoted = trimmed
-        .strip_prefix("W/")
-        .unwrap_or(trimmed)
-        .trim()
-        .trim_matches('"');
-    if unquoted != current_rev.to_string() {
-        return Err(ProjectAdminError::PreconditionFailed {
-            expected: unquoted.to_string(),
-            current: current_rev,
-        });
-    }
-    Ok(())
+    crate::managed_state::check_if_match(if_match, current_rev)
+        .map_err(|(expected, current)| ProjectAdminError::PreconditionFailed { expected, current })
 }
 
 fn validate_document(doc: &ManagedProjectsDocument) -> Result<(), ProjectAdminError> {
@@ -347,60 +330,8 @@ fn build_live_state(doc: &ManagedProjectsDocument) -> ProjectLiveState {
     }
 }
 
-fn write_file_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
-}
-
 fn write_atomic_toml(path: &Path, doc: &ManagedProjectsDocument) -> Result<(), String> {
-    let serialized = toml::to_string_pretty(doc)
-        .map_err(|e| format!("failed to serialize managed projects TOML: {e}"))?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)
-        .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
-
-    if path.exists() {
-        let mut prev_name = path.as_os_str().to_os_string();
-        prev_name.push(".prev");
-        let prev_path = PathBuf::from(prev_name);
-        if let Ok(existing) = std::fs::read(path) {
-            let _ = write_file_0600(&prev_path, &existing);
-        }
-    }
-
-    let mut tmp_name = path.as_os_str().to_os_string();
-    tmp_name.push(format!(".tmp.{}", std::process::id()));
-    let tmp_path = PathBuf::from(tmp_name);
-
-    write_file_0600(&tmp_path, serialized.as_bytes()).map_err(|e| {
-        format!(
-            "failed to write temp projects state {}: {e}",
-            tmp_path.display()
-        )
-    })?;
-    std::fs::rename(&tmp_path, path).map_err(|e| {
-        format!(
-            "failed to atomically rename projects state to {}: {e}",
-            path.display()
-        )
-    })?;
-    if let Ok(dir) = std::fs::File::open(parent) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
+    crate::managed_state::write_atomic_toml(path, doc, "managed projects state")
 }
 
 fn count_repos_by_project(repos: &[String]) -> HashMap<String, usize> {

@@ -8,7 +8,6 @@ use crate::storage::ports::{BlobCasReader, ProxyStoragePort};
 use crate::storage::repo_membership::RepositoryBlobMembershipStorage;
 use crate::storage::upload_session::{UploadByteStream, UploadStreamError};
 
-use super::blob::BlobMutationService;
 use super::errors::BlobReadError;
 use super::proxy::ProxyTarget;
 
@@ -29,21 +28,16 @@ pub struct BlobGetResult {
 pub struct BlobReadService {
     blob_reader: Arc<dyn BlobCasReader>,
     membership_reader: Arc<dyn RepositoryBlobMembershipStorage>,
-    #[allow(dead_code)]
-    blob_mutation: Arc<BlobMutationService>,
 }
 
 impl BlobReadService {
     pub fn new(
         blob_reader: Arc<dyn BlobCasReader>,
         membership_reader: Arc<dyn RepositoryBlobMembershipStorage>,
-        #[allow(dead_code)]
-    blob_mutation: Arc<BlobMutationService>,
     ) -> Self {
         Self {
             blob_reader,
             membership_reader,
-            blob_mutation,
         }
     }
 

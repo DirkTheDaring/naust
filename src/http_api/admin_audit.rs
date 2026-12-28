@@ -5,6 +5,7 @@
 
 use crate::AppState;
 use crate::audit_log::AuditQuery;
+use crate::http_api::admin_common::oci_error;
 use crate::http_api::handlers::{registry_headers, url_encode_component};
 use axum::{
     body::Body,
@@ -17,20 +18,6 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 const MAX_SEARCH_QUERY_LEN: usize = 256;
-
-fn oci_error(status: StatusCode, code: &str, message: &str) -> Response {
-    let payload = serde_json::json!({
-        "errors": [{
-            "code": code,
-            "message": message,
-        }]
-    });
-    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-    let mut headers = registry_headers();
-    headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
-    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-    (status, headers, Body::from(bytes)).into_response()
-}
 
 fn parse_rfc3339_unix(raw: &str, param: &str) -> Result<u64, Response> {
     let dt = OffsetDateTime::parse(raw.trim(), &Rfc3339).map_err(|_| {

@@ -123,7 +123,7 @@ pub async fn tag_delete(
 
     match state
         .manifest_service
-        .delete_tag(name, tag, state.config.allow_tag_overwrite)
+        .delete_tag(name, tag, state.transfer_policy.allow_tag_overwrite)
         .await
     {
         Ok(_) => {

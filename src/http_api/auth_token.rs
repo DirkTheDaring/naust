@@ -44,8 +44,8 @@ pub fn issue_token(
     iat: u64,
     exp: u64,
 ) -> Result<String, security::TokenError> {
-    let signing_key = state
-        .config
+    let auth = state.auth_snapshot();
+    let signing_key = auth
         .token_signing_keys
         .first()
         .cloned()
@@ -56,7 +56,7 @@ pub fn issue_token(
 
     security::issue_bearer_token_with_key(
         &signing_key,
-        &state.config.token_service,
+        &auth.token_service,
         subject,
         scopes,
         iat,
