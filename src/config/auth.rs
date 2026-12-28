@@ -169,27 +169,55 @@ pub(super) fn resolve_users_config(file_cfg: &FileConfig) -> Result<UsersConfig,
         }
     }
 
-    let users = UsersConfig {
-        enabled,
-        groups: groups.clone(),
-        accounts: file_cfg
-            .auth
-            .users
-            .accounts
-            .iter()
-            .map(|a| UserAccountConfig {
-                name: a.name.trim().to_string(),
-                secret_hash: a.secret_hash.trim().to_string(),
-                groups: a
-                    .groups
+    let mut accounts = Vec::new();
+    for a in &file_cfg.auth.users.accounts {
+        let name = a.name.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let mut grants = Vec::new();
+        for g in &a.grants {
+            let repo_pattern = crate::rbac::RbacRepoPattern::parse(&g.repo_prefix).map_err(|e| {
+                ConfigError::InvalidValue {
+                    field: "auth.users.accounts[].grants[].repo_prefix",
+                    message: format!("invalid repo pattern '{}' for user '{}': {e}", g.repo_prefix, name),
+                }
+            })?;
+            grants.push(crate::rbac::Grant {
+                repo_pattern,
+                actions: g
+                    .actions
                     .iter()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect(),
-                max_ttl_secs: a.max_ttl_secs,
-            })
-            .filter(|a| !a.name.is_empty())
-            .collect(),
+            });
+        }
+        if !grants.is_empty() {
+            crate::rbac::validate_grants(&grants).map_err(|e| ConfigError::InvalidValue {
+                field: "auth.users.accounts[].grants",
+                message: format!("invalid grant for user '{name}': {e}"),
+            })?;
+        }
+        accounts.push(UserAccountConfig {
+            name,
+            secret_hash: a.secret_hash.trim().to_string(),
+            enabled: a.enabled.unwrap_or(true),
+            groups: a
+                .groups
+                .iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            grants,
+            max_ttl_secs: a.max_ttl_secs,
+        });
+    }
+
+    let users = UsersConfig {
+        enabled,
+        groups: groups.clone(),
+        accounts,
     };
 
     if users.enabled {

@@ -292,6 +292,7 @@ pub async fn meta_org_repos(
         .collect();
     let has_more = end_idx < total;
 
+    let auth = state.auth_snapshot();
     let mut out_repos: Vec<serde_json::Value> = Vec::new();
     for repo in page {
         let ts: naust_core::storage::RepoTimestamps = state
@@ -299,7 +300,14 @@ pub async fn meta_org_repos(
             .repo_timestamps(repo, None)
             .await
             .unwrap_or_default();
-        out_repos.push(repo_meta_from_timestamps(repo, ts));
+        let mut meta = repo_meta_from_timestamps(repo, ts);
+        if let Some(obj) = meta.as_object_mut() {
+            obj.insert(
+                "public_pull".to_string(),
+                serde_json::json!(!auth.is_repo_private(repo)),
+            );
+        }
+        out_repos.push(meta);
     }
 
     let payload = serde_json::json!({
@@ -374,6 +382,10 @@ pub async fn meta_repo(
     let mut payload = repo_meta_from_timestamps(&name, ts);
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("tag_count".to_string(), serde_json::json!(tag_count));
+        obj.insert(
+            "public_pull".to_string(),
+            serde_json::json!(!state.auth_snapshot().is_repo_private(&name)),
+        );
     }
     let bytes = match serde_json::to_vec(&payload) {
         Ok(b) => b,
@@ -430,8 +442,10 @@ pub async fn meta_catalog(
     let include_platforms = query_bool(&query, "include_platforms");
     let include_tags = query_bool(&query, "include_tags") || include_platforms;
 
+    let auth_snap = state.auth_snapshot();
     let mut repos_out: Vec<serde_json::Value> = Vec::new();
     for repo in &page {
+        let public_pull = !auth_snap.is_repo_private(repo);
         match state
             .catalog_query_service
             .repo_timestamps(repo, None)
@@ -439,6 +453,9 @@ pub async fn meta_catalog(
         {
             Ok(ts) => {
                 let mut meta = repo_meta_from_timestamps(repo, ts);
+                if let Some(obj) = meta.as_object_mut() {
+                    obj.insert("public_pull".to_string(), serde_json::json!(public_pull));
+                }
                 if include_tags {
                     let tags = match state.tag_query_service.list_tags(repo, None).await {
                         Ok(t) => t,
@@ -645,6 +662,8 @@ pub async fn meta_whoami(
         "auth_method": caller.auth_method,
         "anonymous_pull": caller.anonymous_pull,
         "can_catalog": caller.can_catalog,
+        "is_admin": caller.is_admin,
+        "auth_management_enabled": state.auth_admin.is_some(),
         "scopes": scopes_json,
     });
 

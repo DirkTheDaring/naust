@@ -29,7 +29,9 @@ pub struct UsersConfig {
 pub struct UserAccountConfig {
     pub name: String,
     pub secret_hash: String,
+    pub enabled: bool,
     pub groups: Vec<String>,
+    pub grants: Vec<Grant>,
     pub max_ttl_secs: Option<u64>,
 }
 
@@ -45,6 +47,23 @@ pub struct RobotAccountConfig {
     pub secret_hash: String,
     pub grants: Vec<Grant>,
     pub max_ttl_secs: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisibilitySource {
+    ExplicitPublic,
+    ExplicitPrivate,
+    Inherited,
+}
+
+impl VisibilitySource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ExplicitPublic => "explicit_public",
+            Self::ExplicitPrivate => "explicit_private",
+            Self::Inherited => "inherited",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +84,11 @@ pub struct AuthConfig {
     pub token_signing_keys: Vec<TokenSigningKey>,
     pub token_ttl_secs: u64,
     pub private_name_prefixes: Vec<String>,
+    pub public_name_prefixes: Vec<String>,
+    pub admin_groups: Vec<String>,
+    /// Managed subject (`user:<name>` or `robot:<name>`) -> unix seconds before which
+    /// any previously minted Bearer token (`iat < ts`) is rejected immediately.
+    pub revoked_before: std::collections::HashMap<String, u64>,
 }
 
 impl AuthConfig {
@@ -73,23 +97,109 @@ impl AuthConfig {
         private_name_prefixes: &[String],
         repo: &str,
     ) -> bool {
-        if !anonymous_pull {
-            return true;
-        }
+        Self::repo_visibility_with_prefixes(anonymous_pull, private_name_prefixes, &[], repo).0
+    }
+
+    /// Evaluates `(is_private, VisibilitySource)` using longest path-boundary prefix
+    /// matching between `private_name_prefixes` and `public_name_prefixes`.
+    /// Equal-length conflicts fail closed to private; unmatched repos fall back to
+    /// `!anonymous_pull` (ADR-024).
+    pub fn repo_visibility_with_prefixes(
+        anonymous_pull: bool,
+        private_name_prefixes: &[String],
+        public_name_prefixes: &[String],
+        repo: &str,
+    ) -> (bool, VisibilitySource) {
         let raw = repo.trim_start_matches('/');
         let norm = raw.to_ascii_lowercase();
         let r = norm.strip_prefix("library/").unwrap_or(&norm);
-        private_name_prefixes
+        if r.contains('<') || r.contains('>') || r.contains("%3c") || r.contains("%3e") {
+            return (true, VisibilitySource::ExplicitPrivate);
+        }
+
+        let longest_priv = private_name_prefixes
             .iter()
-            .any(|p| repo_matches_private_prefix(r, p))
-            || r.contains('<')
-            || r.contains('>')
-            || r.contains("%3c")
-            || r.contains("%3e")
+            .filter(|p| repo_matches_private_prefix(r, p))
+            .map(|p| p.trim().trim_matches('/').len())
+            .max()
+            .unwrap_or(0);
+        let longest_pub = public_name_prefixes
+            .iter()
+            .filter(|p| repo_matches_private_prefix(r, p))
+            .map(|p| p.trim().trim_matches('/').len())
+            .max()
+            .unwrap_or(0);
+
+        if longest_priv > longest_pub {
+            (true, VisibilitySource::ExplicitPrivate)
+        } else if longest_pub > longest_priv {
+            (false, VisibilitySource::ExplicitPublic)
+        } else if longest_priv > 0 {
+            // Tie -> fail closed to private.
+            (true, VisibilitySource::ExplicitPrivate)
+        } else {
+            (!anonymous_pull, VisibilitySource::Inherited)
+        }
+    }
+
+    pub fn repo_visibility(&self, repo: &str) -> (bool, VisibilitySource) {
+        Self::repo_visibility_with_prefixes(
+            self.anonymous_pull,
+            &self.private_name_prefixes,
+            &self.public_name_prefixes,
+            repo,
+        )
     }
 
     pub fn is_repo_private(&self, repo: &str) -> bool {
-        Self::is_repo_private_with_prefixes(self.anonymous_pull, &self.private_name_prefixes, repo)
+        self.repo_visibility(repo).0
+    }
+
+    pub fn user_effective_grants(&self, account: &UserAccountConfig) -> Vec<Grant> {
+        let mut union_grants: Vec<Grant> = account.grants.clone();
+        for group_name in &account.groups {
+            if let Some(group) = self.users.groups.iter().find(|g| g.name == *group_name) {
+                union_grants.extend(group.grants.clone());
+            }
+        }
+        union_grants
+    }
+
+    pub fn user_is_admin(&self, account: &UserAccountConfig) -> bool {
+        account.enabled
+            && account
+                .groups
+                .iter()
+                .any(|g| self.admin_groups.iter().any(|ag| ag == g))
+    }
+
+    /// Returns `true` if the Bearer token's managed subject has been disabled,
+    /// deleted, or explicitly revoked (`iat < revoked_before`).
+    /// Never blocks external OIDC or legacy `push_username` subjects.
+    pub fn is_token_subject_revoked(&self, claims: &security::TokenClaims) -> bool {
+        let Some(sub) = claims.sub.as_deref() else {
+            return false;
+        };
+        if let Some(&revoked_at) = self.revoked_before.get(sub)
+            && claims.iat.unwrap_or(0) < revoked_at
+        {
+            return true;
+        }
+        if let Some(uname) = sub.strip_prefix("user:")
+            && self.users.enabled
+        {
+            match self.users.accounts.iter().find(|a| a.name == uname) {
+                Some(acc) if acc.enabled => {}
+                _ => return true,
+            }
+        }
+        if let Some(rname) = sub.strip_prefix("robot:")
+            && self.robots.enabled
+            && !self.robots.accounts.iter().any(|a| a.name == rname)
+        {
+            return true;
+        }
+        false
     }
 
     pub fn catalog_auth_required(&self) -> bool {
@@ -149,6 +259,10 @@ pub fn verify_any_basic_credentials(cfg: &AuthConfig, user: &str, pass: &str) ->
     if cfg.users.enabled
         && let Some(account) = cfg.users.accounts.iter().find(|a| a.name == user)
     {
+        if !account.enabled {
+            let _ = robot_secrets::verify_robot_secret(pass, robot_secrets::DUMMY_SENTINEL_HASH);
+            return false;
+        }
         return robot_secrets::verify_robot_secret(pass, &account.secret_hash);
     }
     if let (Some(expected_user), Some(expected_pass)) =
@@ -187,13 +301,12 @@ pub fn basic_allows_catalog(cfg: &AuthConfig, user: &str, pass: &str) -> bool {
     if cfg.users.enabled
         && let Some(account) = cfg.users.accounts.iter().find(|a| a.name == user)
     {
+        if !account.enabled {
+            let _ = robot_secrets::verify_robot_secret(pass, robot_secrets::DUMMY_SENTINEL_HASH);
+            return false;
+        }
         if robot_secrets::verify_robot_secret(pass, &account.secret_hash) {
-            let mut union_grants: Vec<Grant> = Vec::new();
-            for group_name in &account.groups {
-                if let Some(group) = cfg.users.groups.iter().find(|g| g.name == *group_name) {
-                    union_grants.extend(group.grants.clone());
-                }
-            }
+            let union_grants = cfg.user_effective_grants(account);
             return !rbac::grant_scopes_by_prefix_with_options(
                 &requested,
                 &union_grants,
@@ -249,13 +362,12 @@ pub fn verify_direct_basic_access(
     if cfg.users.enabled
         && let Some(account) = cfg.users.accounts.iter().find(|a| a.name == user)
     {
+        if !account.enabled {
+            let _ = robot_secrets::verify_robot_secret(pass, robot_secrets::DUMMY_SENTINEL_HASH);
+            return false;
+        }
         if robot_secrets::verify_robot_secret(pass, &account.secret_hash) {
-            let mut union_grants: Vec<Grant> = Vec::new();
-            for group_name in &account.groups {
-                if let Some(group) = cfg.users.groups.iter().find(|g| g.name == *group_name) {
-                    union_grants.extend(group.grants.clone());
-                }
-            }
+            let union_grants = cfg.user_effective_grants(account);
             let granted = rbac::grant_scopes_by_prefix(&token_scopes, &union_grants);
             return !granted.is_empty();
         }
@@ -399,12 +511,14 @@ pub fn wants_auth_from_token_scopes(
         .iter()
         .any(|s| token_scope_requests_repo_action(s, security::RepoAction::Delete));
     let wants_catalog = token_scopes.iter().any(scope_is_registry_catalog);
+    let wants_admin = token_scopes.iter().any(scope_is_registry_admin);
     let wants_private = token_scopes.iter().any(|s| cfg.is_repo_private(&s.name));
     let wants_expansive = token_scopes
         .iter()
         .any(|s| scope_name_is_expansive(&s.name));
     wants_push
         || wants_delete
+        || wants_admin
         || wants_private
         || wants_expansive
         || (wants_catalog && cfg.catalog_auth_required())
@@ -418,8 +532,37 @@ fn scope_is_registry_catalog(scope: &security::TokenScope) -> bool {
     scope.typ == "registry" && (scope.name == "catalog" || scope.name == "*")
 }
 
+pub fn scope_is_registry_admin(scope: &security::TokenScope) -> bool {
+    scope.typ == "registry"
+        && scope.name == "admin"
+        && scope.actions.iter().any(|a| a == "*")
+}
+
+pub fn token_allows_admin(claims: &security::TokenClaims) -> bool {
+    claims.scopes.iter().any(scope_is_registry_admin)
+}
+
+pub fn basic_allows_admin(cfg: &AuthConfig, user: &str, pass: &str) -> bool {
+    if cfg.users.enabled
+        && let Some(account) = cfg.users.accounts.iter().find(|a| a.name == user)
+    {
+        if !cfg.user_is_admin(account) {
+            let _ = robot_secrets::verify_robot_secret(pass, robot_secrets::DUMMY_SENTINEL_HASH);
+            return false;
+        }
+        return robot_secrets::verify_robot_secret(pass, &account.secret_hash);
+    }
+    if cfg.users.enabled {
+        let _ = robot_secrets::verify_robot_secret(pass, robot_secrets::DUMMY_SENTINEL_HASH);
+    }
+    false
+}
+
 fn anonymous_scope_may_be_issued(cfg: &AuthConfig, scope: &security::TokenScope) -> bool {
-    if scope_name_is_expansive(&scope.name) || scope_is_registry_catalog(scope) {
+    if scope_name_is_expansive(&scope.name)
+        || scope_is_registry_catalog(scope)
+        || scope_is_registry_admin(scope)
+    {
         return false;
     }
     let is_repo = scope.typ == "repository" || scope.typ == "repo" || scope.typ == "image";
@@ -489,24 +632,40 @@ pub fn decide_token_scopes_for_request(
     if cfg.users.enabled
         && let Some((user, pass)) = basic.as_ref()
         && let Some(account) = cfg.users.accounts.iter().find(|a| a.name == *user)
+        && account.enabled
         && robot_secrets::verify_robot_secret(pass, &account.secret_hash)
     {
-        let mut union_grants: Vec<Grant> = Vec::new();
-        for group_name in &account.groups {
-            if let Some(group) = cfg.users.groups.iter().find(|g| g.name == *group_name) {
-                union_grants.extend(group.grants.clone());
-            }
-        }
+        let union_grants = cfg.user_effective_grants(account);
 
-        let granted = if token_scopes.is_empty() {
+        let non_admin_scopes: Vec<security::TokenScope> = token_scopes
+            .iter()
+            .filter(|s| !scope_is_registry_admin(s))
+            .cloned()
+            .collect();
+        let wants_admin = token_scopes.iter().any(scope_is_registry_admin);
+
+        let mut granted = if non_admin_scopes.is_empty() {
             Vec::new()
         } else {
             rbac::grant_scopes_by_prefix_with_options(
-                token_scopes,
+                &non_admin_scopes,
                 &union_grants,
                 cfg.star_grants_catalog,
             )
         };
+
+        if wants_admin {
+            if cfg.user_is_admin(account) {
+                granted.push(security::TokenScope {
+                    typ: "registry".to_string(),
+                    name: "admin".to_string(),
+                    actions: vec!["*".to_string()],
+                });
+            } else if non_admin_scopes.is_empty() {
+                return Err(TokenRejection::Denied("admin access required"));
+            }
+        }
+
         if !token_scopes.is_empty() && granted.is_empty() {
             return Err(TokenRejection::Denied("action not allowed by user policy"));
         }

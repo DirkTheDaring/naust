@@ -6,6 +6,7 @@ pub use app_state::{AppState, AuthMetrics, ProxyContext};
 pub use naust_core::application;
 pub mod audit;
 pub mod auth;
+pub mod auth_admin;
 pub use naust_core::blob_delete_safety;
 pub use naust_core::blob_gc;
 pub use naust_core::blob_ref_index;

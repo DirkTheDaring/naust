@@ -21,6 +21,8 @@ fn with_admin_creds(mut cfg: Config) -> Config {
         enabled: true,
         username: Some("admin".to_string()),
         password: Some("secret".to_string()),
+        auth_management_enabled: false,
+        auth_state_path: PathBuf::new(),
     };
     cfg
 }
@@ -567,6 +569,8 @@ fn minimal_config_for_token_tests() -> Config {
         oidc: naust_auth::oidc::OidcConfig::default(),
         config_paths: Vec::new(),
         private_name_prefixes: crate::config::default_private_name_prefixes(),
+        public_name_prefixes: Vec::new(),
+        admin_groups: vec!["admins".to_string()],
         star_grants_catalog: true,
         push_username: None,
         push_password: None,
@@ -642,6 +646,8 @@ fn minimal_config_for_token_tests() -> Config {
             enabled: false,
             username: None,
             password: None,
+            auth_management_enabled: false,
+            auth_state_path: PathBuf::new(),
         },
         resource_profile: crate::config::ResourceProfile::AiScale,
         memory_budget_bytes: None,
@@ -870,7 +876,9 @@ fn user_push_token_is_scoped_by_group_grants() {
     cfg.users.accounts.push(crate::config::UserAccountConfig {
         name: "alice".to_string(),
         secret_hash: hash,
+        enabled: true,
         groups: vec!["dev".to_string()],
+        grants: Vec::new(),
         max_ttl_secs: Some(120),
     });
 
@@ -908,7 +916,9 @@ fn user_push_token_denied_when_repo_not_in_group_grants() {
     cfg.users.accounts.push(crate::config::UserAccountConfig {
         name: "bob".to_string(),
         secret_hash: hash,
+        enabled: true,
         groups: vec!["dev".to_string()],
+        grants: Vec::new(),
         max_ttl_secs: None,
     });
 
@@ -956,7 +966,9 @@ fn robot_precedence_on_name_collision_denies_even_if_user_would_allow() {
     cfg.users.accounts.push(crate::config::UserAccountConfig {
         name: "sam".to_string(),
         secret_hash: shared_hash,
+        enabled: true,
         groups: vec!["writers".to_string()],
+        grants: Vec::new(),
         max_ttl_secs: None,
     });
 

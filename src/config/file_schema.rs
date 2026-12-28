@@ -86,6 +86,12 @@ pub(super) struct FileAdminApi {
 
     #[serde(default)]
     pub(super) password: Option<String>,
+
+    #[serde(default)]
+    pub(super) auth_management_enabled: Option<bool>,
+
+    #[serde(default)]
+    pub(super) auth_state_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -391,6 +397,12 @@ pub(super) struct FileAuth {
     pub(super) private_name_prefixes: Option<Vec<String>>,
 
     #[serde(default)]
+    pub(super) public_name_prefixes: Option<Vec<String>>,
+
+    #[serde(default)]
+    pub(super) admin_groups: Option<Vec<String>>,
+
+    #[serde(default)]
     pub(super) star_grants_catalog: Option<bool>,
 
     #[serde(default)]
@@ -464,7 +476,13 @@ pub(super) struct FileUserAccount {
     pub(super) secret_hash: String,
 
     #[serde(default)]
+    pub(super) enabled: Option<bool>,
+
+    #[serde(default)]
     pub(super) groups: Vec<String>,
+
+    #[serde(default)]
+    pub(super) grants: Vec<FileRobotGrant>,
 
     #[serde(default)]
     pub(super) max_ttl_secs: Option<u64>,

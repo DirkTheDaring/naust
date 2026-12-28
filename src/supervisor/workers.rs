@@ -591,6 +591,21 @@ pub fn reload_auth_from_config_paths(state: &AppState) -> Result<(), String> {
             if cfg.token_signing_key_ephemeral && cfg.allow_ephemeral_token_signing_key {
                 next_auth.token_signing_keys = state.auth_snapshot().token_signing_keys.clone();
             }
+            // When managed auth is active, re-overlay auth.managed.toml on top of
+            // freshly reloaded static config so SIGHUP never clobbers UI-managed RBAC.
+            if let Some(ref managed) = state.auth_admin {
+                match managed.overlay_from_disk(&next_auth) {
+                    Ok(overlaid) => next_auth = overlaid,
+                    Err(err) => {
+                        state.auth_metrics.inc_auth_config_reload_errors();
+                        let msg = format!(
+                            "auth config reload failed while overlaying managed auth (keeping previous config): {err}"
+                        );
+                        tracing::warn!(error = %err, "managed auth overlay failed on SIGHUP; keeping previous valid auth config");
+                        return Err(msg);
+                    }
+                }
+            }
             let new_auth = Arc::new(next_auth);
             let users_count = new_auth.users.accounts.len();
             let robots_count = new_auth.robots.accounts.len();

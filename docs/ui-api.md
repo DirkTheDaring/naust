@@ -30,6 +30,7 @@ Authorization: Basic <base64(user:pass)>
 - **Multiple scopes:** Repeat the `scope=` query parameter (`scope=...&scope=...`).
 - **Scope grammar:**
   - Catalog & `/_meta/orgs`, `/_meta/catalog`, `/_meta/repos/*`: `registry:catalog:*`
+  - Admin RBAC & Access Management (`/_admin/users*`, `/_admin/groups*`, `/_admin/robots*`, `/_admin/access*`): `registry:admin:*` (only mintable by enabled users belonging to `auth.admin_groups`, default `["admins"]`; non-admins receive `403 Forbidden`)
   - Repository actions: `repository:<canonical-repo>:<actions>` where `<actions>` is a comma-separated subset of `pull`, `push`, `delete`.
   - **Important (ADR-024):** Wildcard repository scopes (`repository:*:pull` or `repository:acme/*:pull`) are rejected. Request exact repository names for per-repo actions, and `registry:catalog:*` for browsing.
 - **Response (`200 OK`):**
@@ -68,11 +69,14 @@ Authorization: Bearer <naust-token>
 ```json
 {
   "authenticated": true,
-  "subject": "alice",
+  "subject": "user:alice",
   "auth_method": "bearer",
   "anonymous_pull": false,
   "can_catalog": true,
+  "is_admin": true,
+  "auth_management_enabled": true,
   "scopes": [
+    { "type": "registry", "name": "admin", "actions": ["*"] },
     { "type": "repository", "name": "acme/app", "actions": ["pull", "delete"] }
   ],
   "repo_actions": {
@@ -84,7 +88,9 @@ Authorization: Bearer <naust-token>
 }
 ```
 - `auth_method`: `"bearer"`, `"basic"`, or `"anonymous"`.
-- If unauthenticated: `authenticated: false`, `subject: null`, `auth_method: "anonymous"`, `scopes: []`.
+- `is_admin`: `true` when the presented credential holds `registry:admin:*` (Bearer), belongs to an enabled admin user (Basic), or matches `[admin_api]` credentials.
+- `auth_management_enabled`: `true` when `[admin_api] auth_management_enabled = true` is enabled on Naust (use this to show editable RBAC tabs vs. a read-only TOML mode badge).
+- If unauthenticated: `authenticated: false`, `subject: null`, `auth_method: "anonymous"`, `is_admin: false`, `scopes: []`.
 
 ---
 
@@ -118,6 +124,7 @@ All `/_meta/*` endpoints return JSON (`Content-Type: application/json`) and incl
     {
       "name": "acme/app",
       "org": "acme",
+      "public_pull": false,
       "last_change": "2026-12-28T11:30:00Z",
       "last_push": "2026-12-28T11:30:00Z",
       "last_manifest_change": "2026-12-28T11:29:58Z"
@@ -142,6 +149,7 @@ All `/_meta/*` endpoints return JSON (`Content-Type: application/json`) and incl
     {
       "name": "acme/app",
       "org": "acme",
+      "public_pull": false,
       "last_change": "2026-12-28T11:30:00Z",
       "last_push": "2026-12-28T11:30:00Z",
       "last_manifest_change": "2026-12-28T11:29:58Z"
@@ -160,6 +168,7 @@ All `/_meta/*` endpoints return JSON (`Content-Type: application/json`) and incl
   "name": "acme/team/service",
   "org": "acme",
   "tag_count": 14,
+  "public_pull": false,
   "last_change": "2026-12-28T11:30:00Z",
   "last_push": "2026-12-28T11:30:00Z",
   "last_manifest_change": "2026-12-28T11:29:58Z"
@@ -298,6 +307,49 @@ Enabled only when `[admin_api] enabled = true` in Naust config. Authenticated wi
 ```
 *(Returns `409 Conflict` if another GC run is already in progress.)*
 
+### 5.3 Admin RBAC & Visibility Management (`/_admin/users`, `/_admin/groups`, `/_admin/robots`, `/_admin/access`)
+Enabled when `[admin_api] auth_management_enabled = true` (backed by an atomic, human-readable TOML file at `/var/lib/naust/auth.managed.toml`, seeded from `registry.auth.toml` on first boot). When disabled, these routes return `404 Not Found`.
+
+- **Authentication:** Accepts any of:
+  1. Naust Bearer token with `scope=registry:admin:*` (preferred for `naust-ui` acting on behalf of a signed-in admin)
+  2. Admin user Basic Auth (when `auth.strategy != "token"`)
+  3. Configured `[admin_api]` Basic credentials
+  - Unauthenticated requests receive `401 Unauthorized`; authenticated non-admins receive `403 Forbidden`.
+- **Optimistic concurrency (`ETag` / `If-Match`):** Every response returns `ETag: "<revision>"` and `"revision": <u64>`, plus `Cache-Control: no-store`. Send `If-Match: "<revision>"` on `POST`/`PATCH`/`PUT`/`DELETE` to prevent lost updates (`412 Precondition Failed` on conflict).
+- **Security invariant:** Password hashes and secrets are never returned by `GET` endpoints.
+
+#### Users (`/_admin/users`)
+| Method & Path | Query / Body | Response |
+|---|---|---|
+| `GET /_admin/users?n=&last=&q=` | Paginated (`Link: rel="next"`), case-insensitive `?q=` | `200 OK` `{ "revision": 2, "users": [{ "name", "enabled", "groups", "grants", "max_ttl_secs", "updated_at" }] }` |
+| `POST /_admin/users` | `{ "name", "password", "enabled": true, "groups": ["devs"], "grants": [{ "repo_prefix": "acme/", "actions": ["pull","push"] }], "max_ttl_secs": 3600 }` | `201 Created` `{ "revision", "user": { ... } }` (`409` if exists, `400` on invalid name/password/grant/unknown group) |
+| `PATCH /_admin/users/{name}` | Partial `{ "enabled", "groups", "grants", "max_ttl_secs", "password" }` | `200 OK` `{ "revision", "user": { ... } }`. Disabling or resetting password **instantly revokes** active Bearer tokens for that user. `409` if disabling/demoting last enabled admin. |
+| `DELETE /_admin/users/{name}` | *(none)* | `204 No Content`. Instantly revokes active Bearer tokens. `409` if last enabled admin. |
+
+#### Groups (`/_admin/groups`)
+| Method & Path | Query / Body | Response |
+|---|---|---|
+| `GET /_admin/groups?n=&last=&q=` | Paginated (`Link: rel="next"`), `?q=` | `200 OK` `{ "revision", "groups": [{ "name", "grants", "members", "updated_at" }] }` |
+| `POST /_admin/groups` | `{ "name": "devs", "grants": [{ "repo_prefix": "acme/", "actions": ["pull","push"] }] }` | `201 Created` `{ "revision", "group": { ... } }` (`409` if exists) |
+| `PUT /_admin/groups/{name}` | `{ "grants": [...] }` | `200 OK` `{ "revision", "group": { ... } }` |
+| `DELETE /_admin/groups/{name}?force=true` | Optional `force=true` | `204 No Content`. Returns `409 Conflict` if referenced by users unless `?force=true` is passed (atomically detaches from users; still blocks removing the last enabled admin). |
+
+#### Robots (`/_admin/robots`)
+| Method & Path | Query / Body | Response |
+|---|---|---|
+| `GET /_admin/robots?n=&last=&q=` | Paginated (`Link: rel="next"`), `?q=` | `200 OK` `{ "revision", "robots": [{ "name", "grants", "max_ttl_secs", "updated_at" }] }` |
+| `POST /_admin/robots` | `{ "name": "ci-deploy", "grants": [...], "max_ttl_secs": 600 }` | `201 Created` `{ "revision", "robot": { "name", "secret": "naust_...", "grants", "max_ttl_secs", "updated_at" } }` — **`secret` is returned once only.** |
+| `PATCH /_admin/robots/{name}` | Partial `{ "grants", "max_ttl_secs", "rotate_secret": true }` | `200 OK` `{ "revision", "robot": { ... } }` (includes new `"secret"` once when `rotate_secret: true` and revokes prior Bearer tokens). |
+| `DELETE /_admin/robots/{name}` | *(none)* | `204 No Content` (revokes prior Bearer tokens). |
+
+#### Per-Prefix Visibility & Effective Access (`/_admin/access`)
+| Method & Path | Query / Body | Response |
+|---|---|---|
+| `GET /_admin/access?prefix=acme/` | Required `prefix` | `200 OK` `{ "revision", "prefix": "acme", "public_pull": false, "visibility_source": "explicit_private"\|"explicit_public"\|"inherited", "groups": [{ "name", "actions" }], "users": [{ "name", "enabled", "actions", "via_groups" }] }` |
+| `PUT /_admin/access/visibility` | `{ "prefix": "acme/", "public_pull": true \| false \| null }` (`null` clears the explicit override to inherit global/parent visibility) | `200 OK` `{ "revision", "prefix", "public_pull", "visibility_source" }` |
+
+*(Visibility precedence: longest path-boundary prefix match wins between explicit public and explicit private prefixes; equal-length ties fail closed to private; unmatched prefixes inherit global `anonymous_pull`.)*
+
 ---
 
 ## 6. Pagination, Caching & Error Contract
@@ -323,6 +375,8 @@ Common status codes:
 - `401 Unauthorized` (`UNAUTHORIZED`) — missing/expired/insufficient token (check `WWW-Authenticate` and re-mint via `/token`)
 - `403 Forbidden` (`DENIED`) — valid identity, denied by RBAC or push allowlist
 - `404 Not Found` (`NAME_UNKNOWN`, `MANIFEST_UNKNOWN`, `BLOB_UNKNOWN`)
+- `409 Conflict` (`CONFLICT`) — duplicate user/group/robot, group still referenced, last-admin protection, or GC already running
+- `412 Precondition Failed` (`PRECONDITION_FAILED`) — stale `If-Match` revision on `/_admin/*` RBAC mutation
 - `429 Too Many Requests` — concurrency or `/token` rate limit exceeded; inspect `Retry-After`
 - `503 Service Unavailable` — `/readyz` unhealthy
 
@@ -342,3 +396,7 @@ Common status codes:
 | **Tag / Manifest / Layer Inspector** | `GET /v2/{name}/manifests/{digest}` · `GET /v2/{name}/blobs/{config_digest}` · `GET /v2/{name}/referrers/{digest}` |
 | **Delete Tag / Manifest** | `GET /token?service=...&scope=repository:{name}:delete` → `DELETE /v2/{name}/tags/reference/{tag}` (or `/manifests/{digest}`) |
 | **Admin Ops & GC Dashboard** | `GET /healthz` · `GET /readyz` · `GET /metrics` · `GET /_admin/gc/health` · `POST /_admin/gc/{plan,quarantine,delete}` |
+| **User Management** | `GET /token?scope=registry:admin:*` → `GET /_admin/users?n=25&q=...` · `POST /_admin/users` · `PATCH /_admin/users/{name}` · `DELETE /_admin/users/{name}` |
+| **Group & Grant Management** | `GET /_admin/groups?n=25&q=...` · `POST /_admin/groups` · `PUT /_admin/groups/{name}` · `DELETE /_admin/groups/{name}[?force=true]` |
+| **Robot Management** | `GET /_admin/robots?n=25&q=...` · `POST /_admin/robots` · `PATCH /_admin/robots/{name}` · `DELETE /_admin/robots/{name}` |
+| **Project Visibility & Access** | `GET /_admin/access?prefix={prefix}` · `PUT /_admin/access/visibility` |

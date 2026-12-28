@@ -128,6 +128,8 @@ pub struct Config {
     /// A prefix matches the whole name or a path-boundary prefix (`private` matches
     /// `private` and `private/app`, not `private-repo`).
     pub private_name_prefixes: Vec<String>,
+    pub public_name_prefixes: Vec<String>,
+    pub admin_groups: Vec<String>,
     /// Whether an explicit `*` RBAC grant also confers registry catalog scope (KI-18).
     pub star_grants_catalog: bool,
 
@@ -295,6 +297,8 @@ pub struct AdminApiConfig {
     pub enabled: bool,
     pub username: Option<String>,
     pub password: Option<String>,
+    pub auth_management_enabled: bool,
+    pub auth_state_path: PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -351,6 +355,9 @@ impl From<&Config> for naust_auth::AuthConfig {
             token_signing_keys: cfg.token_signing_keys.clone(),
             token_ttl_secs: cfg.token_ttl_secs,
             private_name_prefixes: cfg.private_name_prefixes.clone(),
+            public_name_prefixes: cfg.public_name_prefixes.clone(),
+            admin_groups: cfg.admin_groups.clone(),
+            revoked_before: std::collections::HashMap::new(),
         }
     }
 }
@@ -699,6 +706,26 @@ impl Config {
             })
             .or_else(|| file_cfg.auth.private_name_prefixes.clone())
             .unwrap_or_else(default_private_name_prefixes);
+
+        let public_name_prefixes = env_str_opt(&["REGISTRY__AUTH__PUBLIC_NAME_PREFIXES"])
+            .map(|v| {
+                v.split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .or_else(|| file_cfg.auth.public_name_prefixes.clone())
+            .unwrap_or_default();
+
+        let admin_groups = env_str_opt(&["REGISTRY__AUTH__ADMIN_GROUPS"])
+            .map(|v| {
+                v.split(',')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .or_else(|| file_cfg.auth.admin_groups.clone())
+            .unwrap_or_else(|| vec!["admins".to_string()]);
 
         let star_grants_catalog = env_bool_opt(&["REGISTRY__AUTH__STAR_GRANTS_CATALOG"])?
             .or(file_cfg.auth.star_grants_catalog)
@@ -1115,6 +1142,21 @@ impl Config {
         let admin_api_password =
             env_str_opt(&["REGISTRY__ADMIN_API__PASSWORD", "ADMIN_API_PASSWORD"])
                 .or_else(|| file_cfg.admin_api.password.clone());
+        let admin_api_auth_management_enabled = env_bool_opt(&[
+            "REGISTRY__ADMIN_API__AUTH_MANAGEMENT_ENABLED",
+            "ADMIN_API_AUTH_MANAGEMENT_ENABLED",
+        ])?
+        .or(file_cfg.admin_api.auth_management_enabled)
+        .unwrap_or(false);
+        let admin_api_auth_state_path = env_str_opt(&[
+            "REGISTRY__ADMIN_API__AUTH_STATE_PATH",
+            "ADMIN_API_AUTH_STATE_PATH",
+        ])
+        .or_else(|| file_cfg.admin_api.auth_state_path.clone())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/var/lib/naust/auth.managed.toml"));
 
         let s3_endpoint = env_str_opt(&["REGISTRY__STORAGE__S3__ENDPOINT", "STORAGE_S3_ENDPOINT"])
             .or_else(|| file_cfg.storage.s3.endpoint.clone());
@@ -2015,7 +2057,12 @@ impl Config {
                 && !s3_single_instance_mode
             {
                 return Err(ConfigError::Conflict {
-                    message: "Unsafe S3 online GC topology: destructive online GC (blob_gc.enable_delete = true) with S3 storage backend and a process-local Sled index is unsafe in multi-instance topologies. You must explicitly configure 'storage.s3.single_instance_mode = true' (or env 'S3_SINGLE_INSTANCE_MODE=1') to affirm that only a single registry instance operates against this S3 namespace, or disable destructive online GC.".into(),
+                    message: "Unsafe S3 online GC topology: destructive online GC (blob_gc.enable_delete = true) with S3 storage backend and a process-local redb index is unsafe in multi-instance topologies. You must explicitly configure 'storage.s3.single_instance_mode = true' (or env 'S3_SINGLE_INSTANCE_MODE=1') to affirm that only a single registry instance operates against this S3 namespace, or disable destructive online GC.".into(),
+                });
+            }
+            if admin_api_auth_management_enabled && !s3_single_instance_mode {
+                return Err(ConfigError::Conflict {
+                    message: "Unsafe S3 auth management topology: admin_api.auth_management_enabled = true uses a local managed TOML file and requires storage.s3.single_instance_mode = true (or env S3_SINGLE_INSTANCE_MODE=1).".into(),
                 });
             }
         }
@@ -2050,6 +2097,8 @@ impl Config {
             auth_strategy,
             anonymous_pull,
             private_name_prefixes,
+            public_name_prefixes,
+            admin_groups,
             star_grants_catalog,
             storage_backend,
             fs_root,
@@ -2114,6 +2163,8 @@ impl Config {
                 enabled: admin_api_enabled,
                 username: admin_api_username,
                 password: admin_api_password,
+                auth_management_enabled: admin_api_auth_management_enabled,
+                auth_state_path: admin_api_auth_state_path,
             },
             resource_profile,
             memory_budget_bytes,

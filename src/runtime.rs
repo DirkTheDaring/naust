@@ -628,6 +628,21 @@ where
     let auth = Arc::new(naust_auth::AuthConfig::from(config.as_ref()));
     let auth_metrics = Arc::new(AuthMetrics::default());
     let auth_live = Arc::new(std::sync::RwLock::new(auth.clone()));
+    let auth_admin = if config.admin_api.auth_management_enabled {
+        let svc = crate::auth_admin::ManagedAuthService::open_or_seed(
+            config.admin_api.auth_state_path.clone(),
+            auth_live.clone(),
+            auth_metrics.clone(),
+        )
+        .map_err(|msg| {
+            crate::storage::StorageError::backend(format!(
+                "managed auth state initialization failed: {msg}"
+            ))
+        })?;
+        Some(Arc::new(svc))
+    } else {
+        None
+    };
     let oidc_jwks = Arc::new(crate::oidc::OidcJwksCache::new());
     let state = AppState {
         transfer_policy: Arc::new(crate::http_api::policy::HttpTransferPolicy::from(
@@ -635,6 +650,7 @@ where
         )),
         auth: auth.clone(),
         auth_live: auth_live.clone(),
+        auth_admin,
         token_svc: Arc::new(crate::token_service::TokenService::new_live(
             auth_live,
             oidc_jwks,
@@ -724,6 +740,18 @@ pub(crate) fn build_test_app_state(
     let auth = Arc::new(naust_auth::AuthConfig::from(cfg.as_ref()));
     let auth_metrics = Arc::new(AuthMetrics::default());
     let auth_live = Arc::new(std::sync::RwLock::new(auth.clone()));
+    let auth_admin = if cfg.admin_api.auth_management_enabled {
+        Some(Arc::new(
+            crate::auth_admin::ManagedAuthService::open_or_seed(
+                cfg.admin_api.auth_state_path.clone(),
+                auth_live.clone(),
+                auth_metrics.clone(),
+            )
+            .expect("managed auth store in test"),
+        ))
+    } else {
+        None
+    };
     let oidc_jwks = Arc::new(crate::oidc::OidcJwksCache::new());
     AppState {
         transfer_policy: Arc::new(crate::http_api::policy::HttpTransferPolicy::from(
@@ -731,6 +759,7 @@ pub(crate) fn build_test_app_state(
         )),
         auth: auth.clone(),
         auth_live: auth_live.clone(),
+        auth_admin,
         token_svc: Arc::new(crate::token_service::TokenService::new_live(
             auth_live,
             oidc_jwks,

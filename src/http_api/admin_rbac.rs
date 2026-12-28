@@ -1,0 +1,902 @@
+//! Thin HTTP transport adapters for managed RBAC & visibility endpoints
+//! (`/_admin/users`, `/_admin/groups`, `/_admin/robots`, `/_admin/access`).
+//!
+//! All domain invariants, atomic TOML persistence, Argon2id hashing, and
+//! optimistic concurrency live in [`crate::auth_admin::ManagedAuthService`].
+
+use crate::AppState;
+use crate::auth_admin::{
+    AuthAdminError, CreateGroupInput, CreateRobotInput, CreateUserInput, ManagedAuthService,
+    SetVisibilityInput, UpdateGroupInput, UpdateRobotInput, UpdateUserInput,
+};
+use crate::http_api::handlers::{query_bool, registry_headers, url_encode_component};
+use axum::{
+    body::Body,
+    extract::{Json, Path, Query, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+fn oci_error(status: StatusCode, code: &str, message: &str) -> Response {
+    let payload = serde_json::json!({
+        "errors": [{
+            "code": code,
+            "message": message,
+        }]
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    let mut headers = registry_headers();
+    headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    (status, headers, Body::from(bytes)).into_response()
+}
+
+fn map_admin_error(err: AuthAdminError) -> Response {
+    match err {
+        AuthAdminError::BadRequest(msg) => oci_error(StatusCode::BAD_REQUEST, "INVALID_INPUT", &msg),
+        AuthAdminError::NotFound(msg) => oci_error(StatusCode::NOT_FOUND, "NOT_FOUND", &msg),
+        AuthAdminError::Conflict(msg) => oci_error(StatusCode::CONFLICT, "CONFLICT", &msg),
+        AuthAdminError::PreconditionFailed { expected, current } => oci_error(
+            StatusCode::PRECONDITION_FAILED,
+            "PRECONDITION_FAILED",
+            &format!("stale revision: expected \"{expected}\", current is \"{current}\""),
+        ),
+        AuthAdminError::Internal(msg) => {
+            tracing::error!(error = %msg, "admin RBAC operation failed");
+            oci_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "UNKNOWN",
+                "internal server error",
+            )
+        }
+    }
+}
+
+fn json_response(status: StatusCode, revision: u64, payload: serde_json::Value) -> Response {
+    let bytes = match serde_json::to_vec(&payload) {
+        Ok(b) => b,
+        Err(_) => {
+            return oci_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "UNKNOWN",
+                "failed to encode response",
+            );
+        }
+    };
+    let mut headers = registry_headers();
+    headers.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    if let Ok(etag) = http::HeaderValue::from_str(&format!("\"{revision}\"")) {
+        headers.insert(header::ETAG, etag);
+    }
+    (status, headers, Body::from(bytes)).into_response()
+}
+
+fn require_managed_admin(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(String, Arc<ManagedAuthService>), Response> {
+    let Some(svc) = state.auth_admin.as_ref().cloned() else {
+        return Err(oci_error(
+            StatusCode::NOT_FOUND,
+            "UNSUPPORTED",
+            "auth management API is disabled",
+        ));
+    };
+    let actor = crate::auth::authorize_admin_actor(state, headers)?;
+    Ok((actor, svc))
+}
+
+fn if_match_header(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::IF_MATCH)
+        .and_then(|v| v.to_str().ok())
+}
+
+fn normalized_search_q(query: &HashMap<String, String>) -> Option<String> {
+    let raw = query.get("q")?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let capped: String = raw.chars().take(256).collect();
+    Some(capped.to_ascii_lowercase())
+}
+
+fn paginate_named<T, F>(
+    mut items: Vec<T>,
+    name_of: F,
+    query: &HashMap<String, String>,
+    base_path: &str,
+) -> (Vec<T>, Option<String>)
+where
+    F: Fn(&T) -> &str,
+{
+    let search_q = normalized_search_q(query);
+    if let Some(ref q) = search_q {
+        items.retain(|item| name_of(item).to_ascii_lowercase().contains(q.as_str()));
+    }
+    let total = items.len();
+    let n_opt = query.get("n").and_then(|s| s.parse::<usize>().ok());
+    let n = n_opt.unwrap_or(usize::MAX).max(1);
+    let start_idx = match query.get("last") {
+        Some(cursor) => items
+            .iter()
+            .position(|item| name_of(item) > cursor.as_str())
+            .unwrap_or(total),
+        None => 0,
+    };
+    let end_idx = start_idx.saturating_add(n).min(total);
+    let page: Vec<T> = items
+        .into_iter()
+        .skip(start_idx)
+        .take(end_idx.saturating_sub(start_idx))
+        .collect();
+    let link = if end_idx < total
+        && let (Some(n_raw), Some(last_item)) = (n_opt, page.last())
+    {
+        let mut l = format!(
+            "<{base_path}?n={n_raw}&last={}",
+            url_encode_component(name_of(last_item))
+        );
+        if let Some(ref q) = search_q {
+            l.push_str(&format!("&q={}", url_encode_component(q)));
+        }
+        l.push_str(">; rel=\"next\"");
+        Some(l)
+    } else {
+        None
+    };
+    (page, link)
+}
+
+fn with_optional_link(mut resp: Response, link: Option<String>) -> Response {
+    if let Some(l) = link
+        && let Ok(v) = http::HeaderValue::from_str(&l)
+    {
+        resp.headers_mut().insert(header::LINK, v);
+    }
+    resp
+}
+
+// --- Users ---
+
+pub async fn list_users(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let (_actor, svc) = match require_managed_admin(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (rev, users) = svc.list_users().await;
+    let (page, link) = paginate_named(users, |u| u.name.as_str(), &query, "/_admin/users");
+    let resp = json_response(
+        StatusCode::OK,
+        rev,
+        serde_json::json!({ "revision": rev, "users": page }),
+    );
+    with_optional_link(resp, link)
+}
+
+pub async fn create_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<CreateUserInput>,
+) -> Response {
+    let (actor, svc) = match require_managed_admin(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match svc.create_user(&actor, input, if_match_header(&headers)).await {
+        Ok((rev, user)) => json_response(
+            StatusCode::CREATED,
+            rev,
+            serde_json::json!({ "revision": rev, "user": user }),
+        ),
+        Err(err) => map_admin_error(err),
+    }
+}
+
+pub async fn update_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(input): Json<UpdateUserInput>,
+) -> Response {
+    let (actor, svc) = match require_managed_admin(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match svc
+        .update_user(&actor, &name, input, if_match_header(&headers))
+        .await
+    {
+        Ok((rev, user)) => json_response(
+            StatusCode::OK,
+            rev,
+            serde_json::json!({ "revision": rev, "user": user }),
+        ),
+        Err(err) => map_admin_error(err),
+    }
+}
+
+pub async fn delete_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let (actor, svc) = match require_managed_admin(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match svc.delete_user(&actor, &name, if_match_header(&headers)).await {
+        Ok(rev) => {
+            let mut h = registry_headers();
+            h.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+            if let Ok(etag) = http::HeaderValue::from_str(&format!("\"{rev}\"")) {
+                h.insert(header::ETAG, etag);
+            }
+            (StatusCode::NO_CONTENT, h).into_response()
+        }
+        Err(err) => map_admin_error(err),
+    }
+}
+
+// --- Groups ---
+
+pub async fn list_groups(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let (_actor, svc) = match require_managed_admin(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (rev, groups) = svc.list_groups().await;
+    let (page, link) = paginate_named(groups, |g| g.name.as_str(), &query, "/_admin/groups");
+    let resp = json_response(
+        StatusCode::OK,
+        rev,
+        serde_json::json!({ "revision": rev, "groups": page }),
+    );
+    with_optional_link(resp, link)
+}
+
+pub async fn create_group(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<CreateGroupInput>,
+) -> Response {
+    let (actor, svc) = match require_managed_admin(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match svc.create_group(&actor, input, if_match_header(&headers)).await {
+        Ok((rev, group)) => json_response(
+            StatusCode::CREATED,
+            rev,
+            serde_json::json!({ "revision": rev, "group": group }),
+        ),
+        Err(err) => map_admin_error(err),
+    }
+}
+
+pub async fn update_group(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(input): Json<UpdateGroupInput>,
+) -> Response {
+    let (actor, svc) = match require_managed_admin(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match svc
+        .update_group(&actor, &name, input, if_match_header(&headers))
+        .await
+    {
+        Ok((rev, group)) => json_response(
+            StatusCode::OK,
+            rev,
+            serde_json::json!({ "revision": rev, "group": group }),
+        ),
+        Err(err) => map_admin_error(err),
+    }
+}
+
+pub async fn delete_group(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let (actor, svc) = match require_managed_admin(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let force = query_bool(&query, "force");
+    match svc
+        .delete_group(&actor, &name, force, if_match_header(&headers))
+        .await
+    {
+        Ok(rev) => {
+            let mut h = registry_headers();
+            h.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+            if let Ok(etag) = http::HeaderValue::from_str(&format!("\"{rev}\"")) {
+                h.insert(header::ETAG, etag);
+            }
+            (StatusCode::NO_CONTENT, h).into_response()
+        }
+        Err(err) => map_admin_error(err),
+    }
+}
+
+// --- Robots ---
+
+pub async fn list_robots(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let (_actor, svc) = match require_managed_admin(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let (rev, robots) = svc.list_robots().await;
+    let (page, link) = paginate_named(robots, |r| r.name.as_str(), &query, "/_admin/robots");
+    let resp = json_response(
+        StatusCode::OK,
+        rev,
+        serde_json::json!({ "revision": rev, "robots": page }),
+    );
+    with_optional_link(resp, link)
+}
+
+pub async fn create_robot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<CreateRobotInput>,
+) -> Response {
+    let (actor, svc) = match require_managed_admin(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match svc.create_robot(&actor, input, if_match_header(&headers)).await {
+        Ok((rev, robot)) => json_response(
+            StatusCode::CREATED,
+            rev,
+            serde_json::json!({ "revision": rev, "robot": robot }),
+        ),
+        Err(err) => map_admin_error(err),
+    }
+}
+
+pub async fn update_robot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(input): Json<UpdateRobotInput>,
+) -> Response {
+    let (actor, svc) = match require_managed_admin(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match svc
+        .update_robot(&actor, &name, input, if_match_header(&headers))
+        .await
+    {
+        Ok((rev, robot)) => json_response(
+            StatusCode::OK,
+            rev,
+            serde_json::json!({ "revision": rev, "robot": robot }),
+        ),
+        Err(err) => map_admin_error(err),
+    }
+}
+
+pub async fn delete_robot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Response {
+    let (actor, svc) = match require_managed_admin(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match svc.delete_robot(&actor, &name, if_match_header(&headers)).await {
+        Ok(rev) => {
+            let mut h = registry_headers();
+            h.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+            if let Ok(etag) = http::HeaderValue::from_str(&format!("\"{rev}\"")) {
+                h.insert(header::ETAG, etag);
+            }
+            (StatusCode::NO_CONTENT, h).into_response()
+        }
+        Err(err) => map_admin_error(err),
+    }
+}
+
+// --- Access & Visibility ---
+
+pub async fn inspect_access(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let (_actor, svc) = match require_managed_admin(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(prefix) = query.get("prefix") else {
+        return oci_error(
+            StatusCode::BAD_REQUEST,
+            "INVALID_INPUT",
+            "query parameter 'prefix' is required",
+        );
+    };
+    match svc.inspect_access(prefix).await {
+        Ok(dto) => {
+            let rev = dto.revision;
+            json_response(StatusCode::OK, rev, serde_json::json!(dto))
+        }
+        Err(err) => map_admin_error(err),
+    }
+}
+
+pub async fn set_visibility(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<SetVisibilityInput>,
+) -> Response {
+    let (actor, svc) = match require_managed_admin(&state, &headers) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match svc
+        .set_visibility(&actor, input, if_match_header(&headers))
+        .await
+    {
+        Ok((rev, prefix, public_pull, source)) => json_response(
+            StatusCode::OK,
+            rev,
+            serde_json::json!({
+                "revision": rev,
+                "prefix": prefix,
+                "public_pull": public_pull,
+                "visibility_source": source.as_str(),
+            }),
+        ),
+        Err(err) => map_admin_error(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use base64::Engine as _;
+    use http::{Method, Request, StatusCode, header};
+    use std::sync::Arc;
+    use tower::ServiceExt as _;
+
+    fn basic_header(user: &str, pass: &str) -> String {
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+        format!("Basic {encoded}")
+    }
+
+    async fn read_json(resp: axum::response::Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn setup_managed_app() -> (
+        axum::Router,
+        crate::AppState,
+        std::path::PathBuf,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let fs_root = dir.path().join("registry");
+        std::fs::create_dir_all(&fs_root).unwrap();
+        let state_path = dir.path().join("auth.managed.toml");
+        let cfg_path = dir.path().join("config.toml");
+        let admin_hash = naust_auth::robot_secrets::hash_robot_secret("admin-pass-123").unwrap();
+
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+[server]
+listen_addr = "127.0.0.1:5000"
+
+[auth]
+strategy = "both"
+anonymous_pull = true
+private_name_prefixes = ["secret"]
+admin_groups = ["admins"]
+
+[auth.users]
+enabled = true
+
+[[auth.users.accounts]]
+name = "dietmar"
+secret_hash = "{admin_hash}"
+groups = ["admins"]
+
+[[auth.groups]]
+name = "admins"
+grants = [{{ repo_prefix = "*", actions = ["pull", "push", "delete"] }}]
+
+[[token.signing_keys]]
+kid = "k1"
+key = "managed-rbac-test-signing-key-12345"
+
+[admin_api]
+auth_management_enabled = true
+auth_state_path = "{}"
+
+[storage]
+backend = "fs"
+[storage.fs]
+root = "{}"
+"#,
+                state_path.display(),
+                fs_root.display()
+            ),
+        )
+        .unwrap();
+
+        let cfg = Arc::new(crate::config::Config::from_env_with_files(&[cfg_path]).unwrap());
+        let storage = Arc::new(crate::storage::fs::FsStorage::new(
+            fs_root,
+            cfg.max_upload_bytes,
+        ));
+        let state = crate::AppState::new_test(cfg, storage, None);
+        let app = crate::supervisor::build_router(state.clone());
+        (app, state, state_path, dir)
+    }
+
+    async fn mint_token(
+        app: &axum::Router,
+        user: &str,
+        pass: &str,
+        scopes: &[&str],
+    ) -> (StatusCode, serde_json::Value) {
+        let qs = scopes
+            .iter()
+            .map(|s| format!("scope={s}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        let uri = format!("/token?service=naust&{qs}");
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, basic_header(user, pass))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = read_json(resp).await;
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn full_rbac_crud_last_admin_etag_visibility_revocation_and_sighup_overlay() {
+        let (app, state, state_path, _dir) = setup_managed_app();
+        assert!(state_path.exists(), "auth.managed.toml must be seeded on startup");
+
+        // 1. Admin mints registry:admin:* token and checks /_meta/whoami
+        let (st, tok_body) =
+            mint_token(&app, "dietmar", "admin-pass-123", &["registry:admin:*"]).await;
+        assert_eq!(st, StatusCode::OK);
+        let admin_tok = tok_body["token"].as_str().unwrap().to_string();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_meta/whoami")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let whoami = read_json(resp).await;
+        assert_eq!(whoami["is_admin"], true);
+        assert_eq!(whoami["auth_management_enabled"], true);
+
+        // 2. Last-admin guard: deleting dietmar fails with 409
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/_admin/users/dietmar")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        // 3. Create group 'devs' and user 'alice'
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/_admin/groups")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "name": "devs",
+                            "grants": [{ "repo_prefix": "acme/", "actions": ["pull", "push"] }]
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let etag_after_group = resp
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let mut prev_os = state_path.as_os_str().to_os_string();
+        prev_os.push(".prev");
+        assert!(std::path::PathBuf::from(prev_os).exists());
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/_admin/users")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::IF_MATCH, &etag_after_group)
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "name": "alice",
+                            "password": "alice-secret-password",
+                            "enabled": true,
+                            "groups": ["devs"],
+                            "grants": [],
+                            "max_ttl_secs": 600
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let created_user = read_json(resp).await;
+        assert!(created_user["user"].get("secret_hash").is_none());
+
+        // 4. Stale If-Match returns 412 Precondition Failed
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/_admin/users/alice")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::IF_MATCH, &etag_after_group)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
+
+        // 5. Non-admin alice cannot mint registry:admin:* (403) and cannot call /_admin/users (403)
+        let (st, _) =
+            mint_token(&app, "alice", "alice-secret-password", &["registry:admin:*"]).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, alice_tok_body) = mint_token(
+            &app,
+            "alice",
+            "alice-secret-password",
+            &["repository:acme/app:pull,push"],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let alice_tok = alice_tok_body["token"].as_str().unwrap().to_string();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_admin/users")
+                    .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 6. Per-prefix visibility: make acme/ private
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/_admin/access/visibility")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"prefix":"acme/","public_pull":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(state.auth_snapshot().is_repo_private("acme/app"));
+
+        // Alice's Bearer token works for private acme/app BEFORE disabling alice
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_meta/tags/acme/app")
+                    .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // 7. Instant Bearer revocation + clearing max_ttl_secs via explicit null
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/_admin/users/alice")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"enabled":false,"max_ttl_secs":null}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let patched_alice = read_json(resp).await;
+        assert!(patched_alice["user"]["max_ttl_secs"].is_null());
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_meta/tags/acme/app")
+                    .header(header::AUTHORIZATION, format!("Bearer {alice_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 8. Access inspect + inherit reset (null)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_admin/access?prefix=acme/")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let acc = read_json(resp).await;
+        assert_eq!(acc["public_pull"], false);
+        assert_eq!(acc["visibility_source"], "explicit_private");
+        assert!(
+            acc["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|g| g["name"] == "devs")
+        );
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/_admin/access/visibility")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"prefix":"acme/","public_pull":null}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!state.auth_snapshot().is_repo_private("acme/app"));
+
+        // 9. Delete group referenced by alice: 409 without ?force=true, 204 with ?force=true
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/_admin/groups/devs")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/_admin/groups/devs?force=true")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+        // 10. Robot CRUD: secret returned once on POST, works for /token
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/_admin/robots")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"name":"ci-bot","grants":[{"repo_prefix":"acme/","actions":["pull","push"]}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let robot_created = read_json(resp).await;
+        let robot_secret = robot_created["robot"]["secret"].as_str().unwrap().to_string();
+        assert!(robot_secret.starts_with("naust_"));
+
+        let (st, _) =
+            mint_token(&app, "ci-bot", &robot_secret, &["repository:acme/app:push"]).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // 11. SIGHUP reload preserves UI-managed alice & ci-bot from auth.managed.toml
+        crate::supervisor::reload_auth_from_config_paths(&state)
+            .expect("SIGHUP reload must preserve managed overlay");
+        let snap = state.auth_snapshot();
+        assert!(snap.users.accounts.iter().any(|u| u.name == "alice"));
+        assert!(snap.robots.accounts.iter().any(|r| r.name == "ci-bot"));
+    }
+}

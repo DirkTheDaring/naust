@@ -4,7 +4,7 @@ use axum::{
     http::Request,
     middleware::Next,
     response::IntoResponse,
-    routing::{any, get, post},
+    routing::{any, get, patch, post, put},
 };
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -103,6 +103,50 @@ pub fn build_router(state: AppState) -> Router {
         Router::new()
     };
 
+    let admin_rbac = if state.auth_admin.is_some() {
+        Router::new()
+            .route(
+                "/_admin/users",
+                get(crate::http_api::admin_rbac::list_users)
+                    .post(crate::http_api::admin_rbac::create_user),
+            )
+            .route(
+                "/_admin/users/{name}",
+                patch(crate::http_api::admin_rbac::update_user)
+                    .delete(crate::http_api::admin_rbac::delete_user),
+            )
+            .route(
+                "/_admin/groups",
+                get(crate::http_api::admin_rbac::list_groups)
+                    .post(crate::http_api::admin_rbac::create_group),
+            )
+            .route(
+                "/_admin/groups/{name}",
+                put(crate::http_api::admin_rbac::update_group)
+                    .delete(crate::http_api::admin_rbac::delete_group),
+            )
+            .route(
+                "/_admin/robots",
+                get(crate::http_api::admin_rbac::list_robots)
+                    .post(crate::http_api::admin_rbac::create_robot),
+            )
+            .route(
+                "/_admin/robots/{name}",
+                patch(crate::http_api::admin_rbac::update_robot)
+                    .delete(crate::http_api::admin_rbac::delete_robot),
+            )
+            .route(
+                "/_admin/access",
+                get(crate::http_api::admin_rbac::inspect_access),
+            )
+            .route(
+                "/_admin/access/visibility",
+                put(crate::http_api::admin_rbac::set_visibility),
+            )
+    } else {
+        Router::new()
+    };
+
     let probe = Router::new()
         .route("/healthz", get(crate::http_api::health::healthz))
         .route("/readyz", get(crate::http_api::health::readyz))
@@ -112,6 +156,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(probe)
         .merge(token)
         .merge(admin)
+        .merge(admin_rbac)
         .merge(meta)
         .merge(v2)
         .with_state(state.clone())

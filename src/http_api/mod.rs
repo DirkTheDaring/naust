@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod admin_rbac;
 pub mod auth_token;
 pub mod blobs;
 pub mod catalog;

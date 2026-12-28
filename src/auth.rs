@@ -148,7 +148,8 @@ pub(crate) fn authorize_repo_action(
             token,
             &auth.token_service,
             auth.token_ttl_secs,
-        ) && security::token_allows_repo_action(&claims, repo, action)
+        ) && !auth.is_token_subject_revoked(&claims)
+            && security::token_allows_repo_action(&claims, repo, action)
         {
             return Ok(());
         }
@@ -209,7 +210,8 @@ pub(crate) fn allows_repo_pull(state: &AppState, headers: &HeaderMap, repo: &str
             token,
             &auth.token_service,
             auth.token_ttl_secs,
-        ) {
+        ) && !auth.is_token_subject_revoked(&claims)
+        {
             security::token_allows_repo_action(&claims, repo, security::RepoAction::Pull)
         } else {
             false
@@ -253,6 +255,7 @@ fn catalog_shows_private_names(state: &AppState, headers: &HeaderMap) -> bool {
             &auth.token_service,
             auth.token_ttl_secs,
         )
+        && !auth.is_token_subject_revoked(&claims)
         && bearer_claims_are_authenticated(&claims)
         && security::token_allows_catalog_action(&claims)
     {
@@ -276,7 +279,7 @@ pub(crate) fn basic_allows_catalog(cfg: &crate::config::Config, user: &str, pass
 
 pub(crate) fn is_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
     let auth = state.auth_snapshot();
-    // Bearer: accept any valid, unexpired token minted by this registry.
+    // Bearer: accept any valid, unexpired, non-revoked token minted by this registry.
     if let Some(token) = bearer_token_from_headers(headers)
         && let Ok(claims) = security::verify_bearer_token_bound_with_keys(
             &auth.token_signing_keys,
@@ -284,6 +287,7 @@ pub(crate) fn is_authenticated(state: &AppState, headers: &HeaderMap) -> bool {
             &auth.token_service,
             auth.token_ttl_secs,
         )
+        && !auth.is_token_subject_revoked(&claims)
         && bearer_claims_are_authenticated(&claims)
     {
         return true;
@@ -312,6 +316,7 @@ pub(crate) struct CallerIdentity {
     pub auth_method: &'static str,
     pub anonymous_pull: bool,
     pub can_catalog: bool,
+    pub is_admin: bool,
     pub scopes: Vec<security::TokenScope>,
 }
 
@@ -328,14 +333,17 @@ pub(crate) fn inspect_caller(state: &AppState, headers: &HeaderMap) -> CallerIde
             &auth.token_service,
             auth.token_ttl_secs,
         )
+        && !auth.is_token_subject_revoked(&claims)
     {
         let authenticated = bearer_claims_are_authenticated(&claims);
+        let is_admin = authenticated && naust_auth::policy::token_allows_admin(&claims);
         return CallerIdentity {
             authenticated,
             subject: claims.sub,
             auth_method: if authenticated { "bearer" } else { "anonymous" },
             anonymous_pull: auth.anonymous_pull,
             can_catalog,
+            is_admin,
             scopes: claims.scopes,
         };
     }
@@ -348,12 +356,36 @@ pub(crate) fn inspect_caller(state: &AppState, headers: &HeaderMap) -> CallerIde
             basic.password(),
         )
     {
+        let is_admin = naust_auth::policy::basic_allows_admin(&auth, basic.username(), basic.password());
         return CallerIdentity {
             authenticated: true,
             subject: Some(basic.username().to_string()),
             auth_method: "basic",
             anonymous_pull: auth.anonymous_pull,
             can_catalog,
+            is_admin,
+            scopes: Vec::new(),
+        };
+    }
+
+    if let (Some(expected_user), Some(expected_pass)) = (
+        state.config.admin_api.username.as_deref(),
+        state.config.admin_api.password.as_deref(),
+    ) && let Some(Authorization(basic)) = headers.typed_get::<Authorization<Basic>>()
+        && naust_auth::policy::configured_secrets_match(
+            basic.username(),
+            basic.password(),
+            expected_user,
+            expected_pass,
+        )
+    {
+        return CallerIdentity {
+            authenticated: true,
+            subject: Some(format!("admin:{}", basic.username())),
+            auth_method: "basic",
+            anonymous_pull: auth.anonymous_pull,
+            can_catalog: true,
+            is_admin: true,
             scopes: Vec::new(),
         };
     }
@@ -364,8 +396,74 @@ pub(crate) fn inspect_caller(state: &AppState, headers: &HeaderMap) -> CallerIde
         auth_method: "anonymous",
         anonymous_pull: auth.anonymous_pull,
         can_catalog,
+        is_admin: false,
         scopes: Vec::new(),
     }
+}
+
+/// Authorizes an admin RBAC endpoint (`/_admin/{users,groups,robots,access}*`).
+///
+/// Accepts:
+/// 1. Non-revoked Naust Bearer token with `registry:admin:*` scope
+/// 2. Enabled admin user Basic Auth (when `auth_strategy != Token`)
+/// 3. Configured `[admin_api]` Basic credentials
+pub(crate) fn authorize_admin_actor(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<String, Response> {
+    let auth = state.auth_snapshot();
+
+    if let Some(token) = bearer_token_from_headers(headers) {
+        if let Ok(claims) = security::verify_bearer_token_bound_with_keys(
+            &auth.token_signing_keys,
+            token,
+            &auth.token_service,
+            auth.token_ttl_secs,
+        ) && !auth.is_token_subject_revoked(&claims)
+            && bearer_claims_are_authenticated(&claims)
+        {
+            if naust_auth::policy::token_allows_admin(&claims) {
+                return Ok(claims.sub.unwrap_or_else(|| "bearer-admin".to_string()));
+            }
+            return Err(errors::denied("admin access required").into_response());
+        }
+        let mut resp = errors::unauthorized("authentication required");
+        append_www_authenticate_headers(state, resp.headers_mut(), Some("registry:admin:*"));
+        return Err(resp);
+    }
+
+    if let Some(Authorization(basic)) = headers.typed_get::<Authorization<Basic>>() {
+        // 1. Dedicated [admin_api] Basic credentials (if configured)
+        if let (Some(expected_user), Some(expected_pass)) = (
+            state.config.admin_api.username.as_deref(),
+            state.config.admin_api.password.as_deref(),
+        ) && naust_auth::policy::configured_secrets_match(
+            basic.username(),
+            basic.password(),
+            expected_user,
+            expected_pass,
+        ) {
+            return Ok(format!("admin:{}", basic.username()));
+        }
+
+        // 2. Admin user Basic credentials (when Basic auth is permitted)
+        if auth.auth_strategy != crate::config::AuthStrategy::Token {
+            if naust_auth::policy::basic_allows_admin(&auth, basic.username(), basic.password()) {
+                return Ok(format!("user:{}", basic.username()));
+            }
+            if naust_auth::policy::verify_any_basic_credentials(
+                &auth,
+                basic.username(),
+                basic.password(),
+            ) {
+                return Err(errors::denied("admin access required").into_response());
+            }
+        }
+    }
+
+    let mut resp = errors::unauthorized("authentication required");
+    append_www_authenticate_headers(state, resp.headers_mut(), Some("registry:admin:*"));
+    Err(resp)
 }
 
 pub async fn require_auth_middleware(
@@ -455,7 +553,7 @@ pub async fn require_auth_middleware(
             &auth.token_service,
             auth.token_ttl_secs,
         ) {
-            Ok(claims) => {
+            Ok(claims) if !auth.is_token_subject_revoked(&claims) => {
                 if !security::token_allows_repo_action(&claims, repo_name, required_action) {
                     return unauthorized_registry_challenge(
                         &state,
@@ -474,7 +572,7 @@ pub async fn require_auth_middleware(
                 }
                 return next.run(request).await;
             }
-            Err(_) => {
+            Ok(_) | Err(_) => {
                 return unauthorized_registry_challenge(
                     &state,
                     Some(repo_name),

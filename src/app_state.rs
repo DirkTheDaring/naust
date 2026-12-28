@@ -154,6 +154,8 @@ pub struct AppState {
     pub gc_service: Option<Arc<gc_service::GcService>>,
     /// Admin GC facade (R4/KI-26): owns the run-id sequence and defaults.
     pub gc_admin: Arc<crate::gc_admin::GcAdminService>,
+    /// Managed RBAC/auth facade (atomic TOML store, enabled via admin_api.auth_management_enabled).
+    pub auth_admin: Option<Arc<crate::auth_admin::ManagedAuthService>>,
     /// Token issuance facade (R4/KI-26): the /token handler delegates here.
     pub token_svc: Arc<crate::token_service::TokenService>,
     pub proxy: Option<Arc<proxy::Proxy>>,
