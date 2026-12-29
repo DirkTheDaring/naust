@@ -132,7 +132,7 @@ pub(crate) async fn upload_create(
     }
 
     if let Err(resp) =
-        crate::http_api::admin_projects::enforce_namespace_push_policy(&state, headers, name)
+        crate::http_api::admin_projects::enforce_namespace_push_policy(&state, headers, name).await
     {
         return resp;
     }

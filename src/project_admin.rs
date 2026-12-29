@@ -411,6 +411,8 @@ impl ManagedProjectService {
         path: PathBuf,
         existing_repos: &[String],
         project_live: Arc<RwLock<Arc<ProjectLiveState>>>,
+        auth_live: &RwLock<Arc<AuthConfig>>,
+        auth_admin: Option<&ManagedAuthService>,
     ) -> Result<Self, String> {
         let mut seeded_count: Option<usize> = None;
         let store = ManagedStore::open_or_seed(
@@ -461,7 +463,10 @@ impl ManagedProjectService {
         // Also reconcile any unmanaged storage namespaces that appeared while
         // `projects.managed.toml` already existed (e.g. from prior pushes or
         // while project management was temporarily disabled).
-        if let Err(err) = svc.reconcile_existing_namespaces(existing_repos) {
+        if seeded_count.is_none()
+            && let Err(err) =
+                svc.reconcile_existing_namespaces(existing_repos, auth_live, auth_admin)
+        {
             tracing::warn!(
                 path = %path.display(),
                 error = %err,
@@ -471,7 +476,12 @@ impl ManagedProjectService {
         Ok(svc)
     }
 
-    fn reconcile_existing_namespaces(&self, existing_repos: &[String]) -> Result<usize, String> {
+    fn reconcile_existing_namespaces(
+        &self,
+        existing_repos: &[String],
+        auth_live: &RwLock<Arc<AuthConfig>>,
+        auth_admin: Option<&ManagedAuthService>,
+    ) -> Result<usize, String> {
         let mut doc = self.lock_state().map_err(|e| e.to_string())?;
         let mut missing: Vec<String> = count_repos_by_project(existing_repos)
             .into_keys()
@@ -483,33 +493,38 @@ impl ManagedProjectService {
         }
         missing.sort();
         missing.dedup();
-        let now = now_rfc3339();
-        let mut candidate = doc.clone();
-        let default_quota = candidate.policies.default_project_storage_quota_bytes;
+        let mut adopted = 0usize;
         for name in &missing {
-            candidate.projects.push(StoredProject {
-                name: name.clone(),
-                description: String::new(),
-                created_by: "system:backfill".to_string(),
-                created_at: now.clone(),
-                updated_at: now.clone(),
-                storage_quota_bytes: default_quota,
-                immutability_rules: Vec::new(),
-                retention: RetentionPolicyConfig::default(),
+            let desired_visibility = match doc.policies.default_project_visibility {
+                DefaultProjectVisibility::Public => Some(true),
+                DefaultProjectVisibility::Private => Some(false),
+                DefaultProjectVisibility::Inherit => None,
+            }
+            .filter(|_| {
+                auth_admin.is_some()
+                    && !auth_live.read().ok().is_some_and(|a| {
+                        a.repo_visibility(name).1 != naust_auth::policy::VisibilitySource::Inherited
+                    })
             });
-        }
-        candidate.projects.sort_by(|a, b| a.name.cmp(&b.name));
-        let rev = self
-            .commit_locked(&mut candidate)
+            self.register_project_locked(
+                &mut doc,
+                name,
+                String::new(),
+                "system:backfill",
+                desired_visibility,
+                None,
+                auth_admin,
+            )
             .map_err(|e| e.to_string())?;
-        *doc = candidate;
+            adopted += 1;
+        }
         tracing::info!(
-            reconciled_projects = missing.len(),
+            reconciled_projects = adopted,
             projects = ?missing,
-            revision = rev,
+            revision = doc.revision,
             "adopted unmanaged storage namespaces into managed projects state"
         );
-        Ok(missing.len())
+        Ok(adopted)
     }
 
     /// Single internal registration path for persisting a new [`StoredProject`]
@@ -579,6 +594,7 @@ impl ManagedProjectService {
         &self,
         project: &str,
         actor: &str,
+        is_admin: bool,
         auth_live: &RwLock<Arc<AuthConfig>>,
         auth_admin: Option<&ManagedAuthService>,
         proxy_live: &RwLock<Arc<ProxyLiveState>>,
@@ -604,6 +620,19 @@ impl ManagedProjectService {
                 "global project quota ({}) exceeded",
                 doc.policies.max_projects
             )));
+        }
+        if !is_admin {
+            let owned_count = doc
+                .projects
+                .iter()
+                .filter(|p| p.created_by == actor)
+                .count();
+            if owned_count >= doc.policies.max_projects_per_user {
+                return Err(ProjectAdminError::Conflict(format!(
+                    "per-user project quota ({}) exceeded",
+                    doc.policies.max_projects_per_user
+                )));
+            }
         }
 
         let desired_visibility = match doc.policies.default_project_visibility {

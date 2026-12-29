@@ -260,7 +260,7 @@ pub(crate) async fn can_caller_create_project(state: &AppState, headers: &Header
 ///
 /// Must be called AFTER `authorize_repo_action(..., Push)` so unauthenticated or
 /// unauthorized callers never trigger project creation or leak project existence.
-pub(crate) fn enforce_namespace_push_policy(
+pub(crate) async fn enforce_namespace_push_policy(
     state: &AppState,
     headers: &HeaderMap,
     repo_name: &str,
@@ -291,18 +291,34 @@ pub(crate) fn enforce_namespace_push_policy(
                     &format!("project '{project}' does not exist"),
                 ));
             }
-            if let Some(ref project_admin) = state.project_admin {
-                let actor = crate::auth::inspect_caller(state, headers)
-                    .subject
-                    .unwrap_or_else(|| "system:auto".to_string());
-                match project_admin.ensure_project_for_push(
-                    project,
-                    &actor,
-                    &state.auth_live,
-                    state.auth_admin.as_deref(),
-                    &state.proxy_live,
-                ) {
-                    Ok(Some(_)) => {
+            if let Some(project_admin) = state.project_admin.clone() {
+                // Offload caller inspection (potential Basic Auth Argon2 check) and
+                // atomic TOML fsync writes off the async Tokio worker thread.
+                let state_bg = state.clone();
+                let headers_bg = headers.clone();
+                let project_owned = project.to_string();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let caller = crate::auth::inspect_caller(&state_bg, &headers_bg);
+                    let actor = caller.subject.unwrap_or_else(|| "system:auto".to_string());
+                    let created = project_admin.ensure_project_for_push(
+                        &project_owned,
+                        &actor,
+                        caller.is_admin,
+                        &state_bg.auth_live,
+                        state_bg.auth_admin.as_deref(),
+                        &state_bg.proxy_live,
+                    )?;
+                    Ok::<(Option<u64>, String), ProjectAdminError>((created, actor))
+                })
+                .await
+                .map_err(|e| {
+                    map_project_error(ProjectAdminError::Internal(format!(
+                        "project auto-registration task failed: {e}"
+                    )))
+                })?;
+
+                match outcome {
+                    Ok((Some(_), actor)) => {
                         let mut pev = crate::audit_log::AuditEventInput::new(
                             crate::audit_log::AuditOperation::AdminProjectCreate,
                             actor,
@@ -311,7 +327,7 @@ pub(crate) fn enforce_namespace_push_policy(
                         pev.detail = Some("auto-created on push".to_string());
                         state.record_audit(pev);
                     }
-                    Ok(None) => {}
+                    Ok((None, _)) => {}
                     Err(err) => return Err(map_project_error(err)),
                 }
             }
@@ -1418,12 +1434,21 @@ mod tests {
             project_state_path,
             &["charts/mychart".to_string(), "nvidia/cuda".to_string()],
             fresh_live.clone(),
+            &state.auth_live,
+            state.auth_admin.as_deref(),
         )
         .expect("reopen with reconciliation");
         assert!(fresh_live.read().unwrap().contains_project("charts"));
         assert!(
             fresh_live.read().unwrap().contains_project("nvidia"),
             "startup reconciliation must adopt unmanaged storage namespaces"
+        );
+        // Reconciled project must fail-closed to default_project_visibility (explicit_private)!
+        let (nvidia_priv, nvidia_src) = state.auth_snapshot().repo_visibility("nvidia");
+        assert!(nvidia_priv);
+        assert_eq!(
+            nvidia_src,
+            naust_auth::policy::VisibilitySource::ExplicitPrivate
         );
         drop(reopened);
         let _ = state;

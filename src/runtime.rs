@@ -726,6 +726,8 @@ where
             config.admin_api.project_state_path.clone(),
             &existing_repos,
             project_live.clone(),
+            &auth_live,
+            auth_admin.as_deref(),
         )
         .map_err(|msg| {
             crate::storage::StorageError::backend(format!(
@@ -917,6 +919,8 @@ pub(crate) fn build_test_app_state(
                 cfg.admin_api.project_state_path.clone(),
                 &existing_repos,
                 project_live.clone(),
+                &auth_live,
+                auth_admin.as_deref(),
             )
             .expect("managed projects store in test"),
         ))

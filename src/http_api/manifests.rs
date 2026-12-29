@@ -308,7 +308,7 @@ pub(crate) async fn manifest_put(
     audit_ctx: &AuditRequestContext,
 ) -> Response {
     if let Err(resp) =
-        crate::http_api::admin_projects::enforce_namespace_push_policy(&state, headers, name)
+        crate::http_api::admin_projects::enforce_namespace_push_policy(&state, headers, name).await
     {
         return resp;
     }
