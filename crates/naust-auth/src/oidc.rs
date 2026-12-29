@@ -143,10 +143,7 @@ fn claim_value_matches(pattern: &str, claim_val: &Value) -> bool {
 
     match claim_val {
         Value::String(s) => matches_str(s),
-        Value::Array(arr) => arr
-            .iter()
-            .filter_map(|v| v.as_str())
-            .any(matches_str),
+        Value::Array(arr) => arr.iter().filter_map(|v| v.as_str()).any(matches_str),
         _ => false,
     }
 }

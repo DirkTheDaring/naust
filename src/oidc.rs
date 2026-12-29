@@ -172,7 +172,9 @@ mod tests {
                 get(|| async move {
                     // Chunked stream exceeding JWKS_MAX_BODY_BYTES without Content-Length
                     let chunk = bytes::Bytes::from(vec![b' '; 64 * 1024]);
-                    let stream = futures_util::stream::iter((0..12).map(move |_| Ok::<_, std::io::Error>(chunk.clone())));
+                    let stream = futures_util::stream::iter(
+                        (0..12).map(move |_| Ok::<_, std::io::Error>(chunk.clone())),
+                    );
                     Body::from_stream(stream)
                 }),
             );

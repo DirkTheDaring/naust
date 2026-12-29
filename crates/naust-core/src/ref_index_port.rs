@@ -340,7 +340,10 @@ pub mod test_doubles {
             Ok(())
         }
 
-        async fn rebuild(&self, _storage: &dyn BlobRefIndexStoragePort) -> Result<(), RefIndexError> {
+        async fn rebuild(
+            &self,
+            _storage: &dyn BlobRefIndexStoragePort,
+        ) -> Result<(), RefIndexError> {
             self.mark_ready()
         }
 

@@ -1343,10 +1343,13 @@ async fn test_minimal_fake_gc_service_and_policy_context() {
     assert_eq!(plan_res.scanned_blobs, 0);
 
     // Build PolicyContext with GcServiceStoragePort
-    let mut policy_ctx =
-        PolicyContext::build(fake_gc_storage.as_ref(), idx.clone(), BlobGcPolicy::TagRooted)
-            .await
-            .expect("build policy ctx");
+    let mut policy_ctx = PolicyContext::build(
+        fake_gc_storage.as_ref(),
+        idx.clone(),
+        BlobGcPolicy::TagRooted,
+    )
+    .await
+    .expect("build policy ctx");
     let unref = sha256_digest(b"unreferenced-blob");
     let is_ref = policy_ctx
         .is_referenced(&unref)

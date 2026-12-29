@@ -5,7 +5,9 @@
 //! backend-neutral cache purge live in [`crate::proxy_admin::ManagedProxyService`].
 
 use crate::AppState;
-use crate::http_api::admin_common::{if_match_header, json_response, oci_error, record_admin_audit};
+use crate::http_api::admin_common::{
+    if_match_header, json_response, oci_error, record_admin_audit,
+};
 use crate::http_api::handlers::{query_bool, registry_headers, url_encode_component};
 use crate::proxy_admin::{
     CreateUpstreamInput, ManagedProxyService, ProxyAdminError, ReplaceRepoRulesInput,
@@ -80,7 +82,9 @@ pub async fn list_upstreams(
         upstreams.retain(|u| {
             u.id.to_ascii_lowercase().contains(q.as_str())
                 || u.base_url.to_ascii_lowercase().contains(q.as_str())
-                || u.hosts.iter().any(|h| h.to_ascii_lowercase().contains(q.as_str()))
+                || u.hosts
+                    .iter()
+                    .any(|h| h.to_ascii_lowercase().contains(q.as_str()))
                 || u.path_prefix
                     .as_deref()
                     .is_some_and(|p| p.to_ascii_lowercase().contains(q.as_str()))
@@ -270,10 +274,7 @@ pub async fn test_upstream(
     }
 }
 
-pub async fn list_repo_rules(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
+pub async fn list_repo_rules(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let (_actor, svc) = match require_managed_proxy(&state, &headers) {
         Ok(v) => v,
         Err(r) => return r,
@@ -356,8 +357,7 @@ mod tests {
     use tower::ServiceExt as _;
 
     fn basic_header(user: &str, pass: &str) -> String {
-        let encoded =
-            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+        let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
         format!("Basic {encoded}")
     }
 
@@ -522,8 +522,15 @@ root = "{}"
         // 4. Verify Proxy::decision_for_repo strips path_prefix for upstream_repo while preserving local_repo
         {
             let live = state.proxy_snapshot();
-            let rt = live.upstreams.iter().find(|u| u.id == "docker-hub").unwrap();
-            let dec = rt.engine.decision_for_repo("dockerhub/library/alpine").unwrap();
+            let rt = live
+                .upstreams
+                .iter()
+                .find(|u| u.id == "docker-hub")
+                .unwrap();
+            let dec = rt
+                .engine
+                .decision_for_repo("dockerhub/library/alpine")
+                .unwrap();
             assert_eq!(dec.local_repo.as_str(), "dockerhub/library/alpine");
             assert_eq!(dec.upstream_repo.as_str(), "library/alpine");
         }
@@ -624,7 +631,8 @@ root = "{}"
         assert_eq!(test_res["reachable"], false);
 
         // Test Connection succeeds against local mock /v2/ when block_private_networks = false
-        let mock_app = axum::Router::new().route("/v2/", axum::routing::get(|| async { StatusCode::OK }));
+        let mock_app =
+            axum::Router::new().route("/v2/", axum::routing::get(|| async { StatusCode::OK }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, mock_app).await.unwrap() });
@@ -729,13 +737,13 @@ root = "{}"
             crate::proxy_admin::ProxyLiveState::default(),
         )));
 
-        let err = crate::proxy_admin::ManagedProxyService::open_or_seed(
-            state_path,
-            cfg,
-            proxy_live,
-        )
-        .err()
-        .expect("corrupt proxy.managed.toml must fail closed");
-        assert!(err.contains("corrupt") && err.contains(".prev"), "got: {err}");
+        let err =
+            crate::proxy_admin::ManagedProxyService::open_or_seed(state_path, cfg, proxy_live)
+                .err()
+                .expect("corrupt proxy.managed.toml must fail closed");
+        assert!(
+            err.contains("corrupt") && err.contains(".prev"),
+            "got: {err}"
+        );
     }
 }

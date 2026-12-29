@@ -3,8 +3,8 @@
 //! for managed server state (`auth.managed.toml`, `proxy.managed.toml`, `projects.managed.toml`).
 
 use naust_auth::SecretString;
-use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -138,8 +138,13 @@ where
             .map_err(|_| format!("{} state lock poisoned", self.label))?;
         let raw = std::fs::read_to_string(&self.path)
             .map_err(|e| format!("failed to read {} {}: {e}", self.label, self.path.display()))?;
-        let doc: Doc = toml::from_str(&raw)
-            .map_err(|e| format!("failed to parse {} {}: {e}", self.label, self.path.display()))?;
+        let doc: Doc = toml::from_str(&raw).map_err(|e| {
+            format!(
+                "failed to parse {} {}: {e}",
+                self.label,
+                self.path.display()
+            )
+        })?;
         (self.validate)(&doc).map_err(|e| e.to_string())?;
         let next_live = (self.build_live)(&doc);
         if let Ok(mut live_guard) = self.live.write() {
@@ -213,11 +218,7 @@ pub fn write_file_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Atomically persists `doc` as pretty-printed TOML at `path` (`0600`), writing a `.prev`
 /// backup of the prior version if present, `fsync`ing temp file + parent directory.
-pub fn write_atomic_toml<T: Serialize>(
-    path: &Path,
-    doc: &T,
-    label: &str,
-) -> Result<(), String> {
+pub fn write_atomic_toml<T: Serialize>(path: &Path, doc: &T, label: &str) -> Result<(), String> {
     let serialized = toml::to_string_pretty(doc)
         .map_err(|e| format!("failed to serialize {label} TOML: {e}"))?;
     let parent = path
@@ -242,8 +243,12 @@ pub fn write_atomic_toml<T: Serialize>(
 
     write_file_0600(&tmp_path, serialized.as_bytes())
         .map_err(|e| format!("failed to write temp {label} {}: {e}", tmp_path.display()))?;
-    std::fs::rename(&tmp_path, path)
-        .map_err(|e| format!("failed to atomically rename {label} to {}: {e}", path.display()))?;
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        format!(
+            "failed to atomically rename {label} to {}: {e}",
+            path.display()
+        )
+    })?;
     if let Ok(dir) = std::fs::File::open(parent) {
         let _ = dir.sync_all();
     }

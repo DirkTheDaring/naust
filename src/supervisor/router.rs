@@ -35,10 +35,7 @@ pub fn build_router(state: AppState) -> Router {
         ));
 
     let meta = Router::new()
-        .route(
-            "/_meta/whoami",
-            get(crate::http_api::catalog::meta_whoami),
-        )
+        .route("/_meta/whoami", get(crate::http_api::catalog::meta_whoami))
         .route(
             "/_meta/catalog",
             get(crate::http_api::catalog::meta_catalog),
@@ -248,7 +245,6 @@ pub fn build_router(state: AppState) -> Router {
         .layer(axum::middleware::from_fn(log_server_errors))
 }
 
-
 async fn log_server_errors(req: Request<axum::body::Body>, next: Next) -> impl IntoResponse {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -269,7 +265,6 @@ async fn log_server_errors(req: Request<axum::body::Body>, next: Next) -> impl I
 
     response
 }
-
 
 async fn request_timeout_by_path(
     axum::extract::State(state): axum::extract::State<AppState>,
@@ -448,4 +443,3 @@ fn is_streaming_path(path: &str) -> bool {
             | crate::http_api::routing::OciRoute::Blob { .. }
     )
 }
-

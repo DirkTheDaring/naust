@@ -59,7 +59,9 @@ pub(super) fn env_usize_opt(keys: &[&'static str]) -> Result<Option<usize>, Conf
         })
 }
 
-pub(super) fn env_socket_addr_opt(keys: &[&'static str]) -> Result<Option<SocketAddr>, ConfigError> {
+pub(super) fn env_socket_addr_opt(
+    keys: &[&'static str],
+) -> Result<Option<SocketAddr>, ConfigError> {
     let Some((key, v)) = env_str_any(keys) else {
         return Ok(None);
     };
@@ -105,4 +107,3 @@ pub(super) fn parse_cidrs_opt(
     }
     Ok(out)
 }
-

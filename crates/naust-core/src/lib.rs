@@ -77,11 +77,11 @@ pub mod prelude {
         ManifestReadService, ProxyTarget, ReferrersQueryService, TagQueryService,
     };
     pub use crate::blob_ref_index::BlobRefIndex;
-    pub use crate::ref_index_port::RefIndexPort;
     pub use crate::consistency::ConsistencyCoordinator;
     pub use crate::gc_service::{GcBudgets, GcService};
     pub use crate::manifest_lifecycle::{ManifestLifecycleService, PublishManifestRequest};
     pub use crate::policy::{EvictionPolicy, GcPolicy, LegacyMultipartCleanupPolicy, TagPolicy};
+    pub use crate::ref_index_port::RefIndexPort;
     pub use crate::registry::canonical_name::CanonicalRepoName;
     pub use crate::registry::digest::Digest;
     pub use crate::storage::mutation_authority::RuntimeMutationAuthority;

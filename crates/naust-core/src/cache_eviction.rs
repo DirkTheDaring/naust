@@ -163,15 +163,14 @@ pub async fn collect_protected_blobs_for_manifest(
         let refs = if let Some(r) = ref_lookup.get_manifest_refs(repo, &digest) {
             r
         } else {
-            let (_meta, bytes) =
-                storage
-                    .get_manifest(repo, &digest)
-                    .await
-                    .map_err(|source| CacheProtectionError::GetManifest {
-                        repo: repo.to_string(),
-                        digest: digest.clone(),
-                        source,
-                    })?;
+            let (_meta, bytes) = storage
+                .get_manifest(repo, &digest)
+                .await
+                .map_err(|source| CacheProtectionError::GetManifest {
+                    repo: repo.to_string(),
+                    digest: digest.clone(),
+                    source,
+                })?;
             let r = parse_manifest_refs(&bytes).map_err(|source| {
                 CacheProtectionError::ParseManifest {
                     repo: repo.to_string(),

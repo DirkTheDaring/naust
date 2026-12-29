@@ -460,10 +460,9 @@ impl CompiledAuthz {
                 continue;
             }
 
-            let granted = self.strict_policy.intersect_capabilities_default(
-                principal,
-                &[(canonical.as_str(), requested_caps)],
-            );
+            let granted = self
+                .strict_policy
+                .intersect_capabilities_default(principal, &[(canonical.as_str(), requested_caps)]);
             if let Some((_, caps)) = granted.into_iter().next() {
                 // Preserve deterministic action ordering (pull, push, delete).
                 let mut actions = Vec::new();
@@ -553,10 +552,7 @@ impl AuthzStore {
     }
 
     pub fn load(&self) -> Arc<CompiledAuthz> {
-        self.inner
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn replace(&self, next: CompiledAuthz) {
@@ -599,7 +595,9 @@ mod tests {
                 enabled: true,
                 groups: vec![GroupConfig {
                     name: "devs".to_string(),
-                    grants: vec![Grant::try_new("acme/", vec!["pull".into(), "push".into()]).unwrap()],
+                    grants: vec![
+                        Grant::try_new("acme/", vec!["pull".into(), "push".into()]).unwrap(),
+                    ],
                 }],
                 accounts: vec![
                     UserAccountConfig {

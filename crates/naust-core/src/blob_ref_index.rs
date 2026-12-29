@@ -88,9 +88,7 @@ impl From<redb::DatabaseError> for RefIndexError {
     fn from(err: redb::DatabaseError) -> Self {
         match err {
             redb::DatabaseError::Storage(se) => map_redb_storage_error(se),
-            redb::DatabaseError::DatabaseAlreadyOpen => {
-                RefIndexError::Internal(err.to_string())
-            }
+            redb::DatabaseError::DatabaseAlreadyOpen => RefIndexError::Internal(err.to_string()),
             redb::DatabaseError::UpgradeRequired(_) => {
                 RefIndexError::Configuration(err.to_string())
             }

@@ -423,9 +423,9 @@ fn validate_path_prefix(raw: &str) -> Result<String, ProxyAdminError> {
     }
     let bytes = p.as_bytes();
     if !bytes[0].is_ascii_alphanumeric()
-        || !bytes
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+        || !bytes.iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
     {
         return Err(ProxyAdminError::BadRequest(format!(
             "path_prefix '{raw}' contains invalid characters"
@@ -474,14 +474,17 @@ fn redirect_policy_to_str(p: RedirectPolicy) -> String {
 
 fn parse_repo_rule_dto(dto: &RepoRuleDto) -> Result<ProxyRepoRule, ProxyAdminError> {
     let match_pattern = ProxyRepoPattern::parse(&dto.match_pattern).map_err(|e| {
-        ProxyAdminError::BadRequest(format!("invalid repo rule match '{}': {e}", dto.match_pattern))
+        ProxyAdminError::BadRequest(format!(
+            "invalid repo rule match '{}': {e}",
+            dto.match_pattern
+        ))
     })?;
     let upstream_repo = match dto.upstream_repo.as_deref() {
-        Some(s) if !s.trim().is_empty() => Some(
-            CanonicalRepoName::parse(s.trim()).map_err(|e| {
+        Some(s) if !s.trim().is_empty() => {
+            Some(CanonicalRepoName::parse(s.trim()).map_err(|e| {
                 ProxyAdminError::BadRequest(format!("invalid upstream_repo '{s}': {e}"))
-            })?,
-        ),
+            })?)
+        }
         _ => None,
     };
     let tag_policy = match &dto.tag_policy {
@@ -578,7 +581,11 @@ fn check_if_match(if_match: Option<&str>, current_rev: u64) -> Result<(), ProxyA
         .map_err(|(expected, current)| ProxyAdminError::PreconditionFailed { expected, current })
 }
 
-fn derive_seed_id(hosts: &[ProxyHostPattern], base_url: &str, used: &mut HashSet<String>) -> String {
+fn derive_seed_id(
+    hosts: &[ProxyHostPattern],
+    base_url: &str,
+    used: &mut HashSet<String>,
+) -> String {
     let raw = hosts
         .first()
         .map(|h| {
@@ -586,16 +593,23 @@ fn derive_seed_id(hosts: &[ProxyHostPattern], base_url: &str, used: &mut HashSet
             s.split('.').next().unwrap_or("upstream").to_string()
         })
         .or_else(|| {
-            url::Url::parse(base_url)
-                .ok()
-                .and_then(|u| u.host_str().map(|s| s.split('.').next().unwrap_or("upstream").to_string()))
+            url::Url::parse(base_url).ok().and_then(|u| {
+                u.host_str()
+                    .map(|s| s.split('.').next().unwrap_or("upstream").to_string())
+            })
         })
         .unwrap_or_else(|| "upstream".to_string());
 
     let mut base: String = raw
         .to_ascii_lowercase()
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     base = base.trim_matches('-').to_string();
     if base.is_empty() || base == "test" {
@@ -821,45 +835,49 @@ fn build_live_state(
 
         // Reuse existing redb ProxyCacheIndex, ProxyStoragePort, purge_lock, and
         // last_used_bytes when updating an existing upstream id.
-        let (engine, cache_storage, purge_lock, last_used_bytes) =
-            if let Some(prev) = existing_by_id.get(u.id.as_str()) {
-                let db = prev.engine.cache_index();
-                let engine = Proxy::new_with_shared_index(&pcfg, db, u.path_prefix.clone())
-                    .map_err(|e| ProxyAdminError::Internal(format!("rebuild proxy '{}': {e}", u.id)))?
-                    .ok_or_else(|| ProxyAdminError::Internal("proxy unexpectedly disabled".into()))?;
-                (
-                    Arc::new(engine),
-                    prev.target.cache_storage.clone(),
-                    prev.purge_lock.clone(),
-                    prev.last_used_bytes.clone(),
-                )
+        let (engine, cache_storage, purge_lock, last_used_bytes) = if let Some(prev) =
+            existing_by_id.get(u.id.as_str())
+        {
+            let db = prev.engine.cache_index();
+            let engine = Proxy::new_with_shared_index(&pcfg, db, u.path_prefix.clone())
+                .map_err(|e| ProxyAdminError::Internal(format!("rebuild proxy '{}': {e}", u.id)))?
+                .ok_or_else(|| ProxyAdminError::Internal("proxy unexpectedly disabled".into()))?;
+            (
+                Arc::new(engine),
+                prev.target.cache_storage.clone(),
+                prev.purge_lock.clone(),
+                prev.last_used_bytes.clone(),
+            )
+        } else {
+            let db = crate::proxy::ProxyCacheIndex::open(&index_path).map_err(|e| {
+                ProxyAdminError::Internal(format!("open proxy index '{}': {e}", u.id))
+            })?;
+            let engine = Proxy::new_with_shared_index(&pcfg, db, u.path_prefix.clone())
+                .map_err(|e| ProxyAdminError::Internal(format!("create proxy '{}': {e}", u.id)))?
+                .ok_or_else(|| ProxyAdminError::Internal("proxy unexpectedly disabled".into()))?;
+            let mut cache_cfg = base_cfg.clone();
+            if cache_cfg.storage_backend == StorageBackend::Filesystem {
+                cache_cfg.fs_root = cache_fs_root.clone();
             } else {
-                let db = crate::proxy::ProxyCacheIndex::open(&index_path)
-                    .map_err(|e| ProxyAdminError::Internal(format!("open proxy index '{}': {e}", u.id)))?;
-                let engine = Proxy::new_with_shared_index(&pcfg, db, u.path_prefix.clone())
-                    .map_err(|e| ProxyAdminError::Internal(format!("create proxy '{}': {e}", u.id)))?
-                    .ok_or_else(|| ProxyAdminError::Internal("proxy unexpectedly disabled".into()))?;
-                let mut cache_cfg = base_cfg.clone();
-                if cache_cfg.storage_backend == StorageBackend::Filesystem {
-                    cache_cfg.fs_root = cache_fs_root.clone();
+                let base_prefix = cache_cfg.s3_prefix.trim_end_matches('/');
+                cache_cfg.s3_prefix = if base_prefix.is_empty() {
+                    cache_s3_prefix
                 } else {
-                    let base_prefix = cache_cfg.s3_prefix.trim_end_matches('/');
-                    cache_cfg.s3_prefix = if base_prefix.is_empty() {
-                        cache_s3_prefix
-                    } else {
-                        format!("{base_prefix}/{cache_s3_prefix}")
-                    };
-                }
-                let wiring = crate::storage_wiring::storage_wiring_try_from_config(&cache_cfg)
-                    .map_err(|e| ProxyAdminError::Internal(format!("create proxy cache storage '{}': {e}", u.id)))?;
-                let cache_storage: Arc<dyn ProxyStoragePort> = wiring.proxy_storage();
-                (
-                    Arc::new(engine),
-                    cache_storage,
-                    Arc::new(tokio::sync::Mutex::new(())),
-                    Arc::new(AtomicU64::new(0)),
-                )
-            };
+                    format!("{base_prefix}/{cache_s3_prefix}")
+                };
+            }
+            let wiring = crate::storage_wiring::storage_wiring_try_from_config(&cache_cfg)
+                .map_err(|e| {
+                    ProxyAdminError::Internal(format!("create proxy cache storage '{}': {e}", u.id))
+                })?;
+            let cache_storage: Arc<dyn ProxyStoragePort> = wiring.proxy_storage();
+            (
+                Arc::new(engine),
+                cache_storage,
+                Arc::new(tokio::sync::Mutex::new(())),
+                Arc::new(AtomicU64::new(0)),
+            )
+        };
 
         let target = ProxyTarget::new(engine.clone(), cache_storage);
         live_upstreams.push(LiveUpstreamRuntime {
@@ -1000,10 +1018,18 @@ impl ManagedProxyService {
             .state
             .lock()
             .map_err(|_| "managed proxy state lock poisoned".to_string())?;
-        let raw = std::fs::read_to_string(&self.path)
-            .map_err(|e| format!("failed to read managed proxy state {}: {e}", self.path.display()))?;
-        let doc: ManagedProxyDocument = toml::from_str(&raw)
-            .map_err(|e| format!("failed to parse managed proxy state {}: {e}", self.path.display()))?;
+        let raw = std::fs::read_to_string(&self.path).map_err(|e| {
+            format!(
+                "failed to read managed proxy state {}: {e}",
+                self.path.display()
+            )
+        })?;
+        let doc: ManagedProxyDocument = toml::from_str(&raw).map_err(|e| {
+            format!(
+                "failed to parse managed proxy state {}: {e}",
+                self.path.display()
+            )
+        })?;
         validate_document(&doc).map_err(|e| e.to_string())?;
         let prev = self
             .proxy_live
@@ -1018,7 +1044,9 @@ impl ManagedProxyService {
         Ok(())
     }
 
-    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, ManagedProxyDocument>, ProxyAdminError> {
+    fn lock_state(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, ManagedProxyDocument>, ProxyAdminError> {
         self.state
             .lock()
             .map_err(|_| ProxyAdminError::Internal("managed proxy state lock poisoned".into()))
@@ -1060,11 +1088,8 @@ impl ManagedProxyService {
             || u.path_prefix
                 .as_deref()
                 .is_some_and(|p| !p.trim().is_empty());
-        let warnings = evaluate_upstream_warnings(
-            &u.safety.redirect_policy,
-            u.enabled,
-            has_routing_matcher,
-        );
+        let warnings =
+            evaluate_upstream_warnings(&u.safety.redirect_policy, u.enabled, has_routing_matcher);
         UpstreamDto {
             id: u.id.clone(),
             enabled: u.enabled,
@@ -1203,7 +1228,8 @@ impl ManagedProxyService {
             candidate.upstreams[idx].password = None;
         } else {
             if let Some(u) = input.username {
-                candidate.upstreams[idx].username = if u.trim().is_empty() { None } else { Some(u) };
+                candidate.upstreams[idx].username =
+                    if u.trim().is_empty() { None } else { Some(u) };
             }
             if let Some(p) = input.password {
                 candidate.upstreams[idx].password = if p.expose_secret().is_empty() {
@@ -1301,52 +1327,54 @@ impl ManagedProxyService {
         &self,
         input: TestUpstreamInput,
     ) -> Result<UpstreamTestResult, ProxyAdminError> {
-        let (username, password, effective_redirect_policy, token_realm_hosts) =
-            if let Some(ref uid) = input.upstream_id {
-                let doc = self.lock_state()?;
-                let stored = doc
-                    .upstreams
-                    .iter()
-                    .find(|u| u.id == *uid)
-                    .ok_or_else(|| ProxyAdminError::NotFound(format!("upstream '{uid}' not found")))?;
-                // ADR-024: prevent credential exfiltration by only reusing stored
-                // credentials when the tested base_url matches the stored upstream host.
-                let stored_host = url::Url::parse(&stored.base_url)
-                    .ok()
-                    .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()));
-                let req_host = url::Url::parse(input.base_url.trim())
-                    .ok()
-                    .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()));
-                if stored_host != req_host {
-                    return Err(ProxyAdminError::BadRequest(
+        let (username, password, effective_redirect_policy, token_realm_hosts) = if let Some(
+            ref uid,
+        ) =
+            input.upstream_id
+        {
+            let doc = self.lock_state()?;
+            let stored =
+                doc.upstreams.iter().find(|u| u.id == *uid).ok_or_else(|| {
+                    ProxyAdminError::NotFound(format!("upstream '{uid}' not found"))
+                })?;
+            // ADR-024: prevent credential exfiltration by only reusing stored
+            // credentials when the tested base_url matches the stored upstream host.
+            let stored_host = url::Url::parse(&stored.base_url)
+                .ok()
+                .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()));
+            let req_host = url::Url::parse(input.base_url.trim())
+                .ok()
+                .and_then(|u| u.host_str().map(|s| s.to_ascii_lowercase()));
+            if stored_host != req_host {
+                return Err(ProxyAdminError::BadRequest(
                         "cannot reuse stored credentials from upstream_id for a different base_url host"
                             .to_string(),
                     ));
-                }
-                let u = input.username.or_else(|| stored.username.clone());
-                let p = input.password.or_else(|| {
-                    stored
-                        .password
-                        .as_ref()
-                        .map(crate::managed_state::PersistedSecret::to_secret_string)
-                });
-                let rp = input
-                    .redirect_policy
-                    .clone()
-                    .unwrap_or_else(|| stored.safety.redirect_policy.clone());
-                let realms = input
-                    .token_realm_hosts
-                    .clone()
-                    .unwrap_or_else(|| stored.safety.token_realm_hosts.clone());
-                (u, p, rp, realms)
-            } else {
-                let rp = input
-                    .redirect_policy
-                    .clone()
-                    .unwrap_or_else(default_redirect_policy_str);
-                let realms = input.token_realm_hosts.clone().unwrap_or_default();
-                (input.username, input.password, rp, realms)
-            };
+            }
+            let u = input.username.or_else(|| stored.username.clone());
+            let p = input.password.or_else(|| {
+                stored
+                    .password
+                    .as_ref()
+                    .map(crate::managed_state::PersistedSecret::to_secret_string)
+            });
+            let rp = input
+                .redirect_policy
+                .clone()
+                .unwrap_or_else(|| stored.safety.redirect_policy.clone());
+            let realms = input
+                .token_realm_hosts
+                .clone()
+                .unwrap_or_else(|| stored.safety.token_realm_hosts.clone());
+            (u, p, rp, realms)
+        } else {
+            let rp = input
+                .redirect_policy
+                .clone()
+                .unwrap_or_else(default_redirect_policy_str);
+            let realms = input.token_realm_hosts.clone().unwrap_or_default();
+            (input.username, input.password, rp, realms)
+        };
 
         let mut res = Proxy::test_upstream_connection(
             &input.base_url,

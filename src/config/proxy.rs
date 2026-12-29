@@ -37,7 +37,6 @@ pub(super) fn cache_key_from_base_url(base_url: &str) -> String {
     sanitize_for_path_component(base_url)
 }
 
-
 #[derive(Clone, Debug)]
 pub struct ProxyConfig {
     pub enabled: bool,
@@ -180,7 +179,6 @@ pub use crate::policy::TagPolicy;
 // consumers keep compiling until the Phase 2 crate split.
 pub use crate::policy::EvictionPolicy;
 
-
 pub(super) fn normalize_host_list(hosts: Vec<String>) -> Vec<String> {
     hosts
         .into_iter()
@@ -188,7 +186,6 @@ pub(super) fn normalize_host_list(hosts: Vec<String>) -> Vec<String> {
         .filter(|h| !h.is_empty())
         .collect()
 }
-
 
 pub(super) fn resolve_proxy_upstreams(
     storage_backend: &StorageBackend,
@@ -415,4 +412,3 @@ pub(super) fn resolve_proxy_upstreams(
 
     Ok(upstreams)
 }
-

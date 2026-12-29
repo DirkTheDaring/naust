@@ -506,7 +506,8 @@ impl AuditLogWriter {
 
             if !batch.is_empty() {
                 let now = now_unix_secs();
-                let do_age_prune = now.saturating_sub(last_age_prune_unix) >= AGE_PRUNE_INTERVAL_SECS;
+                let do_age_prune =
+                    now.saturating_sub(last_age_prune_unix) >= AGE_PRUNE_INTERVAL_SECS;
                 if do_age_prune {
                     last_age_prune_unix = now;
                 }
@@ -664,8 +665,7 @@ fn write_batch_and_prune(
             }
         }
     }
-    wtxn.commit()
-        .map_err(|e| format!("commit failed: {e}"))?;
+    wtxn.commit().map_err(|e| format!("commit failed: {e}"))?;
     Ok(())
 }
 
@@ -800,9 +800,7 @@ fn matches_repo_filter(event_repo: Option<&str>, query: &str) -> bool {
 }
 
 fn matches_search_query(ev: &StoredAuditEvent, q_lower: &str) -> bool {
-    if ev.actor.to_ascii_lowercase().contains(q_lower)
-        || ev.operation.as_str().contains(q_lower)
-    {
+    if ev.actor.to_ascii_lowercase().contains(q_lower) || ev.operation.as_str().contains(q_lower) {
         return true;
     }
     if ev
@@ -880,10 +878,7 @@ pub fn extract_source_ip(
         {
             return Some(ip.to_string());
         }
-        if let Some(xff) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-        {
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
             let mut last_valid: Option<IpAddr> = None;
             for part in xff.rsplit(',').map(str::trim) {
                 if let Ok(ip) = part.parse::<IpAddr>() {
@@ -1058,7 +1053,10 @@ mod tests {
         let (svc2, writer2) = AuditLogService::open(&cfg).unwrap();
         let token2 = tokio_util::sync::CancellationToken::new();
         let handle2 = tokio::spawn(writer2.run(token2.clone()));
-        svc2.record(AuditEventInput::new(AuditOperation::DeleteTag, "user:dietmar"));
+        svc2.record(AuditEventInput::new(
+            AuditOperation::DeleteTag,
+            "user:dietmar",
+        ));
         svc2.flush().await;
 
         let latest = svc2
@@ -1130,7 +1128,11 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(all.events.len(), 2, "expired 10-day-old event must be pruned");
+        assert_eq!(
+            all.events.len(),
+            2,
+            "expired 10-day-old event must be pruned"
+        );
         assert_eq!(all.events[0].actor, "user:new");
         assert_eq!(all.events[1].actor, "user:mid");
         assert_eq!(all.events[1].via_proxy.as_deref(), Some("docker-io"));

@@ -6,8 +6,8 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 
-use crate::ref_index_port::RefIndexPort;
 use crate::manifest_refs::parse_manifest_refs;
+use crate::ref_index_port::RefIndexPort;
 use crate::registry::canonical_name::CanonicalRepoName;
 use crate::registry::digest::Digest;
 use crate::registry::validation::is_valid_tag;

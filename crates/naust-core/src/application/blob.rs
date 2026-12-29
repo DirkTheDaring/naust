@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use crate::blob_delete_safety::{BlobDeleteResult, BlobDeleteService};
-use crate::ref_index_port::RefIndexPort;
 use crate::consistency::ConsistencyCoordinator;
+use crate::ref_index_port::RefIndexPort;
 use crate::registry::canonical_name::CanonicalRepoName;
 use crate::registry::digest::Digest;
 use crate::repository_membership_ledger::RepositoryMembershipLedger;

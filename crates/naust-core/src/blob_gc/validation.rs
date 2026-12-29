@@ -1,6 +1,6 @@
 use super::policy::PolicyContext;
-use crate::ref_index_port::RefIndexPort;
 use crate::manifest_lifecycle::LifecycleJournalRecord;
+use crate::ref_index_port::RefIndexPort;
 use crate::registry::digest::Digest;
 use crate::storage;
 use std::sync::Arc;
@@ -140,10 +140,7 @@ pub fn evaluate_five_axes(evidence: &FiveAxisEvidence) -> PreDeleteValidation {
 }
 
 /// Pure state transition function for a GC blob candidate.
-pub fn transition_gc_state(
-    current: BlobGcState,
-    validation: &PreDeleteValidation,
-) -> BlobGcState {
+pub fn transition_gc_state(current: BlobGcState, validation: &PreDeleteValidation) -> BlobGcState {
     match (current, validation) {
         (BlobGcState::Active, PreDeleteValidation::Eligible) => BlobGcState::Eligible,
         (BlobGcState::Active, PreDeleteValidation::Protected(_)) => BlobGcState::Active,
@@ -387,13 +384,37 @@ mod state_machine_tests {
         let ok = PreDeleteValidation::Eligible;
         let prot = PreDeleteValidation::Protected(GcProtectionReason::ActiveUploadPin);
 
-        assert_eq!(transition_gc_state(BlobGcState::Active, &ok), BlobGcState::Eligible);
-        assert_eq!(transition_gc_state(BlobGcState::Active, &prot), BlobGcState::Active);
-        assert_eq!(transition_gc_state(BlobGcState::Eligible, &ok), BlobGcState::Quarantined);
-        assert_eq!(transition_gc_state(BlobGcState::Eligible, &prot), BlobGcState::Active);
-        assert_eq!(transition_gc_state(BlobGcState::Quarantined, &ok), BlobGcState::Deleted);
-        assert_eq!(transition_gc_state(BlobGcState::Quarantined, &prot), BlobGcState::Restored);
-        assert_eq!(transition_gc_state(BlobGcState::Restored, &ok), BlobGcState::Eligible);
-        assert_eq!(transition_gc_state(BlobGcState::Deleted, &prot), BlobGcState::Deleted);
+        assert_eq!(
+            transition_gc_state(BlobGcState::Active, &ok),
+            BlobGcState::Eligible
+        );
+        assert_eq!(
+            transition_gc_state(BlobGcState::Active, &prot),
+            BlobGcState::Active
+        );
+        assert_eq!(
+            transition_gc_state(BlobGcState::Eligible, &ok),
+            BlobGcState::Quarantined
+        );
+        assert_eq!(
+            transition_gc_state(BlobGcState::Eligible, &prot),
+            BlobGcState::Active
+        );
+        assert_eq!(
+            transition_gc_state(BlobGcState::Quarantined, &ok),
+            BlobGcState::Deleted
+        );
+        assert_eq!(
+            transition_gc_state(BlobGcState::Quarantined, &prot),
+            BlobGcState::Restored
+        );
+        assert_eq!(
+            transition_gc_state(BlobGcState::Restored, &ok),
+            BlobGcState::Eligible
+        );
+        assert_eq!(
+            transition_gc_state(BlobGcState::Deleted, &prot),
+            BlobGcState::Deleted
+        );
     }
 }

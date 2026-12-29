@@ -288,7 +288,9 @@ pub fn validate_identifier(kind: &str, name: &str) -> Result<String, AuthAdminEr
     Ok(trimmed.to_string())
 }
 
-fn validate_password(password: &naust_auth::SecretString) -> Result<naust_auth::SecretString, AuthAdminError> {
+fn validate_password(
+    password: &naust_auth::SecretString,
+) -> Result<naust_auth::SecretString, AuthAdminError> {
     let cleaned = password.expose_secret().trim_end_matches(['\n', '\r']);
     if cleaned.is_empty() || cleaned.len() > MAX_PASSWORD_BYTES {
         return Err(AuthAdminError::BadRequest(format!(
@@ -307,9 +309,9 @@ fn normalize_visibility_prefix(raw: &str) -> Result<String, AuthAdminError> {
         ));
     }
     if cleaned.len() > 255
-        || !cleaned
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+        || !cleaned.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'/' | b'-' | b'_' | b'.')
+        })
     {
         return Err(AuthAdminError::BadRequest(format!(
             "prefix '{raw}' contains invalid characters"
@@ -318,12 +320,17 @@ fn normalize_visibility_prefix(raw: &str) -> Result<String, AuthAdminError> {
     Ok(cleaned)
 }
 
-fn parse_and_validate_grants(dtos: &[GrantDto]) -> Result<(Vec<Grant>, Vec<StoredGrant>), AuthAdminError> {
+fn parse_and_validate_grants(
+    dtos: &[GrantDto],
+) -> Result<(Vec<Grant>, Vec<StoredGrant>), AuthAdminError> {
     let mut parsed = Vec::with_capacity(dtos.len());
     let mut stored = Vec::with_capacity(dtos.len());
     for g in dtos {
         let pat = RbacRepoPattern::parse(g.repo_prefix.trim()).map_err(|e| {
-            AuthAdminError::BadRequest(format!("invalid grant repo_prefix '{}': {e}", g.repo_prefix))
+            AuthAdminError::BadRequest(format!(
+                "invalid grant repo_prefix '{}': {e}",
+                g.repo_prefix
+            ))
         })?;
         let actions: Vec<String> = g
             .actions
@@ -433,7 +440,10 @@ fn seed_document_from_auth(auth: &AuthConfig) -> ManagedAuthDocument {
     }
 }
 
-fn apply_document_to_auth(doc: &ManagedAuthDocument, base: &AuthConfig) -> Result<AuthConfig, String> {
+fn apply_document_to_auth(
+    doc: &ManagedAuthDocument,
+    base: &AuthConfig,
+) -> Result<AuthConfig, String> {
     if doc.schema_version != MANAGED_SCHEMA_VERSION {
         return Err(format!(
             "unsupported managed auth schema_version {}",
@@ -445,7 +455,10 @@ fn apply_document_to_auth(doc: &ManagedAuthDocument, base: &AuthConfig) -> Resul
     let mut groups = Vec::with_capacity(doc.groups.len());
     for g in &doc.groups {
         if !seen_groups.insert(g.name.as_str()) {
-            return Err(format!("duplicate group '{}' in managed auth state", g.name));
+            return Err(format!(
+                "duplicate group '{}' in managed auth state",
+                g.name
+            ));
         }
         groups.push(GroupConfig {
             name: g.name.clone(),
@@ -460,7 +473,10 @@ fn apply_document_to_auth(doc: &ManagedAuthDocument, base: &AuthConfig) -> Resul
             return Err(format!("duplicate user '{}' in managed auth state", u.name));
         }
         if u.secret_hash.as_str().trim().is_empty() {
-            return Err(format!("user '{}' has empty secret_hash in managed auth state", u.name));
+            return Err(format!(
+                "user '{}' has empty secret_hash in managed auth state",
+                u.name
+            ));
         }
         for grp in &u.groups {
             if !seen_groups.contains(grp.as_str()) {
@@ -484,10 +500,16 @@ fn apply_document_to_auth(doc: &ManagedAuthDocument, base: &AuthConfig) -> Resul
     let mut robots = Vec::with_capacity(doc.robots.len());
     for r in &doc.robots {
         if !seen_robots.insert(r.name.as_str()) {
-            return Err(format!("duplicate robot '{}' in managed auth state", r.name));
+            return Err(format!(
+                "duplicate robot '{}' in managed auth state",
+                r.name
+            ));
         }
         if r.secret_hash.as_str().trim().is_empty() {
-            return Err(format!("robot '{}' has empty secret_hash in managed auth state", r.name));
+            return Err(format!(
+                "robot '{}' has empty secret_hash in managed auth state",
+                r.name
+            ));
         }
         robots.push(RobotAccountConfig {
             name: r.name.clone(),
@@ -654,10 +676,18 @@ impl ManagedAuthService {
             .state
             .lock()
             .map_err(|_| "managed auth state lock poisoned".to_string())?;
-        let raw = std::fs::read_to_string(&self.path)
-            .map_err(|e| format!("failed to read managed auth state {}: {e}", self.path.display()))?;
-        let doc: ManagedAuthDocument = toml::from_str(&raw)
-            .map_err(|e| format!("failed to parse managed auth state {}: {e}", self.path.display()))?;
+        let raw = std::fs::read_to_string(&self.path).map_err(|e| {
+            format!(
+                "failed to read managed auth state {}: {e}",
+                self.path.display()
+            )
+        })?;
+        let doc: ManagedAuthDocument = toml::from_str(&raw).map_err(|e| {
+            format!(
+                "failed to parse managed auth state {}: {e}",
+                self.path.display()
+            )
+        })?;
         let merged = apply_document_to_auth(&doc, static_base)?;
         let compiled = naust_auth::CompiledAuthz::compile(&merged)
             .map_err(|e| format!("failed to compile authorization policy: {e}"))?;
@@ -683,10 +713,11 @@ impl ManagedAuthService {
         doc.revision = doc.revision.saturating_add(1);
 
         // Validate full AuthConfig AND compiled tenant-authz policy before touching disk.
-        let next_auth = apply_document_to_auth(doc, &base_auth)
-            .map_err(AuthAdminError::BadRequest)?;
-        let compiled = naust_auth::CompiledAuthz::compile(&next_auth)
-            .map_err(|e| AuthAdminError::BadRequest(format!("invalid authorization policy: {e}")))?;
+        let next_auth =
+            apply_document_to_auth(doc, &base_auth).map_err(AuthAdminError::BadRequest)?;
+        let compiled = naust_auth::CompiledAuthz::compile(&next_auth).map_err(|e| {
+            AuthAdminError::BadRequest(format!("invalid authorization policy: {e}"))
+        })?;
 
         write_atomic_toml(&self.path, doc).map_err(AuthAdminError::Internal)?;
 
@@ -738,7 +769,9 @@ impl ManagedAuthService {
         check_if_match(if_match, doc.revision)?;
 
         if doc.users.iter().any(|u| u.name == name) {
-            return Err(AuthAdminError::Conflict(format!("user '{name}' already exists")));
+            return Err(AuthAdminError::Conflict(format!(
+                "user '{name}' already exists"
+            )));
         }
         for grp in &input.groups {
             if !doc.groups.iter().any(|g| g.name == *grp) {
@@ -964,7 +997,9 @@ impl ManagedAuthService {
         check_if_match(if_match, doc.revision)?;
 
         if doc.groups.iter().any(|g| g.name == name) {
-            return Err(AuthAdminError::Conflict(format!("group '{name}' already exists")));
+            return Err(AuthAdminError::Conflict(format!(
+                "group '{name}' already exists"
+            )));
         }
 
         let updated_at = now_rfc3339();
@@ -1012,7 +1047,9 @@ impl ManagedAuthService {
 
         let mut candidate = doc.clone();
         let Some(idx) = candidate.groups.iter().position(|g| g.name == name) else {
-            return Err(AuthAdminError::NotFound(format!("group '{name}' not found")));
+            return Err(AuthAdminError::NotFound(format!(
+                "group '{name}' not found"
+            )));
         };
         let updated_at = now_rfc3339();
         candidate.groups[idx].grants = stored_grants.clone();
@@ -1064,7 +1101,9 @@ impl ManagedAuthService {
 
         let mut candidate = doc.clone();
         let Some(idx) = candidate.groups.iter().position(|g| g.name == name) else {
-            return Err(AuthAdminError::NotFound(format!("group '{name}' not found")));
+            return Err(AuthAdminError::NotFound(format!(
+                "group '{name}' not found"
+            )));
         };
 
         let referencing: Vec<String> = candidate
@@ -1143,7 +1182,9 @@ impl ManagedAuthService {
         check_if_match(if_match, doc.revision)?;
 
         if doc.robots.iter().any(|r| r.name == name) {
-            return Err(AuthAdminError::Conflict(format!("robot '{name}' already exists")));
+            return Err(AuthAdminError::Conflict(format!(
+                "robot '{name}' already exists"
+            )));
         }
 
         let updated_at = now_rfc3339();
@@ -1205,7 +1246,9 @@ impl ManagedAuthService {
 
         let mut candidate = doc.clone();
         let Some(idx) = candidate.robots.iter().position(|r| r.name == name) else {
-            return Err(AuthAdminError::NotFound(format!("robot '{name}' not found")));
+            return Err(AuthAdminError::NotFound(format!(
+                "robot '{name}' not found"
+            )));
         };
         if let Some(grants) = new_grants {
             candidate.robots[idx].grants = grants;
@@ -1269,7 +1312,9 @@ impl ManagedAuthService {
 
         let mut candidate = doc.clone();
         let Some(idx) = candidate.robots.iter().position(|r| r.name == name) else {
-            return Err(AuthAdminError::NotFound(format!("robot '{name}' not found")));
+            return Err(AuthAdminError::NotFound(format!(
+                "robot '{name}' not found"
+            )));
         };
         candidate.robots.remove(idx);
         candidate
@@ -1290,7 +1335,10 @@ impl ManagedAuthService {
         Ok(rev)
     }
 
-    pub async fn inspect_access(&self, raw_prefix: &str) -> Result<AccessInspectDto, AuthAdminError> {
+    pub async fn inspect_access(
+        &self,
+        raw_prefix: &str,
+    ) -> Result<AccessInspectDto, AuthAdminError> {
         let prefix = normalize_visibility_prefix(raw_prefix)?;
         let doc = self.state.lock().expect("managed auth state lock");
         let auth = self
@@ -1305,16 +1353,17 @@ impl ManagedAuthService {
             .inspect_prefix_access(&prefix)
             .map_err(|e| AuthAdminError::BadRequest(format!("invalid prefix '{prefix}': {e}")))?;
 
-        let format_caps = |caps: &std::collections::HashSet<naust_auth::OciCapability>| -> Vec<String> {
-            let mut out = Vec::new();
-            for c in naust_auth::OciCapability::ALL {
-                if caps.contains(&c) {
-                    out.push(c.as_str().to_string());
+        let format_caps =
+            |caps: &std::collections::HashSet<naust_auth::OciCapability>| -> Vec<String> {
+                let mut out = Vec::new();
+                for c in naust_auth::OciCapability::ALL {
+                    if caps.contains(&c) {
+                        out.push(c.as_str().to_string());
+                    }
                 }
-            }
-            out.sort();
-            out
-        };
+                out.sort();
+                out
+            };
 
         let mut groups_out: Vec<AccessGroupEntry> = report
             .groups
@@ -1448,9 +1497,7 @@ impl ManagedAuthService {
         let Ok(doc) = self.state.lock() else {
             return false;
         };
-        doc.users
-            .iter()
-            .any(|u| u.name == username && u.enabled)
+        doc.users.iter().any(|u| u.name == username && u.enabled)
     }
 
     /// Fail-closed atomic helper for project creation: sets optional `<project>` visibility
@@ -1494,11 +1541,7 @@ impl ManagedAuthService {
                 )));
             };
             let grant_prefix = format!("{prefix}/");
-            let actions = vec![
-                "pull".to_string(),
-                "push".to_string(),
-                "delete".to_string(),
-            ];
+            let actions = vec!["pull".to_string(), "push".to_string(), "delete".to_string()];
             if let Some(existing) = user
                 .grants
                 .iter_mut()

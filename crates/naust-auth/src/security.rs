@@ -718,7 +718,10 @@ mod tests {
     fn token_signing_key_and_auth_config_debug_redacts_secrets() {
         let signing_key = TokenSigningKey::new("k-prod", "super-secret-hmac-key");
         let dbg_key = format!("{signing_key:?}");
-        assert!(dbg_key.contains("REDACTED"), "expected REDACTED in {dbg_key}");
+        assert!(
+            dbg_key.contains("REDACTED"),
+            "expected REDACTED in {dbg_key}"
+        );
         assert!(!dbg_key.contains("super-secret-hmac-key"));
 
         let cfg = crate::policy::AuthConfig {

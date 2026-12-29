@@ -431,7 +431,6 @@ pub(super) async fn proxy_gc_once_with_usage(
     Ok(plan.total_bytes.saturating_sub(freed_bytes))
 }
 
-
 pub async fn spawn_upload_reaper(
     supervisor: &TaskSupervisor,
     blob_service: Arc<crate::application::BlobMutationService>,
@@ -548,11 +547,8 @@ pub async fn spawn_blob_gc_scheduler(
 
                     match s.scheduled_cleanup_once().await {
                         Ok(stats) => {
-                            let deleted_blobs = stats
-                                .delete
-                                .as_ref()
-                                .map(|s| s.deleted_blobs)
-                                .unwrap_or(0);
+                            let deleted_blobs =
+                                stats.delete.as_ref().map(|s| s.deleted_blobs).unwrap_or(0);
                             m.record_gc_run(stats.quarantine.quarantined_blobs, deleted_blobs);
                             tracing::info!(
                                 event = "blob_gc",
@@ -800,4 +796,3 @@ pub async fn spawn_retention_scheduler(supervisor: &TaskSupervisor, state: AppSt
         )
         .await;
 }
-

@@ -239,9 +239,12 @@ impl AppState {
         &self,
         headers: &HeaderMap,
         repo: Option<&str>,
-    ) -> (crate::request_routing::V2RouteMode, Option<ProxyTarget>, bool) {
-        let (mode, target, by_prefix, _id) =
-            self.resolve_proxy_for_request_with_id(headers, repo);
+    ) -> (
+        crate::request_routing::V2RouteMode,
+        Option<ProxyTarget>,
+        bool,
+    ) {
+        let (mode, target, by_prefix, _id) = self.resolve_proxy_for_request_with_id(headers, repo);
         (mode, target, by_prefix)
     }
 

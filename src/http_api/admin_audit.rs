@@ -179,10 +179,7 @@ pub async fn list_audit_events(
     if page.has_more
         && let Some(last) = page.events.last()
     {
-        let mut params: Vec<String> = vec![
-            format!("n={limit}"),
-            format!("before_id={}", last.id),
-        ];
+        let mut params: Vec<String> = vec![format!("n={limit}"), format!("before_id={}", last.id)];
         if let Some(ref v) = op {
             params.push(format!("op={}", url_encode_component(v)));
         }
@@ -321,7 +318,10 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/_admin/audit")
-                    .header(header::AUTHORIZATION, basic_header("dietmar", "admin-secret-pw"))
+                    .header(
+                        header::AUTHORIZATION,
+                        basic_header("dietmar", "admin-secret-pw"),
+                    )
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -407,7 +407,10 @@ mod tests {
                     .method(Method::PUT)
                     .uri("/v2/acme/app/manifests/v1")
                     .header(header::AUTHORIZATION, &auth)
-                    .header(header::CONTENT_TYPE, "application/vnd.oci.image.manifest.v1+json")
+                    .header(
+                        header::CONTENT_TYPE,
+                        "application/vnd.oci.image.manifest.v1+json",
+                    )
                     .header("x-forwarded-for", "203.0.113.42")
                     .body(Body::from(manifest_bytes.clone()))
                     .unwrap(),

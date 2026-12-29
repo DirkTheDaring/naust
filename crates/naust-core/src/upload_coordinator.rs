@@ -349,7 +349,8 @@ impl FinalizePipeline<IndexUpdatedStage> {
     ) -> FinalizeResult {
         if let Some(ref mut guard) = self.state.pin_guard {
             guard.stop().await;
-            if finalize_grace_secs > 0 && matches!(self.state.outcome, FinalizeOutcome::Published(_))
+            if finalize_grace_secs > 0
+                && matches!(self.state.outcome, FinalizeOutcome::Published(_))
             {
                 let until = SystemTime::now() + Duration::from_secs(finalize_grace_secs);
                 if let Err(err) = guard.grace_pin(until) {
@@ -1962,10 +1963,9 @@ mod tests {
         .unwrap();
         let op_id = "op-prop3-test";
 
-        let mut guard =
-            PinLeaseGuard::acquire_and_start(ref_index.clone(), &digest, op_id, 10)
-                .await
-                .unwrap();
+        let mut guard = PinLeaseGuard::acquire_and_start(ref_index.clone(), &digest, op_id, 10)
+            .await
+            .unwrap();
 
         let handle = guard.task_handle.as_ref().unwrap().abort_handle();
 
@@ -2344,10 +2344,9 @@ mod tests {
 
         // Path C: Cancellation (Drop)
         {
-            let guard =
-                PinLeaseGuard::acquire_and_start(ref_index.clone(), &digest, "op-c", 10)
-                    .await
-                    .unwrap();
+            let guard = PinLeaseGuard::acquire_and_start(ref_index.clone(), &digest, "op-c", 10)
+                .await
+                .unwrap();
             let handle = guard.task_handle.as_ref().unwrap().abort_handle();
             drop(guard);
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2407,8 +2406,9 @@ mod tests {
         );
 
         // 1c. RefIndexError::Io(ENOSPC) -> dedicated StorageError::InsufficientStorage
-        let ref_err_enospc =
-            crate::blob_ref_index::RefIndexError::Io(std::io::Error::from_raw_os_error(libc::ENOSPC));
+        let ref_err_enospc = crate::blob_ref_index::RefIndexError::Io(
+            std::io::Error::from_raw_os_error(libc::ENOSPC),
+        );
         let err_enospc_nc = map_ref_index_error(ref_err_enospc);
         assert!(matches!(err_enospc_nc, StorageError::InsufficientStorage));
         assert_eq!(err_enospc_nc.internal_kind(), None);
@@ -2483,8 +2483,9 @@ mod tests {
         );
 
         // 1g. RefIndexError::Internal (missing tree) -> StorageErrorKind::InternalInvariant
-        let ref_err_cnf =
-            crate::blob_ref_index::RefIndexError::Internal("collection not found: meta_tree".to_string());
+        let ref_err_cnf = crate::blob_ref_index::RefIndexError::Internal(
+            "collection not found: meta_tree".to_string(),
+        );
         let expected_cnf_str = ref_err_cnf.to_string();
         let err_cnf_nc = map_ref_index_error(ref_err_cnf);
         assert!(matches!(
@@ -2585,8 +2586,9 @@ mod tests {
         );
 
         // 2c. RefIndexError::Io(ENOSPC) with context -> dedicated StorageError::InsufficientStorage (NO context prefix)
-        let ref_err_sled_enospc =
-            crate::blob_ref_index::RefIndexError::Io(std::io::Error::from_raw_os_error(libc::ENOSPC));
+        let ref_err_sled_enospc = crate::blob_ref_index::RefIndexError::Io(
+            std::io::Error::from_raw_os_error(libc::ENOSPC),
+        );
         let err_sled_enospc = map_ref_index_error_with_context(ref_err_sled_enospc, context);
         assert!(matches!(err_sled_enospc, StorageError::InsufficientStorage));
         assert_eq!(err_sled_enospc.internal_kind(), None);
@@ -2619,9 +2621,8 @@ mod tests {
         );
 
         // 2e. RefIndexError::Configuration with context
-        let ref_err_sled_unsupp = crate::blob_ref_index::RefIndexError::Configuration(
-            "unsupported option".to_string(),
-        );
+        let ref_err_sled_unsupp =
+            crate::blob_ref_index::RefIndexError::Configuration("unsupported option".to_string());
         let expected_sled_unsupp_msg = format!("{context}: {ref_err_sled_unsupp}");
         let err_sled_unsupp = map_ref_index_error_with_context(ref_err_sled_unsupp, context);
         assert!(matches!(

@@ -317,7 +317,6 @@ pub async fn run_server_supervisor(
     Ok(())
 }
 
-
 async fn shutdown_signal() {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
@@ -342,4 +341,3 @@ async fn shutdown_signal() {
 
     tracing::info!("shutdown signal received");
 }
-

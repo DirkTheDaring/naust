@@ -40,10 +40,15 @@ pub(super) fn resolve_oidc_config(
         }
 
         let jwks_uri = raw.jwks_uri.trim().to_string();
-        if !jwks_uri.starts_with("https://") && !jwks_uri.starts_with("http://127.0.0.1") && !jwks_uri.starts_with("http://localhost") {
+        if !jwks_uri.starts_with("https://")
+            && !jwks_uri.starts_with("http://127.0.0.1")
+            && !jwks_uri.starts_with("http://localhost")
+        {
             return Err(ConfigError::InvalidValue {
                 field: "auth.oidc.issuers[].jwks_uri",
-                message: format!("jwks_uri for issuer '{name}' must use https:// (or loopback http:// for local testing)"),
+                message: format!(
+                    "jwks_uri for issuer '{name}' must use https:// (or loopback http:// for local testing)"
+                ),
             });
         }
 
@@ -54,7 +59,9 @@ pub(super) fn resolve_oidc_config(
             if claim.is_empty() || value.is_empty() {
                 return Err(ConfigError::InvalidValue {
                     field: "auth.oidc.issuers[].rules",
-                    message: format!("OIDC rule for issuer '{name}' requires non-empty claim and value"),
+                    message: format!(
+                        "OIDC rule for issuer '{name}' requires non-empty claim and value"
+                    ),
                 });
             }
             let mut grants = Vec::new();
@@ -104,7 +111,6 @@ pub fn default_private_name_prefixes() -> Vec<String> {
         .map(str::to_string)
         .collect()
 }
-
 
 pub(super) fn resolve_users_config(file_cfg: &FileConfig) -> Result<UsersConfig, ConfigError> {
     let groups = file_cfg
@@ -177,12 +183,16 @@ pub(super) fn resolve_users_config(file_cfg: &FileConfig) -> Result<UsersConfig,
         }
         let mut grants = Vec::new();
         for g in &a.grants {
-            let repo_pattern = crate::rbac::RbacRepoPattern::parse(&g.repo_prefix).map_err(|e| {
-                ConfigError::InvalidValue {
-                    field: "auth.users.accounts[].grants[].repo_prefix",
-                    message: format!("invalid repo pattern '{}' for user '{}': {e}", g.repo_prefix, name),
-                }
-            })?;
+            let repo_pattern =
+                crate::rbac::RbacRepoPattern::parse(&g.repo_prefix).map_err(|e| {
+                    ConfigError::InvalidValue {
+                        field: "auth.users.accounts[].grants[].repo_prefix",
+                        message: format!(
+                            "invalid repo pattern '{}' for user '{}': {e}",
+                            g.repo_prefix, name
+                        ),
+                    }
+                })?;
             grants.push(crate::rbac::Grant {
                 repo_pattern,
                 actions: g
@@ -324,4 +334,3 @@ pub(super) fn resolve_robots_config(file_cfg: &FileConfig) -> Result<RobotsConfi
 
     Ok(robots)
 }
-

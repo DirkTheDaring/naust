@@ -13,11 +13,7 @@ pub use patterns::{
 use futures_util::StreamExt;
 use reqwest::redirect::Policy;
 use sha2::Digest as _;
-use std::{
-    collections::HashMap,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, Semaphore};
 use url::Url;
 
@@ -233,7 +229,11 @@ impl Proxy {
             );
         }
         if !matches!(url.scheme(), "https" | "http") {
-            return fail("base_url must use http:// or https://".to_string(), None, false);
+            return fail(
+                "base_url must use http:// or https://".to_string(),
+                None,
+                false,
+            );
         }
         let Some(host) = url.host_str() else {
             return fail("base_url missing host".to_string(), None, false);
@@ -242,7 +242,11 @@ impl Proxy {
             if let Ok(ip) = host.parse::<std::net::IpAddr>()
                 && is_blocked_ip(ip)
             {
-                return fail("private/loopback upstream IP blocked".to_string(), None, false);
+                return fail(
+                    "private/loopback upstream IP blocked".to_string(),
+                    None,
+                    false,
+                );
             }
             if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
                 return fail("localhost upstream blocked".to_string(), None, false);
@@ -291,7 +295,10 @@ impl Proxy {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("<missing Location>");
             return fail(
-                format!("upstream returned HTTP {} redirecting to {loc}", status.as_u16()),
+                format!(
+                    "upstream returned HTTP {} redirecting to {loc}",
+                    status.as_u16()
+                ),
                 Some(status.as_u16()),
                 true,
             );
@@ -323,12 +330,20 @@ impl Proxy {
                     if let Ok(ip) = realm_host.parse::<std::net::IpAddr>()
                         && is_blocked_ip(ip)
                     {
-                        return fail("private/loopback bearer realm blocked".to_string(), Some(401), true);
+                        return fail(
+                            "private/loopback bearer realm blocked".to_string(),
+                            Some(401),
+                            true,
+                        );
                     }
                     if realm_host.eq_ignore_ascii_case("localhost")
                         || realm_host.ends_with(".localhost")
                     {
-                        return fail("localhost bearer realm blocked".to_string(), Some(401), true);
+                        return fail(
+                            "localhost bearer realm blocked".to_string(),
+                            Some(401),
+                            true,
+                        );
                     }
                 }
                 if !challenge.service.is_empty() {
@@ -342,13 +357,12 @@ impl Proxy {
                     (username, password),
                     (Some(u), Some(p)) if !u.trim().is_empty() && !p.trim().is_empty()
                 );
-                let discovered_token_realm_host = if !realm_host.is_empty()
-                    && !realm_host.eq_ignore_ascii_case(host)
-                {
-                    Some(realm_host.clone())
-                } else {
-                    None
-                };
+                let discovered_token_realm_host =
+                    if !realm_host.is_empty() && !realm_host.eq_ignore_ascii_case(host) {
+                        Some(realm_host.clone())
+                    } else {
+                        None
+                    };
                 let realm_allowed = realm_host.eq_ignore_ascii_case(host)
                     || token_realm_hosts
                         .iter()
@@ -376,9 +390,7 @@ impl Proxy {
                     };
                 }
                 let mut treq = client.get(token_url);
-                if has_credentials
-                    && let (Some(u), Some(p)) = (username, password)
-                {
+                if has_credentials && let (Some(u), Some(p)) = (username, password) {
                     treq = treq.basic_auth(u, Some(p));
                 }
                 return match treq.send().await {
@@ -794,7 +806,11 @@ impl Proxy {
                 if_none_match.as_deref().unwrap_or("")
             )
         } else {
-            format!("manifest:get:{}:{}", decision.local_repo.as_str(), reference)
+            format!(
+                "manifest:get:{}:{}",
+                decision.local_repo.as_str(),
+                reference
+            )
         };
 
         loop {
@@ -1265,7 +1281,10 @@ impl Proxy {
         let mut auth_pass: Option<&str> = None;
         if let (Some(user), Some(pass)) = (
             self.cfg.upstream_username.as_deref(),
-            self.cfg.upstream_password.as_ref().map(|s| s.expose_secret()),
+            self.cfg
+                .upstream_password
+                .as_ref()
+                .map(|s| s.expose_secret()),
         ) {
             let user = user.trim();
             let pass = pass.trim();
@@ -1428,4 +1447,3 @@ impl crate::cache_eviction::ManifestRefLookup for Proxy {
         Proxy::index_manifest(self, repo, digest, raw_bytes)
     }
 }
-

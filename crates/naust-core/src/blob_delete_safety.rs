@@ -325,10 +325,8 @@ mod tests {
         assert_eq!(mapped_nf.to_string(), "not found");
 
         // 4. LedgerError::RefIndex(RefIndexError::Io(PermissionDenied)) -> StorageErrorKind::PermissionDenied
-        let ref_perm = std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "permission denied",
-        );
+        let ref_perm =
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied");
         let ledger_sled_perm = LedgerError::RefIndex(RefIndexError::Io(ref_perm));
         let expected_sled_perm_msg = ledger_sled_perm.to_string();
         let mapped_sled_perm = map_ledger_error(ledger_sled_perm);

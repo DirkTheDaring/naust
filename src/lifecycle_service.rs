@@ -12,8 +12,8 @@ use crate::manifest_refs::parse_manifest_refs;
 use crate::project_admin::{ManagedProjectService, ProjectAdminError, ProjectLiveState};
 use crate::registry::digest::Digest;
 use naust_core::lifecycle::{
-    ImmutabilityRule, MAX_AFFECTED_TAGS, RetentionAction, RetentionDecision,
-    RetentionPolicyConfig, TagCandidate, evaluate_retention_for_repo, match_immutability_rule,
+    ImmutabilityRule, MAX_AFFECTED_TAGS, RetentionAction, RetentionDecision, RetentionPolicyConfig,
+    TagCandidate, evaluate_retention_for_repo, match_immutability_rule,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -549,7 +549,9 @@ impl LifecycleService {
         }
         let (project, _) = Self::split_project_repo(repo)?;
         let quota = project_live.quota_for(project)?;
-        let used = self.get_or_compute_usage_bytes(project, catalog_query).await;
+        let used = self
+            .get_or_compute_usage_bytes(project, catalog_query)
+            .await;
         Some((project.to_string(), used, quota))
     }
 
@@ -576,7 +578,9 @@ impl LifecycleService {
         let Some(quota) = project_live.quota_for(project) else {
             return Ok(());
         };
-        let used = self.get_or_compute_usage_bytes(project, catalog_query).await;
+        let used = self
+            .get_or_compute_usage_bytes(project, catalog_query)
+            .await;
         let exceeded = if incoming_bytes == 0 {
             used >= quota
         } else {
@@ -605,7 +609,8 @@ fn extract_created_unix(json_bytes: &[u8]) -> Option<u64> {
         .and_then(|a| a.get("org.opencontainers.image.created"))
         .and_then(|s| s.as_str())
         .or_else(|| v.get("created").and_then(|s| s.as_str()))?;
-    let dt = time::OffsetDateTime::parse(raw.trim(), &time::format_description::well_known::Rfc3339)
-        .ok()?;
+    let dt =
+        time::OffsetDateTime::parse(raw.trim(), &time::format_description::well_known::Rfc3339)
+            .ok()?;
     u64::try_from(dt.unix_timestamp()).ok()
 }

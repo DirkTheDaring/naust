@@ -8,11 +8,11 @@ use crate::application::{
     ManifestReadService, ProxyTarget, ReferrersQueryService, TagQueryService,
 };
 use crate::blob_ref_index::BlobRefIndex;
-use crate::ref_index_port::RefIndexPort;
 use crate::config::{Config, StorageBackend};
 use crate::consistency::ConsistencyCoordinator;
 use crate::gc_service::GcService;
 use crate::ip_concurrency::IpConcurrencyLimiter;
+use crate::ref_index_port::RefIndexPort;
 use crate::storage::facade::StorageWiringFacade;
 use crate::storage::mutation_authority::RuntimeMutationAuthority;
 use crate::storage::{StorageError, StorageWiring};
@@ -678,17 +678,14 @@ where
                 .filter_map(|(i, u)| {
                     let target = proxy_upstreams.get(i)?.clone();
                     let engine = proxy_upstream_engines.get(i)?.clone();
-                    let cache_fs_root = if config.storage_backend == StorageBackend::Filesystem {
-                        Some(
-                            u.cache_fs_root
-                                .clone()
-                                .unwrap_or_else(|| {
-                                    config.fs_root.join(format!("cache-upstream-{i}"))
-                                }),
-                        )
-                    } else {
-                        None
-                    };
+                    let cache_fs_root =
+                        if config.storage_backend == StorageBackend::Filesystem {
+                            Some(u.cache_fs_root.clone().unwrap_or_else(|| {
+                                config.fs_root.join(format!("cache-upstream-{i}"))
+                            }))
+                        } else {
+                            None
+                        };
                     Some(crate::proxy_admin::LiveUpstreamRuntime {
                         id: format!("upstream-{i}"),
                         enabled: true,
@@ -749,11 +746,9 @@ where
             &config.audit_log,
             config.trusted_proxies.clone(),
         )
-            .map_err(|msg| {
-                crate::storage::StorageError::backend(format!(
-                    "audit log initialization failed: {msg}"
-                ))
-            })?;
+        .map_err(|msg| {
+            crate::storage::StorageError::backend(format!("audit log initialization failed: {msg}"))
+        })?;
         (Some(svc), Some(writer))
     } else {
         (None, None)
@@ -938,7 +933,7 @@ pub(crate) fn build_test_app_state(
             &cfg.audit_log,
             cfg.trusted_proxies.clone(),
         )
-            .expect("audit log store in test");
+        .expect("audit log store in test");
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let token = tokio_util::sync::CancellationToken::new();
             handle.spawn(writer.run(token));

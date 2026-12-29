@@ -768,7 +768,8 @@ fn robot_push_token_is_scoped_by_prefix_grants() {
     let mut cfg = minimal_config_for_token_tests();
     cfg.robots.enabled = true;
 
-    let hash = naust_auth::SecretString::new(robot_secrets::hash_robot_secret("s3cr3t").expect("hash"));
+    let hash =
+        naust_auth::SecretString::new(robot_secrets::hash_robot_secret("s3cr3t").expect("hash"));
     cfg.robots.accounts.push(crate::config::RobotAccountConfig {
         name: "ci".to_string(),
         secret_hash: hash,
@@ -799,7 +800,8 @@ fn robot_push_token_denied_when_repo_not_in_grants() {
     let mut cfg = minimal_config_for_token_tests();
     cfg.robots.enabled = true;
 
-    let hash = naust_auth::SecretString::new(robot_secrets::hash_robot_secret("s3cr3t").expect("hash"));
+    let hash =
+        naust_auth::SecretString::new(robot_secrets::hash_robot_secret("s3cr3t").expect("hash"));
     cfg.robots.accounts.push(crate::config::RobotAccountConfig {
         name: "ci".to_string(),
         secret_hash: hash,
@@ -831,7 +833,8 @@ fn robot_auth_failure_does_not_allow_push_without_legacy_creds() {
     let mut cfg = minimal_config_for_token_tests();
     cfg.robots.enabled = true;
 
-    let hash = naust_auth::SecretString::new(robot_secrets::hash_robot_secret("s3cr3t").expect("hash"));
+    let hash =
+        naust_auth::SecretString::new(robot_secrets::hash_robot_secret("s3cr3t").expect("hash"));
     cfg.robots.accounts.push(crate::config::RobotAccountConfig {
         name: "ci".to_string(),
         secret_hash: hash,
@@ -863,7 +866,8 @@ fn legacy_push_creds_work_even_when_robots_enabled() {
     cfg.push_password = Some(naust_auth::SecretString::new("pw"));
 
     // Add a robot too; we should still allow legacy when legacy creds match.
-    let hash = naust_auth::SecretString::new(robot_secrets::hash_robot_secret("s3cr3t").expect("hash"));
+    let hash =
+        naust_auth::SecretString::new(robot_secrets::hash_robot_secret("s3cr3t").expect("hash"));
     cfg.robots.accounts.push(crate::config::RobotAccountConfig {
         name: "ci".to_string(),
         secret_hash: hash,
@@ -1666,7 +1670,8 @@ fn anonymous_catalog_scope_is_rejected() {
 
     let mut cfg = minimal_config_for_token_tests();
     cfg.robots.enabled = true;
-    let hash = naust_auth::SecretString::new(robot_secrets::hash_robot_secret("s3cr3t").expect("hash"));
+    let hash =
+        naust_auth::SecretString::new(robot_secrets::hash_robot_secret("s3cr3t").expect("hash"));
     cfg.robots.accounts.push(crate::config::RobotAccountConfig {
         name: "cataloger".to_string(),
         secret_hash: hash,
@@ -1692,7 +1697,8 @@ fn basic_catalog_requires_a_catalog_grant() {
 
     let mut cfg = minimal_config_for_token_tests();
     cfg.robots.enabled = true;
-    let hash = naust_auth::SecretString::new(robot_secrets::hash_robot_secret("s3cr3t").expect("hash"));
+    let hash =
+        naust_auth::SecretString::new(robot_secrets::hash_robot_secret("s3cr3t").expect("hash"));
     cfg.robots.accounts.push(crate::config::RobotAccountConfig {
         name: "puller".to_string(),
         secret_hash: hash.clone(),

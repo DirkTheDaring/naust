@@ -367,9 +367,8 @@ pub trait ProxyStoragePort:
     fn as_blob_upload_coordinator_storage_port_arc(
         self: Arc<Self>,
     ) -> Arc<dyn BlobUploadCoordinatorStoragePort>;
-    fn as_manifest_lifecycle_storage_port(
-        self: Arc<Self>,
-    ) -> Arc<dyn ManifestLifecycleStoragePort>;
+    fn as_manifest_lifecycle_storage_port(self: Arc<Self>)
+    -> Arc<dyn ManifestLifecycleStoragePort>;
     fn as_catalog_reader(&self) -> &dyn RepositoryCatalogReader;
     fn as_tag_reader(&self) -> &dyn TagReader;
     fn as_referrers_reader(&self) -> &dyn ReferrersReader;

@@ -29,4 +29,3 @@ pub enum AcmeProvider {
         exec_path: PathBuf,
     },
 }
-

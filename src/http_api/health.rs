@@ -49,7 +49,9 @@ pub async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
 pub(crate) fn render_audit_metrics(metrics: &crate::audit_log::AuditMetrics) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
-    out.push_str("# HELP naust_audit_events_recorded_total Persistent audit events recorded by operation.\n");
+    out.push_str(
+        "# HELP naust_audit_events_recorded_total Persistent audit events recorded by operation.\n",
+    );
     out.push_str("# TYPE naust_audit_events_recorded_total counter\n");
     for &op in crate::audit_log::AuditOperation::ALL {
         let _ = writeln!(
@@ -61,7 +63,11 @@ pub(crate) fn render_audit_metrics(metrics: &crate::audit_log::AuditMetrics) -> 
     }
     out.push_str("# HELP naust_audit_events_dropped_total Audit events dropped because the async buffer was full.\n");
     out.push_str("# TYPE naust_audit_events_dropped_total counter\n");
-    let _ = writeln!(out, "naust_audit_events_dropped_total {}", metrics.dropped_total());
+    let _ = writeln!(
+        out,
+        "naust_audit_events_dropped_total {}",
+        metrics.dropped_total()
+    );
     out
 }
 

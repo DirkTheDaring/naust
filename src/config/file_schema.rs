@@ -817,7 +817,6 @@ pub(super) struct FileCatalog {
     pub(super) requires_auth: Option<bool>,
 }
 
-
 pub(super) fn merge_toml_value(into: &mut Value, overlay: Value) {
     match (into, overlay) {
         (Value::Table(into_tbl), Value::Table(overlay_tbl)) => {
@@ -856,10 +855,13 @@ pub(super) fn load_config_files(paths: &[PathBuf]) -> Result<LoadedFileConfig, C
             ignored_paths.push(format!("{}: {p}", path.display()));
         }
 
-        let table: toml::Table = contents.parse::<toml::Table>().map_err(|err| ConfigError::Toml {
-            path: Some(path.clone()),
-            source: err,
-        })?;
+        let table: toml::Table =
+            contents
+                .parse::<toml::Table>()
+                .map_err(|err| ConfigError::Toml {
+                    path: Some(path.clone()),
+                    source: err,
+                })?;
         merge_toml_value(&mut merged, Value::Table(table));
     }
 
@@ -869,8 +871,9 @@ pub(super) fn load_config_files(paths: &[PathBuf]) -> Result<LoadedFileConfig, C
     Ok(LoadedFileConfig { cfg, ignored_paths })
 }
 
-
-pub(super) fn parse_toml_config(contents: &str) -> Result<(FileConfig, Vec<String>), toml::de::Error> {
+pub(super) fn parse_toml_config(
+    contents: &str,
+) -> Result<(FileConfig, Vec<String>), toml::de::Error> {
     let mut ignored_paths = Vec::<String>::new();
     let deser = toml::de::Deserializer::parse(contents)?;
     let cfg = serde_ignored::deserialize(deser, |path| {
@@ -900,4 +903,3 @@ pub(super) fn load_config_file() -> Result<LoadedFileConfig, ConfigError> {
     })?;
     Ok(LoadedFileConfig { cfg, ignored_paths })
 }
-

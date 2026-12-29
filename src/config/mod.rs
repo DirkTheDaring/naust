@@ -34,7 +34,6 @@ impl std::str::FromStr for ResourceProfile {
     }
 }
 
-
 mod auth;
 mod env;
 mod file_schema;
@@ -424,13 +423,11 @@ pub struct ResolvedUploadPolicy {
     pub abort_on_digest_mismatch: bool,
 }
 
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StorageBackend {
     Filesystem,
     S3,
 }
-
 
 impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
@@ -2443,4 +2440,3 @@ impl Config {
         )
     }
 }
-

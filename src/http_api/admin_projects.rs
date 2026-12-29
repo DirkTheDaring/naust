@@ -118,9 +118,7 @@ async fn authorize_project_creator(
         {
             is_authenticated_any = true;
             bearer_has_project_or_catalog_scope = claims.scopes.iter().any(|s| {
-                (s.typ == "registry"
-                    && s.name == "catalog"
-                    && s.actions.iter().any(|a| a == "*"))
+                (s.typ == "registry" && s.name == "catalog" && s.actions.iter().any(|a| a == "*"))
                     || (s.typ == "registry"
                         && s.name == "project"
                         && s.actions.iter().any(|a| a == "create" || a == "*"))
@@ -140,29 +138,24 @@ async fn authorize_project_creator(
         let uname = basic.username().to_string();
         let pass = basic.password().to_string();
         let auth_clone = Arc::clone(&auth);
-        let (verified_human, clean_name, verified_any) =
-            tokio::task::spawn_blocking(move || {
-                let clean = uname.strip_prefix("user:").unwrap_or(&uname).to_string();
-                let human = !uname.starts_with("robot:")
-                    && auth_clone.users.enabled
-                    && auth_clone.users.accounts.iter().any(|u| {
-                        u.enabled
-                            && u.name == clean
-                            && naust_auth::robot_secrets::verify_robot_secret(
-                                &pass,
-                                u.secret_hash.expose_secret(),
-                            )
-                    });
-                let any = human
-                    || naust_auth::policy::verify_any_basic_credentials(
-                        &auth_clone,
-                        &uname,
-                        &pass,
-                    );
-                (human, clean, any)
-            })
-            .await
-            .unwrap_or((false, String::new(), false));
+        let (verified_human, clean_name, verified_any) = tokio::task::spawn_blocking(move || {
+            let clean = uname.strip_prefix("user:").unwrap_or(&uname).to_string();
+            let human = !uname.starts_with("robot:")
+                && auth_clone.users.enabled
+                && auth_clone.users.accounts.iter().any(|u| {
+                    u.enabled
+                        && u.name == clean
+                        && naust_auth::robot_secrets::verify_robot_secret(
+                            &pass,
+                            u.secret_hash.expose_secret(),
+                        )
+                });
+            let any = human
+                || naust_auth::policy::verify_any_basic_credentials(&auth_clone, &uname, &pass);
+            (human, clean, any)
+        })
+        .await
+        .unwrap_or((false, String::new(), false));
 
         if verified_human {
             is_authenticated_any = true;
@@ -621,17 +614,19 @@ mod tests {
             .as_secs()
     }
 
-    async fn setup_projects_app() -> (
-        axum::Router,
-        crate::app_state::AppState,
-        tempfile::TempDir,
-    ) {
+    async fn setup_projects_app() -> (axum::Router, crate::app_state::AppState, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let fs_root = dir.path().join("registry");
         // Seed an existing top-level namespace "legacy" on disk BEFORE AppState boots
         // so first-boot backfill discovers it.
-        std::fs::create_dir_all(fs_root.join("v2").join("repositories").join("legacy").join("app"))
-            .unwrap();
+        std::fs::create_dir_all(
+            fs_root
+                .join("v2")
+                .join("repositories")
+                .join("legacy")
+                .join("app"),
+        )
+        .unwrap();
 
         let mut cfg = crate::config::Config::from_env().unwrap();
         cfg.fs_root = fs_root.clone();
@@ -866,7 +861,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(typo_upload.status(), StatusCode::NOT_FOUND);
-        assert_eq!(read_json(typo_upload).await["errors"][0]["code"], "NAME_UNKNOWN");
+        assert_eq!(
+            read_json(typo_upload).await["errors"][0]["code"],
+            "NAME_UNKNOWN"
+        );
 
         let typo_manifest = app
             .clone()
@@ -896,7 +894,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(root_push.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(read_json(root_push).await["errors"][0]["code"], "NAME_INVALID");
+        assert_eq!(
+            read_json(root_push).await["errors"][0]["code"],
+            "NAME_INVALID"
+        );
 
         // 7. Bob (not in "creators") -> 403; Robot -> 403; Narrow repo-scoped Bearer token -> 403
         let bob_create = app
@@ -996,7 +997,9 @@ mod tests {
                     .uri("/_meta/projects")
                     .header(header::AUTHORIZATION, &alice_auth)
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"name":"aliceproj","description":"Alice apps"}"#))
+                    .body(Body::from(
+                        r#"{"name":"aliceproj","description":"Alice apps"}"#,
+                    ))
                     .unwrap(),
             )
             .await
@@ -1051,7 +1054,13 @@ mod tests {
                 .unwrap(),
         )
         .await;
-        assert!(!bob_orgs["orgs"].as_array().unwrap().iter().any(|o| o == "aliceproj"));
+        assert!(
+            !bob_orgs["orgs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o == "aliceproj")
+        );
 
         let alice_catalog_tok = crate::security::issue_bearer_token_with_key(
             &state.config.token_signing_keys[0],
@@ -1079,7 +1088,13 @@ mod tests {
                 .unwrap(),
         )
         .await;
-        assert!(alice_orgs["orgs"].as_array().unwrap().iter().any(|o| o == "aliceproj"));
+        assert!(
+            alice_orgs["orgs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o == "aliceproj")
+        );
 
         // 10. Bidirectional proxy path_prefix collision: proxy cannot steal "aliceproj"
         let proxy_collide = app
@@ -1112,7 +1127,9 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
-                    .uri(format!("/v2/aliceproj/svc/blobs/uploads/?digest={cfg_digest}"))
+                    .uri(format!(
+                        "/v2/aliceproj/svc/blobs/uploads/?digest={cfg_digest}"
+                    ))
                     .header(header::AUTHORIZATION, &alice_auth)
                     .header(header::CONTENT_TYPE, "application/octet-stream")
                     .body(Body::from(cfg_bytes.clone()))
@@ -1140,7 +1157,10 @@ mod tests {
                     .method(Method::PUT)
                     .uri("/v2/aliceproj/svc/manifests/v1")
                     .header(header::AUTHORIZATION, &alice_auth)
-                    .header(header::CONTENT_TYPE, "application/vnd.oci.image.manifest.v1+json")
+                    .header(
+                        header::CONTENT_TYPE,
+                        "application/vnd.oci.image.manifest.v1+json",
+                    )
                     .body(Body::from(manifest_bytes))
                     .unwrap(),
             )
@@ -1193,7 +1213,13 @@ mod tests {
                 .unwrap(),
         )
         .await;
-        assert!(bob_orgs2["orgs"].as_array().unwrap().iter().any(|o| o == "pubempty"));
+        assert!(
+            bob_orgs2["orgs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o == "pubempty")
+        );
 
         let del_empty = app
             .clone()

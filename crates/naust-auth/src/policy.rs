@@ -275,8 +275,7 @@ pub fn verify_any_basic_credentials(cfg: &AuthConfig, user: &str, pass: &str) ->
     if let (Some(expected_user), Some(expected_pass)) = (
         cfg.push_username.as_deref(),
         cfg.push_password.as_ref().map(|s| s.expose_secret()),
-    )
-        && configured_secrets_match(user, pass, expected_user, expected_pass)
+    ) && configured_secrets_match(user, pass, expected_user, expected_pass)
     {
         return true;
     }
@@ -329,8 +328,7 @@ pub fn basic_allows_catalog(cfg: &AuthConfig, user: &str, pass: &str) -> bool {
     if let (Some(expected_user), Some(expected_pass)) = (
         cfg.push_username.as_deref(),
         cfg.push_password.as_ref().map(|s| s.expose_secret()),
-    )
-        && configured_secrets_match(user, pass, expected_user, expected_pass)
+    ) && configured_secrets_match(user, pass, expected_user, expected_pass)
     {
         return cfg.push_implies_delete
             || cfg
@@ -394,8 +392,7 @@ pub fn verify_direct_basic_access_with_authz(
     if let (Some(expected_user), Some(expected_pass)) = (
         cfg.push_username.as_deref(),
         cfg.push_password.as_ref().map(|s| s.expose_secret()),
-    )
-        && configured_secrets_match(user, pass, expected_user, expected_pass)
+    ) && configured_secrets_match(user, pass, expected_user, expected_pass)
     {
         let action_norm = action.to_ascii_lowercase();
         let action_allowed = if cfg.push_implies_delete {
@@ -551,9 +548,7 @@ fn scope_is_registry_catalog(scope: &security::TokenScope) -> bool {
 }
 
 pub fn scope_is_registry_admin(scope: &security::TokenScope) -> bool {
-    scope.typ == "registry"
-        && scope.name == "admin"
-        && scope.actions.iter().any(|a| a == "*")
+    scope.typ == "registry" && scope.name == "admin" && scope.actions.iter().any(|a| a == "*")
 }
 
 pub fn token_allows_admin(claims: &security::TokenClaims) -> bool {

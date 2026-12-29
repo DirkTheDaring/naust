@@ -1,5 +1,5 @@
-use crate::ref_index_port::RefIndexPort;
 use crate::manifest_refs::{ManifestParseError, parse_manifest_refs};
+use crate::ref_index_port::RefIndexPort;
 use crate::registry::digest::Digest;
 use crate::storage;
 use std::collections::HashSet;

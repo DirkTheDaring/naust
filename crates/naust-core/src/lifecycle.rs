@@ -353,8 +353,7 @@ pub fn evaluate_retention_for_repo(
     immutability_rules: &[ImmutabilityRule],
     now_unix: u64,
 ) -> Vec<RetentionDecision> {
-    let enabled_rules: Vec<&RetentionRule> =
-        retention_rules.iter().filter(|r| r.enabled).collect();
+    let enabled_rules: Vec<&RetentionRule> = retention_rules.iter().filter(|r| r.enabled).collect();
 
     // Map tag index -> list of matching retention rule indices.
     let mut matched_by: HashMap<usize, Vec<&RetentionRule>> = HashMap::new();
@@ -398,9 +397,9 @@ pub fn evaluate_retention_for_repo(
             let window_secs = days.saturating_mul(86_400);
             for &idx in &rule_matches {
                 if now_unix.saturating_sub(tags[idx].last_modified_unix) <= window_secs {
-                    kept_reason
-                        .entry(idx)
-                        .or_insert_with(|| format!("kept by rule '{}' (keep_days={days})", rule.id));
+                    kept_reason.entry(idx).or_insert_with(|| {
+                        format!("kept by rule '{}' (keep_days={days})", rule.id)
+                    });
                 }
             }
         }
@@ -437,7 +436,10 @@ pub fn evaluate_retention_for_repo(
                     Some((v, idx))
                 })
                 .collect();
-            semvers.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| tags[a.1].tag.cmp(&tags[b.1].tag)));
+            semvers.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| tags[a.1].tag.cmp(&tags[b.1].tag))
+            });
             for (_, idx) in semvers.into_iter().take(n) {
                 kept_reason.entry(idx).or_insert_with(|| {
                     format!("kept by rule '{}' (keep_latest_semver={n})", rule.id)
@@ -464,7 +466,8 @@ pub fn evaluate_retention_for_repo(
                 action: RetentionAction::Retain,
                 reason: reason.clone(),
             });
-        } else if let Some(imm) = match_immutability_rule(immutability_rules, &cand.rel_repo, &cand.tag)
+        } else if let Some(imm) =
+            match_immutability_rule(immutability_rules, &cand.rel_repo, &cand.tag)
         {
             decisions.push(RetentionDecision {
                 repo: cand.repo.clone(),
@@ -532,7 +535,12 @@ impl CronSchedule {
     }
 }
 
-fn parse_cron_field(field: &str, min: usize, max: usize, is_dow: bool) -> Result<Vec<bool>, String> {
+fn parse_cron_field(
+    field: &str,
+    min: usize,
+    max: usize,
+    is_dow: bool,
+) -> Result<Vec<bool>, String> {
     let mut table = vec![false; max + 1];
     for part in field.split(',') {
         let part = part.trim();
@@ -570,7 +578,9 @@ fn parse_cron_field(field: &str, min: usize, max: usize, is_dow: bool) -> Result
             let s = parse_val(a)?;
             let e = parse_val(b)?;
             if s > e {
-                return Err(format!("invalid range '{range_part}' in cron field '{field}'"));
+                return Err(format!(
+                    "invalid range '{range_part}' in cron field '{field}'"
+                ));
             }
             (s, e)
         } else {

@@ -6,7 +6,9 @@
 
 use crate::AppState;
 use crate::audit_log::AuditOperation;
-use crate::http_api::admin_common::{if_match_header, json_response, oci_error, record_admin_audit};
+use crate::http_api::admin_common::{
+    if_match_header, json_response, oci_error, record_admin_audit,
+};
 use crate::lifecycle_service::LifecycleError;
 use crate::project_admin::{ManagedProjectService, ProjectAdminError};
 use axum::{
@@ -260,7 +262,11 @@ pub async fn put_retention(
                 AuditOperation::AdminRetentionUpdate,
                 &actor,
                 Some(name.clone()),
-                Some(format!("enabled={} rules={}", saved.enabled, saved.rules.len())),
+                Some(format!(
+                    "enabled={} rules={}",
+                    saved.enabled,
+                    saved.rules.len()
+                )),
             );
             json_response(
                 StatusCode::OK,
@@ -431,7 +437,10 @@ mod tests {
         config_payload: &[u8],
     ) -> (StatusCode, Option<String>, serde_json::Value) {
         use sha2::Digest as _;
-        let cfg_digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(config_payload)));
+        let cfg_digest = format!(
+            "sha256:{}",
+            hex::encode(sha2::Sha256::digest(config_payload))
+        );
 
         // 1. Start upload
         let start = router
@@ -671,13 +680,23 @@ mod tests {
         assert_eq!(del_man.status(), StatusCode::PRECONDITION_FAILED);
 
         // Excluded tag v1.0.0-rc1 can be pushed and overwritten
-        let (st_rc1, _, _) =
-            push_blob_and_manifest(&router, &admin_auth, "acme/app", "v1.0.0-rc1", b"{\"rc\":1}")
-                .await;
+        let (st_rc1, _, _) = push_blob_and_manifest(
+            &router,
+            &admin_auth,
+            "acme/app",
+            "v1.0.0-rc1",
+            b"{\"rc\":1}",
+        )
+        .await;
         assert_eq!(st_rc1, StatusCode::CREATED);
-        let (st_rc2, _, _) =
-            push_blob_and_manifest(&router, &admin_auth, "acme/app", "v1.0.0-rc1", b"{\"rc\":2}")
-                .await;
+        let (st_rc2, _, _) = push_blob_and_manifest(
+            &router,
+            &admin_auth,
+            "acme/app",
+            "v1.0.0-rc1",
+            b"{\"rc\":2}",
+        )
+        .await;
         assert_eq!(st_rc2, StatusCode::CREATED);
 
         // Push another disposable tag dev-1
@@ -725,7 +744,9 @@ mod tests {
                     .uri("/_admin/projects/acme/retention/run")
                     .header(header::AUTHORIZATION, &admin_auth)
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(serde_json::json!({ "dry_run": true }).to_string()))
+                    .body(Body::from(
+                        serde_json::json!({ "dry_run": true }).to_string(),
+                    ))
                     .unwrap(),
             )
             .await
@@ -745,7 +766,9 @@ mod tests {
                     .uri("/_admin/projects/acme/retention/run")
                     .header(header::AUTHORIZATION, &admin_auth)
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(serde_json::json!({ "dry_run": false }).to_string()))
+                    .body(Body::from(
+                        serde_json::json!({ "dry_run": false }).to_string(),
+                    ))
                     .unwrap(),
             )
             .await

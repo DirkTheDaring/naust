@@ -141,4 +141,3 @@ pub(super) async fn maybe_generate_tls_certs(cfg: &Config) {
         }
     }
 }
-

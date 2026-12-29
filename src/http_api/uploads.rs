@@ -125,12 +125,9 @@ pub(crate) async fn upload_create(
         return errors::method_not_allowed("POST");
     }
 
-    if let Err(resp) = crate::auth::authorize_repo_action(
-        &state,
-        headers,
-        name,
-        crate::security::RepoAction::Push,
-    ) {
+    if let Err(resp) =
+        crate::auth::authorize_repo_action(&state, headers, name, crate::security::RepoAction::Push)
+    {
         return resp;
     }
 
@@ -218,7 +215,11 @@ pub(crate) async fn upload_create(
             if !same_project
                 && !already_owned
                 && src_owns_blob
-                && let Ok(bmeta) = state.catalog_query_service.blob_reader().head_blob(&digest).await
+                && let Ok(bmeta) = state
+                    .catalog_query_service
+                    .blob_reader()
+                    .head_blob(&digest)
+                    .await
                 && let Err((project, used, quota)) = state
                     .lifecycle
                     .check_quota_for_push(
@@ -356,7 +357,9 @@ pub(crate) async fn upload_create(
         {
             return crate::http_api::admin_lifecycle::quota_exceeded_error(proj, used, quota);
         }
-        let quota_limit_rem = quota_ctx.as_ref().map(|(_, used, quota)| quota.saturating_sub(*used));
+        let quota_limit_rem = quota_ctx
+            .as_ref()
+            .map(|(_, used, quota)| quota.saturating_sub(*used));
         let qt_clone = quota_tripped.clone();
 
         let first_stream = futures_util::stream::once(async move { Ok(first_chunk) });
@@ -567,14 +570,22 @@ pub(crate) async fn upload_session(
     body: Body,
 ) -> Response {
     if !is_valid_repo_name(name) {
-        let discarded =
-            discard_rejected_body(body, req_headers, state.transfer_policy.max_request_body_bytes).await;
+        let discarded = discard_rejected_body(
+            body,
+            req_headers,
+            state.transfer_policy.max_request_body_bytes,
+        )
+        .await;
         return finish_reject(errors::name_invalid().into_response(), discarded);
     }
 
     if uuid::Uuid::parse_str(uuid).is_err() {
-        let discarded =
-            discard_rejected_body(body, req_headers, state.transfer_policy.max_request_body_bytes).await;
+        let discarded = discard_rejected_body(
+            body,
+            req_headers,
+            state.transfer_policy.max_request_body_bytes,
+        )
+        .await;
         return finish_reject(errors::blob_upload_unknown().into_response(), discarded);
     }
 
@@ -586,15 +597,23 @@ pub(crate) async fn upload_session(
     if let Err(resp) =
         crate::auth::authorize_repo_action(&state, req_headers, name, required_action)
     {
-        let discarded =
-            discard_rejected_body(body, req_headers, state.transfer_policy.max_request_body_bytes).await;
+        let discarded = discard_rejected_body(
+            body,
+            req_headers,
+            state.transfer_policy.max_request_body_bytes,
+        )
+        .await;
         return finish_reject(resp, discarded);
     }
 
     match method {
         Method::GET | Method::HEAD => {
-            let discarded =
-                discard_rejected_body(body, req_headers, state.transfer_policy.max_request_body_bytes).await;
+            let discarded = discard_rejected_body(
+                body,
+                req_headers,
+                state.transfer_policy.max_request_body_bytes,
+            )
+            .await;
             let response = match state
                 .blob_service
                 .get_upload_status(name, uuid, query.get("_state").map(|s| s.as_str()))
@@ -616,8 +635,12 @@ pub(crate) async fn upload_session(
             finish_reject(response, discarded)
         }
         Method::DELETE => {
-            let discarded =
-                discard_rejected_body(body, req_headers, state.transfer_policy.max_request_body_bytes).await;
+            let discarded = discard_rejected_body(
+                body,
+                req_headers,
+                state.transfer_policy.max_request_body_bytes,
+            )
+            .await;
             let response = match state
                 .blob_service
                 .abort_upload(name, uuid, query.get("_state").map(|s| s.as_str()))
@@ -640,9 +663,12 @@ pub(crate) async fn upload_session(
                 .and_then(|s| s.parse::<u64>().ok());
 
             let Some(state_param) = query.get("_state").map(|s| s.as_str()) else {
-                let discarded =
-                    discard_rejected_body(body, req_headers, state.transfer_policy.max_request_body_bytes)
-                        .await;
+                let discarded = discard_rejected_body(
+                    body,
+                    req_headers,
+                    state.transfer_policy.max_request_body_bytes,
+                )
+                .await;
                 return finish_reject(
                     errors::blob_upload_invalid("missing _state parameter").into_response(),
                     discarded,
@@ -713,9 +739,12 @@ pub(crate) async fn upload_session(
         }
         Method::PUT => {
             let Some(digest_str) = query.get("digest").map(|s| s.as_str()) else {
-                let discarded =
-                    discard_rejected_body(body, req_headers, state.transfer_policy.max_request_body_bytes)
-                        .await;
+                let discarded = discard_rejected_body(
+                    body,
+                    req_headers,
+                    state.transfer_policy.max_request_body_bytes,
+                )
+                .await;
                 return finish_reject(errors::digest_invalid().into_response(), discarded);
             };
             let digest = match Digest::parse(digest_str) {
@@ -827,9 +856,8 @@ pub(crate) async fn upload_session(
                                 proj, used, quota,
                             );
                         }
-                        let quota_limit_rem = put_quota_ctx
-                            .as_ref()
-                            .map(|(_, used, quota, staged)| {
+                        let quota_limit_rem =
+                            put_quota_ctx.as_ref().map(|(_, used, quota, staged)| {
                                 quota.saturating_sub(*used).saturating_sub(*staged)
                             });
                         let qt_clone = put_quota_tripped.clone();

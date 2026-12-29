@@ -23,7 +23,9 @@ use std::sync::Arc;
 
 fn map_admin_error(err: AuthAdminError) -> Response {
     match err {
-        AuthAdminError::BadRequest(msg) => oci_error(StatusCode::BAD_REQUEST, "INVALID_INPUT", &msg),
+        AuthAdminError::BadRequest(msg) => {
+            oci_error(StatusCode::BAD_REQUEST, "INVALID_INPUT", &msg)
+        }
         AuthAdminError::NotFound(msg) => oci_error(StatusCode::NOT_FOUND, "NOT_FOUND", &msg),
         AuthAdminError::Conflict(msg) => oci_error(StatusCode::CONFLICT, "CONFLICT", &msg),
         AuthAdminError::PreconditionFailed { expected, current } => oci_error(
@@ -157,7 +159,10 @@ pub async fn create_user(
         Ok(v) => v,
         Err(r) => return r,
     };
-    match svc.create_user(&actor, input, if_match_header(&headers)).await {
+    match svc
+        .create_user(&actor, input, if_match_header(&headers))
+        .await
+    {
         Ok((rev, user)) => {
             record_admin_audit(
                 &state,
@@ -223,7 +228,10 @@ pub async fn delete_user(
         Ok(v) => v,
         Err(r) => return r,
     };
-    match svc.delete_user(&actor, &name, if_match_header(&headers)).await {
+    match svc
+        .delete_user(&actor, &name, if_match_header(&headers))
+        .await
+    {
         Ok(rev) => {
             record_admin_audit(
                 &state,
@@ -276,7 +284,10 @@ pub async fn create_group(
         Ok(v) => v,
         Err(r) => return r,
     };
-    match svc.create_group(&actor, input, if_match_header(&headers)).await {
+    match svc
+        .create_group(&actor, input, if_match_header(&headers))
+        .await
+    {
         Ok((rev, group)) => {
             record_admin_audit(
                 &state,
@@ -400,7 +411,10 @@ pub async fn create_robot(
         Ok(v) => v,
         Err(r) => return r,
     };
-    match svc.create_robot(&actor, input, if_match_header(&headers)).await {
+    match svc
+        .create_robot(&actor, input, if_match_header(&headers))
+        .await
+    {
         Ok((rev, robot)) => {
             record_admin_audit(
                 &state,
@@ -476,7 +490,10 @@ pub async fn delete_robot(
         Ok(v) => v,
         Err(r) => return r,
     };
-    match svc.delete_robot(&actor, &name, if_match_header(&headers)).await {
+    match svc
+        .delete_robot(&actor, &name, if_match_header(&headers))
+        .await
+    {
         Ok(rev) => {
             record_admin_audit(
                 &state,
@@ -580,8 +597,7 @@ mod tests {
     use tower::ServiceExt as _;
 
     fn basic_header(user: &str, pass: &str) -> String {
-        let encoded =
-            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+        let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
         format!("Basic {encoded}")
     }
 
@@ -690,7 +706,10 @@ root = "{}"
     #[tokio::test]
     async fn full_rbac_crud_last_admin_etag_visibility_revocation_and_sighup_overlay() {
         let (app, state, state_path, _dir) = setup_managed_app();
-        assert!(state_path.exists(), "auth.managed.toml must be seeded on startup");
+        assert!(
+            state_path.exists(),
+            "auth.managed.toml must be seeded on startup"
+        );
 
         // 1. Admin mints registry:admin:* token and checks /_meta/whoami
         let (st, tok_body) =
@@ -807,8 +826,13 @@ root = "{}"
         assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
 
         // 5. Non-admin alice cannot mint registry:admin:* (403) and cannot call /_admin/users (403)
-        let (st, _) =
-            mint_token(&app, "alice", "alice-secret-password", &["registry:admin:*"]).await;
+        let (st, _) = mint_token(
+            &app,
+            "alice",
+            "alice-secret-password",
+            &["registry:admin:*"],
+        )
+        .await;
         assert_eq!(st, StatusCode::FORBIDDEN);
         let (st, alice_tok_body) = mint_token(
             &app,
@@ -982,7 +1006,10 @@ root = "{}"
             .unwrap();
         assert_eq!(resp.status(), StatusCode::CREATED);
         let robot_created = read_json(resp).await;
-        let robot_secret = robot_created["robot"]["secret"].as_str().unwrap().to_string();
+        let robot_secret = robot_created["robot"]["secret"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert!(robot_secret.starts_with("naust_"));
 
         let (st, _) =
@@ -1009,14 +1036,14 @@ root = "{}"
         )));
         let metrics = Arc::new(crate::app_state::AuthMetrics::default());
 
-        let err = crate::auth_admin::ManagedAuthService::open_or_seed(
-            state_path,
-            auth_live,
-            metrics,
-        )
-        .err()
-        .expect("corrupt auth.managed.toml must fail closed on startup");
-        assert!(err.contains("corrupt") && err.contains(".prev"), "got: {err}");
+        let err =
+            crate::auth_admin::ManagedAuthService::open_or_seed(state_path, auth_live, metrics)
+                .err()
+                .expect("corrupt auth.managed.toml must fail closed on startup");
+        assert!(
+            err.contains("corrupt") && err.contains(".prev"),
+            "got: {err}"
+        );
     }
 
     #[tokio::test]

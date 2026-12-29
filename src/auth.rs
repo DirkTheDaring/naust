@@ -358,7 +358,8 @@ pub(crate) fn inspect_caller(state: &AppState, headers: &HeaderMap) -> CallerIde
             basic.password(),
         )
     {
-        let is_admin = naust_auth::policy::basic_allows_admin(&auth, basic.username(), basic.password());
+        let is_admin =
+            naust_auth::policy::basic_allows_admin(&auth, basic.username(), basic.password());
         return CallerIdentity {
             authenticated: true,
             subject: Some(basic.username().to_string()),
@@ -565,8 +566,7 @@ pub async fn require_auth_middleware(
                 &auth,
                 basic.username(),
                 basic.password(),
-            )
-        {
+            ) {
             let uname = basic.username();
             if uname.starts_with("user:") || uname.starts_with("robot:") {
                 uname.to_string()
@@ -576,9 +576,7 @@ pub async fn require_auth_middleware(
         } else {
             "anonymous".to_string()
         };
-        request
-            .extensions_mut()
-            .insert(AuthenticatedActor(actor));
+        request.extensions_mut().insert(AuthenticatedActor(actor));
         return next.run(request).await;
     }
 

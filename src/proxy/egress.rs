@@ -92,7 +92,10 @@ impl reqwest::dns::Resolve for PrivateIpBlockingResolver {
 }
 
 #[allow(dead_code)]
-pub(super) async fn read_response_limited(resp: reqwest::Response, limit: usize) -> Result<Bytes, ProxyError> {
+pub(super) async fn read_response_limited(
+    resp: reqwest::Response,
+    limit: usize,
+) -> Result<Bytes, ProxyError> {
     if let Some(len) = resp.content_length()
         && len > limit as u64
     {

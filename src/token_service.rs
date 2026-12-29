@@ -30,7 +30,11 @@ pub struct TokenService {
 
 impl TokenService {
     pub fn new(auth: Arc<naust_auth::AuthConfig>, metrics: Arc<AuthMetrics>) -> Self {
-        Self::new_live(Arc::new(RwLock::new(auth)), Arc::new(OidcJwksCache::new()), metrics)
+        Self::new_live(
+            Arc::new(RwLock::new(auth)),
+            Arc::new(OidcJwksCache::new()),
+            metrics,
+        )
     }
 
     pub fn new_live(
@@ -101,16 +105,16 @@ impl TokenService {
             &token_scopes,
             basic,
         ) {
-                Ok(d) => d,
-                Err(TokenRejection::Unauthorized) => {
-                    self.deny("unauthorized", "");
-                    return TokenOutcome::Unauthorized;
-                }
-                Err(TokenRejection::Denied(msg)) => {
-                    self.deny("policy", msg);
-                    return TokenOutcome::Denied(msg);
-                }
-            };
+            Ok(d) => d,
+            Err(TokenRejection::Unauthorized) => {
+                self.deny("unauthorized", "");
+                return TokenOutcome::Unauthorized;
+            }
+            Err(TokenRejection::Denied(msg)) => {
+                self.deny("policy", msg);
+                return TokenOutcome::Denied(msg);
+            }
+        };
 
         self.finalize_decision(&auth, decision)
     }
@@ -216,16 +220,16 @@ impl TokenService {
             &token_scopes,
             basic,
         ) {
-                Ok(d) => d,
-                Err(TokenRejection::Unauthorized) => {
-                    self.deny("unauthorized", "");
-                    return TokenOutcome::Unauthorized;
-                }
-                Err(TokenRejection::Denied(msg)) => {
-                    self.deny("policy", msg);
-                    return TokenOutcome::Denied(msg);
-                }
-            };
+            Ok(d) => d,
+            Err(TokenRejection::Unauthorized) => {
+                self.deny("unauthorized", "");
+                return TokenOutcome::Unauthorized;
+            }
+            Err(TokenRejection::Denied(msg)) => {
+                self.deny("policy", msg);
+                return TokenOutcome::Denied(msg);
+            }
+        };
 
         self.finalize_decision(&auth, decision)
     }
@@ -322,8 +326,8 @@ mod tests {
     use super::*;
     use base64::Engine as _;
     use jsonwebtoken::jwk::{
-        AlgorithmParameters, CommonParameters, Jwk, JwkSet, KeyAlgorithm,
-        OctetKeyPairParameters, OctetKeyPairType, PublicKeyUse,
+        AlgorithmParameters, CommonParameters, Jwk, JwkSet, KeyAlgorithm, OctetKeyPairParameters,
+        OctetKeyPairType, PublicKeyUse,
     };
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
     use naust_auth::oidc::{OidcClaimRule, OidcConfig, OidcIssuerConfig};

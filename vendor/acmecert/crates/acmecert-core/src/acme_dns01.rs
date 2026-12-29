@@ -255,10 +255,7 @@ impl instant_acme::HttpClient for ReqwestHttpClient {
             let url = reqwest::Url::parse(&parts.uri.to_string())
                 .map_err(|e| instant_acme::Error::Other(Box::new(e)))?;
 
-            let collected = body
-                .collect()
-                .await
-                .unwrap_or_else(|e| match e {});
+            let collected = body.collect().await.unwrap_or_else(|e| match e {});
             let body_bytes = collected.to_bytes();
 
             let mut req_builder = client.request(parts.method, url);

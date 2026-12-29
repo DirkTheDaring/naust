@@ -118,10 +118,9 @@ pub async fn v2_dispatch(
         .get::<crate::auth::AuthenticatedActor>()
         .map(|a| a.0.clone())
         .unwrap_or_else(|| "anonymous".to_string());
-    let source_ip = state
-        .audit_log
-        .as_ref()
-        .and_then(|audit| audit.extract_source_ip_for_request(&headers, extract_peer_ip(&extensions)));
+    let source_ip = state.audit_log.as_ref().and_then(|audit| {
+        audit.extract_source_ip_for_request(&headers, extract_peer_ip(&extensions))
+    });
     let audit_ctx = AuditRequestContext {
         actor,
         source_ip,

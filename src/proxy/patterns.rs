@@ -201,4 +201,3 @@ impl fmt::Display for ProxyAllowedPrefix {
         write!(f, "{}/", self.0.as_str())
     }
 }
-

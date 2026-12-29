@@ -291,11 +291,8 @@ mod tests {
             .expect("rebuild index");
 
         let coordinator = crate::consistency::ConsistencyCoordinator::new();
-        let ledger = RepositoryMembershipLedger::indexed(
-            Arc::clone(&storage),
-            idx.clone(),
-            coordinator,
-        );
+        let ledger =
+            RepositoryMembershipLedger::indexed(Arc::clone(&storage), idx.clone(), coordinator);
 
         (dir, ledger, idx, storage)
     }

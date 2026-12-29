@@ -116,13 +116,16 @@ pub async fn manifest_by_reference(
                 }
             } else {
                 let project_live = state.project_snapshot();
-                if let Some(rule) = state
-                    .lifecycle
-                    .matching_immutability_rule(&project_live, name, reference)
+                if let Some(rule) =
+                    state
+                        .lifecycle
+                        .matching_immutability_rule(&project_live, name, reference)
                 {
                     return crate::http_api::admin_lifecycle::tag_immutable_error(
                         &rule.id,
-                        &format!("tag '{reference}' in repository '{name}' is immutable and cannot be deleted"),
+                        &format!(
+                            "tag '{reference}' in repository '{name}' is immutable and cannot be deleted"
+                        ),
                     );
                 }
                 match state
@@ -442,7 +445,9 @@ pub(crate) async fn manifest_put(
             if let Some(rule) = imm_rule {
                 crate::http_api::admin_lifecycle::tag_immutable_error(
                     &rule.id,
-                    &format!("tag '{reference}' in repository '{name}' is immutable and cannot be overwritten"),
+                    &format!(
+                        "tag '{reference}' in repository '{name}' is immutable and cannot be overwritten"
+                    ),
                 )
             } else {
                 manifest_mutation_error_to_response(err)

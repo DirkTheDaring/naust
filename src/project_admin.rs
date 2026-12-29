@@ -17,8 +17,7 @@ use crate::managed_state::{ManagedDocument, ManagedStore};
 use crate::proxy_admin::ProxyLiveState;
 use naust_auth::AuthConfig;
 use naust_core::lifecycle::{
-    ImmutabilityRule, RetentionPolicyConfig, validate_immutability_rules,
-    validate_retention_policy,
+    ImmutabilityRule, RetentionPolicyConfig, validate_immutability_rules, validate_retention_policy,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};

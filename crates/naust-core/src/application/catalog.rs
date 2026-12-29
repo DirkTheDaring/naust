@@ -314,10 +314,7 @@ impl CatalogQueryService {
         let entries: Vec<EnrichedTagEntry> = futures_util::stream::iter(page_tags)
             .map(|tag| async move {
                 if include_platforms {
-                    match self
-                        .tag_platforms_for_repo(repo, &tag, proxy_target)
-                        .await
-                    {
+                    match self.tag_platforms_for_repo(repo, &tag, proxy_target).await {
                         Ok(val) => Some(EnrichedTagEntry {
                             tag,
                             digest: val
@@ -330,10 +327,7 @@ impl CatalogQueryService {
                                 .and_then(|v| v.as_str())
                                 .unwrap_or_default()
                                 .to_string(),
-                            size_bytes: val
-                                .get("size_bytes")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0),
+                            size_bytes: val.get("size_bytes").and_then(|v| v.as_u64()).unwrap_or(0),
                             kind: val
                                 .get("kind")
                                 .and_then(|v| v.as_str())
