@@ -52,6 +52,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/_meta/tags/{*name}",
             get(crate::http_api::catalog::meta_repo_tags),
+        )
+        .route(
+            "/_meta/artifacts/{*name}",
+            get(crate::http_api::catalog::meta_repo_artifacts),
         );
 
     // KI-09: knobs live in Config (TOML [token] + env), visible to strict

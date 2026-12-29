@@ -26,6 +26,38 @@ pub struct EnrichedTagPage {
     pub next_last: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ArtifactFilter {
+    #[default]
+    All,
+    Tagged,
+    Untagged,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ArtifactEntry {
+    pub digest: String,
+    pub tags: Vec<String>,
+    pub untagged: bool,
+    pub media_type: String,
+    pub size_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platforms: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactPage {
+    pub repo: String,
+    pub artifacts: Vec<ArtifactEntry>,
+    pub total: usize,
+    pub tagged_count: usize,
+    pub untagged_count: usize,
+    pub has_more: bool,
+    pub next_last: Option<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CatalogQueryParams {
     pub n: Option<usize>,
@@ -366,4 +398,228 @@ impl CatalogQueryService {
             next_last,
         })
     }
+
+    /// Harbor-style artifact-centric listing (`/_meta/artifacts/{*name}`): returns
+    /// all manifests in `repo` (both tagged and untagged) with their attached tags,
+    /// `untagged` flag, media type, size, and optional platform breakdown.
+    pub async fn list_artifacts_page(
+        &self,
+        repo: &str,
+        n: usize,
+        last: Option<&str>,
+        filter: ArtifactFilter,
+        include_platforms: bool,
+        proxy_target: Option<&ProxyTarget>,
+    ) -> Result<ArtifactPage, CatalogQueryError> {
+        use futures_util::StreamExt as _;
+        use std::collections::HashMap;
+
+        crate::registry::canonical_name::CanonicalRepoName::parse(repo).map_err(|_| {
+            CatalogQueryError::Storage(crate::storage::StorageError::InvalidRepoName(
+                repo.to_string(),
+            ))
+        })?;
+
+        let tag_reader: &dyn TagReader = proxy_target
+            .map(|t| t.cache_storage.as_tag_reader())
+            .unwrap_or(self.tag_reader.as_ref());
+        let manifest_reader: &dyn ManifestReader = proxy_target
+            .map(|t| t.cache_storage.as_manifest_reader())
+            .unwrap_or(self.manifest_reader.as_ref());
+        let blob_reader: &dyn BlobCasReader = proxy_target
+            .map(|t| t.cache_storage.as_blob_reader())
+            .unwrap_or(self.blob_reader.as_ref());
+
+        // 1. Collect all manifest digests in the repository.
+        let mut all_digests: Vec<crate::registry::digest::Digest> = Vec::new();
+        let mut m_cursor: Option<String> = None;
+        loop {
+            match manifest_reader
+                .list_manifest_digests_page(repo, m_cursor.as_deref(), 256)
+                .await
+            {
+                Ok((page, next)) => {
+                    all_digests.extend(page);
+                    if next.is_none() {
+                        break;
+                    }
+                    m_cursor = next;
+                }
+                Err(crate::storage::StorageError::NotFound) => break,
+                Err(e) => return Err(CatalogQueryError::Storage(e)),
+            }
+        }
+
+        // 2. Build reverse map: digest -> sorted tags.
+        let mut digest_tags: HashMap<String, Vec<String>> = HashMap::new();
+        let mut t_cursor: Option<String> = None;
+        loop {
+            match tag_reader
+                .list_tags_page(repo, t_cursor.as_deref(), 256)
+                .await
+            {
+                Ok((page, next)) => {
+                    for (tag, digest) in page {
+                        digest_tags.entry(digest.as_str()).or_default().push(tag);
+                    }
+                    if next.is_none() {
+                        break;
+                    }
+                    t_cursor = next;
+                }
+                Err(crate::storage::StorageError::NotFound) => break,
+                Err(e) => return Err(CatalogQueryError::Storage(e)),
+            }
+        }
+        for tags in digest_tags.values_mut() {
+            tags.sort();
+            tags.dedup();
+        }
+
+        all_digests.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        all_digests.dedup();
+
+        let mut tagged_count = 0usize;
+        let mut untagged_count = 0usize;
+        let mut filtered: Vec<(crate::registry::digest::Digest, Vec<String>)> =
+            Vec::with_capacity(all_digests.len());
+        for d in all_digests {
+            let tags = digest_tags.remove(&d.as_str()).unwrap_or_default();
+            let is_untagged = tags.is_empty();
+            if is_untagged {
+                untagged_count += 1;
+            } else {
+                tagged_count += 1;
+            }
+            let keep = match filter {
+                ArtifactFilter::All => true,
+                ArtifactFilter::Tagged => !is_untagged,
+                ArtifactFilter::Untagged => is_untagged,
+            };
+            if keep {
+                filtered.push((d, tags));
+            }
+        }
+
+        let total = filtered.len();
+        let page_size = n.clamp(1, MAX_ENRICHED_TAGS_PAGE);
+        let start_idx = match last {
+            Some(cursor) => filtered
+                .iter()
+                .position(|(d, _)| d.as_str().as_str() > cursor)
+                .unwrap_or(total),
+            None => 0,
+        };
+        let end_idx = start_idx.saturating_add(page_size).min(total);
+        let page_items: Vec<(crate::registry::digest::Digest, Vec<String>)> = filtered
+            .into_iter()
+            .skip(start_idx)
+            .take(end_idx.saturating_sub(start_idx))
+            .collect();
+        let has_more = end_idx < total;
+        let next_last = if has_more {
+            page_items.last().map(|(d, _)| d.as_str())
+        } else {
+            None
+        };
+
+        let artifacts: Vec<ArtifactEntry> = futures_util::stream::iter(page_items)
+            .map(|(digest, tags)| async move {
+                let untagged = tags.is_empty();
+                if include_platforms {
+                    let (meta, bytes) = manifest_reader.get_manifest(repo, &digest).await.ok()?;
+                    let (kind, platforms) =
+                        extract_manifest_kind_and_platforms(&bytes, blob_reader).await;
+                    Some(ArtifactEntry {
+                        digest: digest.as_str(),
+                        tags,
+                        untagged,
+                        media_type: meta.media_type,
+                        size_bytes: meta.size,
+                        kind: Some(kind.to_string()),
+                        platforms: Some(platforms),
+                    })
+                } else {
+                    let meta = manifest_reader.head_manifest(repo, &digest).await.ok()?;
+                    Some(ArtifactEntry {
+                        digest: digest.as_str(),
+                        tags,
+                        untagged,
+                        media_type: meta.media_type,
+                        size_bytes: meta.size,
+                        kind: None,
+                        platforms: None,
+                    })
+                }
+            })
+            .buffered(16)
+            .filter_map(|opt| async move { opt })
+            .collect()
+            .await;
+
+        Ok(ArtifactPage {
+            repo: repo.to_string(),
+            artifacts,
+            total,
+            tagged_count,
+            untagged_count,
+            has_more,
+            next_last,
+        })
+    }
+}
+
+async fn extract_manifest_kind_and_platforms(
+    bytes: &[u8],
+    blob_reader: &dyn BlobCasReader,
+) -> (&'static str, Vec<String>) {
+    let mut platforms: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return ("manifest", Vec::new());
+    };
+    let kind = if let Some(arr) = v.get("manifests").and_then(|m| m.as_array()) {
+        for item in arr {
+            if let Some(p) = item.get("platform")
+                && let (Some(os), Some(arch)) = (
+                    p.get("os").and_then(|x| x.as_str()),
+                    p.get("architecture").and_then(|x| x.as_str()),
+                )
+            {
+                let variant = p.get("variant").and_then(|x| x.as_str());
+                platforms.insert(platform_triplet(os, arch, variant));
+            }
+        }
+        "index"
+    } else {
+        if let Some(cfg_digest) = v
+            .get("config")
+            .and_then(|c| c.get("digest"))
+            .and_then(|d| d.as_str())
+            && let Ok(cfg_d) = crate::registry::digest::Digest::parse(cfg_digest)
+            && let Ok((b_meta, mut reader)) = blob_reader.open_blob(&cfg_d).await
+            && (b_meta.size as usize) <= 1024 * 1024
+        {
+            use tokio::io::AsyncReadExt as _;
+            let mut buf = Vec::with_capacity(b_meta.size as usize);
+            let mut chunk = [0u8; 8192];
+            while buf.len() <= 1024 * 1024 {
+                let n = reader.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            if let Ok(cfg) = serde_json::from_slice::<serde_json::Value>(&buf)
+                && let (Some(os), Some(arch)) = (
+                    cfg.get("os").and_then(|x| x.as_str()),
+                    cfg.get("architecture").and_then(|x| x.as_str()),
+                )
+            {
+                let variant = cfg.get("variant").and_then(|x| x.as_str());
+                platforms.insert(platform_triplet(os, arch, variant));
+            }
+        }
+        "manifest"
+    };
+    (kind, platforms.into_iter().collect())
 }

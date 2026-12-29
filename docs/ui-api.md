@@ -211,6 +211,47 @@ Eliminates the N+1 problem when rendering a repository's tag table.
 ```
 *(When `include_platforms=false`, `kind` and `platforms` are omitted.)*
 - **Pagination header:** `Link: </_meta/tags/acme/team/service?n=25&last=v1.4.2&include_platforms=true>; rel="next"`
+
+### 2.6 Harbor-Style Artifact Listing — Tagged & Untagged (`GET /_meta/artifacts/{*name}`)
+
+Lists **all manifests (artifacts)** in a repository by digest — including **untagged** manifests left behind after tag deletion or overwrite — so the UI can display an `Untagged` badge and let users delete artifacts by digest (`DELETE /v2/{name}/manifests/{digest}`).
+
+- **Auth:** `repository:{name}:pull` (same as `/_meta/tags/{*name}`). Always returns `Cache-Control: no-store`.
+- **Query parameters:**
+  - `n` (optional `usize`, default `25`, clamped `1..=100`)
+  - `last` (optional `string` digest cursor, e.g. `sha256:...`)
+  - `filter` (optional `string`: `"all"` *(default)* | `"tagged"` | `"untagged"`; `400` on invalid value)
+  - `include_platforms` (optional `bool`, default `false`)
+- **Response (`200 OK`):**
+```json
+{
+  "repo": "nvidia/driver",
+  "total": 2,
+  "tagged_count": 1,
+  "untagged_count": 1,
+  "artifacts": [
+    {
+      "digest": "sha256:84a236c3...",
+      "tags": [],
+      "untagged": true,
+      "media_type": "application/vnd.oci.image.manifest.v1+json",
+      "size_bytes": 2617,
+      "kind": "manifest",
+      "platforms": ["linux/amd64"]
+    },
+    {
+      "digest": "sha256:e35cc2b6...",
+      "tags": ["595.91.07-fedora40"],
+      "untagged": false,
+      "media_type": "application/vnd.oci.image.manifest.v1+json",
+      "size_bytes": 2616,
+      "kind": "manifest",
+      "platforms": ["linux/amd64"]
+    }
+  ]
+}
+```
+- **Pagination header:** `Link: </_meta/artifacts/nvidia/driver?n=25&last=sha256:...&filter=untagged&include_platforms=true>; rel="next"`
 - **Errors:** `400 NAME_INVALID`, `401 UNAUTHORIZED`, `404 NAME_UNKNOWN`.
 
 ---

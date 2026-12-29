@@ -695,6 +695,113 @@ pub async fn meta_repo_tags(
     (StatusCode::OK, resp_headers, Body::from(bytes)).into_response()
 }
 
+/// Harbor-style artifact-centric listing (`GET /_meta/artifacts/{*name}`).
+///
+/// Lists all manifests (both tagged and untagged) in a repository so UIs can
+/// display untagged artifacts and delete them by digest (`DELETE /v2/{name}/manifests/{digest}`).
+pub async fn meta_repo_artifacts(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if crate::registry::CanonicalRepoName::parse(&name).is_err() {
+        return errors::name_invalid().into_response();
+    }
+
+    if let Err(resp) = crate::auth::authorize_repo_action(
+        &state,
+        &headers,
+        &name,
+        crate::security::RepoAction::Pull,
+    ) {
+        return resp;
+    }
+
+    let filter = match query
+        .get("filter")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None | Some("") | Some("all") => crate::application::ArtifactFilter::All,
+        Some("tagged") => crate::application::ArtifactFilter::Tagged,
+        Some("untagged") => crate::application::ArtifactFilter::Untagged,
+        Some(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                registry_headers(),
+                axum::Json(serde_json::json!({
+                    "errors": [{
+                        "code": "INVALID_INPUT",
+                        "message": "filter must be one of 'all', 'tagged', or 'untagged'"
+                    }]
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let n = query
+        .get("n")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(25)
+        .clamp(1, crate::application::MAX_ENRICHED_TAGS_PAGE);
+    let last = query.get("last").map(|s| s.as_str());
+    let include_platforms = query_bool(&query, "include_platforms");
+
+    let page = match state
+        .catalog_query_service
+        .list_artifacts_page(&name, n, last, filter, include_platforms, None)
+        .await
+    {
+        Ok(p) => p,
+        Err(crate::application::CatalogQueryError::Storage(StorageError::NotFound)) => {
+            return errors::name_unknown().into_response();
+        }
+        Err(crate::application::CatalogQueryError::Storage(StorageError::InvalidRepoName(_))) => {
+            return errors::name_invalid().into_response();
+        }
+        Err(_) => return errors::internal_error().into_response(),
+    };
+
+    let payload = serde_json::json!({
+        "repo": page.repo,
+        "total": page.total,
+        "tagged_count": page.tagged_count,
+        "untagged_count": page.untagged_count,
+        "artifacts": page.artifacts,
+    });
+    let bytes = match serde_json::to_vec(&payload) {
+        Ok(b) => b,
+        Err(_) => return errors::internal_error().into_response(),
+    };
+
+    let mut resp_headers = registry_headers();
+    resp_headers.insert("Content-Type", "application/json".parse().unwrap());
+    resp_headers.insert("Content-Length", bytes.len().to_string().parse().unwrap());
+    resp_headers.insert(http::header::CACHE_CONTROL, "no-store".parse().unwrap());
+    if page.has_more
+        && let Some(ref next_last) = page.next_last
+    {
+        let mut link = format!(
+            "</_meta/artifacts/{name}?n={n}&last={}",
+            url_encode_component(next_last)
+        );
+        if let Some(f) = query.get("filter").filter(|s| !s.trim().is_empty()) {
+            link.push_str(&format!("&filter={}", url_encode_component(f)));
+        }
+        if include_platforms {
+            link.push_str("&include_platforms=true");
+        }
+        link.push_str(">; rel=\"next\"");
+        if let Ok(v) = http::HeaderValue::from_str(&link) {
+            resp_headers.insert(http::header::LINK, v);
+        }
+    }
+
+    (StatusCode::OK, resp_headers, Body::from(bytes)).into_response()
+}
+
 /// Caller identity and UI capability check (`GET /_meta/whoami`).
 ///
 /// Always returns `200 OK` (with `Cache-Control: no-store`) describing only
@@ -1109,5 +1216,110 @@ mod tests {
         )
         .unwrap();
         assert_eq!(body["tag_count"], 3);
+
+        // 6. /_meta/artifacts/{*name} lists tagged + untagged manifests and supports filtering
+        let storage = crate::storage::fs::FsStorage::new(cfg.fs_root.clone(), cfg.max_upload_bytes);
+        use crate::storage::Storage as _;
+        let untagged_cfg = br#"{"architecture":"arm64","os":"linux"}"#;
+        let mut h2 = sha2::Sha256::new();
+        h2.update(untagged_cfg);
+        let untagged_cfg_digest =
+            crate::registry::Digest::parse(&format!("sha256:{}", hex::encode(h2.finalize())))
+                .unwrap();
+        let u2 = storage.create_upload().await.unwrap();
+        storage
+            .append_upload(&u2.uuid, bytes::Bytes::from_static(untagged_cfg))
+            .await
+            .unwrap();
+        storage
+            .finalize_upload(&u2.uuid, &untagged_cfg_digest)
+            .await
+            .unwrap();
+        let untagged_manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": untagged_cfg_digest.as_str(),
+                "size": untagged_cfg.len(),
+            },
+            "layers": []
+        });
+        let untagged_manifest_bytes = serde_json::to_vec(&untagged_manifest).unwrap();
+        let mut hm2 = sha2::Sha256::new();
+        hm2.update(&untagged_manifest_bytes);
+        let untagged_manifest_digest =
+            crate::registry::Digest::parse(&format!("sha256:{}", hex::encode(hm2.finalize())))
+                .unwrap();
+        storage
+            .put_manifest(
+                "acme/team/app",
+                &untagged_manifest_digest,
+                bytes::Bytes::from(untagged_manifest_bytes),
+            )
+            .await
+            .unwrap();
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_meta/artifacts/acme/team/app?filter=all&include_platforms=true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["tagged_count"], 1);
+        assert_eq!(body["untagged_count"], 1);
+        assert_eq!(body["total"], 2);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_meta/artifacts/acme/team/app?filter=untagged&include_platforms=true")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["total"], 1);
+        assert_eq!(
+            body["artifacts"][0]["digest"],
+            untagged_manifest_digest.as_str()
+        );
+        assert_eq!(body["artifacts"][0]["untagged"], true);
+        assert_eq!(body["artifacts"][0]["tags"], serde_json::json!([]));
+        assert_eq!(
+            body["artifacts"][0]["platforms"],
+            serde_json::json!(["linux/arm64"])
+        );
+
+        // Invalid filter -> 400 Bad Request
+        let bad = app
+            .oneshot(
+                Request::builder()
+                    .uri("/_meta/artifacts/acme/team/app?filter=bogus")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
     }
 }
