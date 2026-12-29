@@ -307,7 +307,8 @@ pub(crate) async fn manifest_put(
     body: Body,
     audit_ctx: &AuditRequestContext,
 ) -> Response {
-    if let Err(resp) = crate::http_api::admin_projects::enforce_namespace_push_policy(&state, name)
+    if let Err(resp) =
+        crate::http_api::admin_projects::enforce_namespace_push_policy(&state, headers, name)
     {
         return resp;
     }
@@ -408,36 +409,6 @@ pub(crate) async fn manifest_put(
                 crate::lifecycle_service::LifecycleService::split_project_repo(name)
             {
                 state.lifecycle.invalidate_project_usage(project);
-                if let Some(ref project_admin) = state.project_admin
-                    && !state.project_snapshot().contains_project(project)
-                {
-                    match project_admin.ensure_project_for_push(
-                        project,
-                        &audit_ctx.actor,
-                        &state.auth_live,
-                        state.auth_admin.as_deref(),
-                    ) {
-                        Ok(Some(_)) => {
-                            let mut pev = crate::audit_log::AuditEventInput::new(
-                                crate::audit_log::AuditOperation::AdminProjectCreate,
-                                audit_ctx.actor.clone(),
-                            );
-                            pev.org = Some(project.to_string());
-                            pev.detail = Some("auto-created on push".to_string());
-                            pev.source_ip = audit_ctx.source_ip.clone();
-                            state.record_audit(pev);
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            tracing::warn!(
-                                project,
-                                actor = %audit_ctx.actor,
-                                error = %e,
-                                "failed to auto-register pushed namespace as managed project"
-                            );
-                        }
-                    }
-                }
             }
             let mut ev = crate::audit_log::AuditEventInput::new(
                 crate::audit_log::AuditOperation::Push,

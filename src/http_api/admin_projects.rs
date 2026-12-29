@@ -254,13 +254,15 @@ pub(crate) async fn can_caller_create_project(state: &AppState, headers: &Header
     authorize_project_creator(state, headers).await.is_ok()
 }
 
-/// Enforces `allow_root_level_repos` and `require_explicit_project` on `/v2/*` push
+/// Enforces `allow_root_level_repos`, `require_explicit_project`, and pre-push
+/// auto-registration (when `require_explicit_project = false`) on `/v2/*` push
 /// endpoints (`POST /v2/{name}/blobs/uploads/` and `PUT /v2/{name}/manifests/{ref}`).
 ///
-/// Must be called AFTER `require_auth_middleware` so unauthenticated callers always
-/// receive `401 Unauthorized` instead of leaking project existence.
+/// Must be called AFTER `authorize_repo_action(..., Push)` so unauthenticated or
+/// unauthorized callers never trigger project creation or leak project existence.
 pub(crate) fn enforce_namespace_push_policy(
     state: &AppState,
+    headers: &HeaderMap,
     repo_name: &str,
 ) -> Result<(), Response> {
     let live = state.project_snapshot();
@@ -279,12 +281,39 @@ pub(crate) fn enforce_namespace_push_policy(
             Ok(())
         }
         Some((project, _)) => {
-            if live.policies.require_explicit_project && !live.contains_project(project) {
+            if live.contains_project(project) {
+                return Ok(());
+            }
+            if live.policies.require_explicit_project {
                 return Err(oci_error(
                     StatusCode::NOT_FOUND,
                     "NAME_UNKNOWN",
                     &format!("project '{project}' does not exist"),
                 ));
+            }
+            if let Some(ref project_admin) = state.project_admin {
+                let actor = crate::auth::inspect_caller(state, headers)
+                    .subject
+                    .unwrap_or_else(|| "system:auto".to_string());
+                match project_admin.ensure_project_for_push(
+                    project,
+                    &actor,
+                    &state.auth_live,
+                    state.auth_admin.as_deref(),
+                    &state.proxy_live,
+                ) {
+                    Ok(Some(_)) => {
+                        let mut pev = crate::audit_log::AuditEventInput::new(
+                            crate::audit_log::AuditOperation::AdminProjectCreate,
+                            actor,
+                        );
+                        pev.org = Some(project.to_string());
+                        pev.detail = Some("auto-created on push".to_string());
+                        state.record_audit(pev);
+                    }
+                    Ok(None) => {}
+                    Err(err) => return Err(map_project_error(err)),
+                }
             }
             Ok(())
         }

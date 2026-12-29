@@ -498,6 +498,7 @@ impl ManagedProjectService {
                 retention: RetentionPolicyConfig::default(),
             });
         }
+        candidate.projects.sort_by(|a, b| a.name.cmp(&b.name));
         let rev = self
             .commit_locked(&mut candidate)
             .map_err(|e| e.to_string())?;
@@ -511,9 +512,66 @@ impl ManagedProjectService {
         Ok(missing.len())
     }
 
-    /// Ensures a pushed multi-segment namespace (`<project>/<repo>`) exists as a
-    /// Managed Project when `require_explicit_project = false`, so authorized
-    /// pushes never create orphaned namespaces invisible to `/_admin/projects`.
+    /// Single internal registration path for persisting a new [`StoredProject`]
+    /// alongside any optional `auth.managed.toml` visibility/creator-grant mutation
+    /// (with fail-closed rollback on commit failure and consistent `project_admin -> auth_admin`
+    /// lock ordering).
+    #[allow(clippy::too_many_arguments)]
+    fn register_project_locked(
+        &self,
+        doc: &mut ManagedProjectsDocument,
+        name: &str,
+        description: String,
+        actor: &str,
+        desired_visibility: Option<bool>,
+        grant_user: Option<&str>,
+        auth_admin: Option<&ManagedAuthService>,
+    ) -> Result<(u64, StoredProject), ProjectAdminError> {
+        let touched_auth = desired_visibility.is_some() || grant_user.is_some();
+        if let Some(aa) = auth_admin
+            && touched_auth
+        {
+            aa.apply_project_creation_auth(actor, name, desired_visibility, grant_user)?;
+        }
+
+        let now = now_rfc3339();
+        let stored = StoredProject {
+            name: name.to_string(),
+            description,
+            created_by: actor.to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+            storage_quota_bytes: doc.policies.default_project_storage_quota_bytes,
+            immutability_rules: Vec::new(),
+            retention: RetentionPolicyConfig::default(),
+        };
+
+        let mut candidate = doc.clone();
+        candidate.projects.push(stored.clone());
+        candidate.projects.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let rev = match self.commit_locked(&mut candidate) {
+            Ok(r) => r,
+            Err(err) => {
+                if let Some(aa) = auth_admin
+                    && touched_auth
+                {
+                    let _ = aa.cleanup_project_auth_state(actor, name);
+                }
+                return Err(err);
+            }
+        };
+        *doc = candidate;
+        Ok((rev, stored))
+    }
+
+    /// Pre-push auto-registration for a multi-segment namespace (`<project>/<repo>`)
+    /// when `require_explicit_project = false`.
+    ///
+    /// Called *before* blob upload initiation or manifest publication so
+    /// `default_project_storage_quota_bytes`, `default_project_visibility`,
+    /// `max_projects`, and proxy `path_prefix` collision guards are enforced
+    /// atomically before any bytes are written to storage.
     ///
     /// Returns `Ok(Some(revision))` if a new project was created, or `Ok(None)`
     /// if the project already existed (idempotent under concurrent pushes).
@@ -523,62 +581,53 @@ impl ManagedProjectService {
         actor: &str,
         auth_live: &RwLock<Arc<AuthConfig>>,
         auth_admin: Option<&ManagedAuthService>,
+        proxy_live: &RwLock<Arc<ProxyLiveState>>,
     ) -> Result<Option<u64>, ProjectAdminError> {
         let name = validate_project_name(project)?;
+        if let Ok(pl) = proxy_live.read()
+            && pl
+                .upstreams
+                .iter()
+                .any(|u| u.path_prefix.as_deref() == Some(name.as_str()))
+        {
+            return Err(ProjectAdminError::Conflict(format!(
+                "project name '{name}' collides with an active proxy path_prefix"
+            )));
+        }
+
         let mut doc = self.lock_state()?;
         if doc.projects.iter().any(|p| p.name == name) {
             return Ok(None);
         }
+        if doc.projects.len() >= doc.policies.max_projects {
+            return Err(ProjectAdminError::Conflict(format!(
+                "global project quota ({}) exceeded",
+                doc.policies.max_projects
+            )));
+        }
 
-        let effective_vis = match doc.policies.default_project_visibility {
+        let desired_visibility = match doc.policies.default_project_visibility {
             DefaultProjectVisibility::Public => Some(true),
             DefaultProjectVisibility::Private => Some(false),
             DefaultProjectVisibility::Inherit => None,
-        };
-
-        let mut touched_auth = false;
-        if let (Some(vis), Some(aa)) = (effective_vis, auth_admin) {
-            let already_explicit = auth_live.read().ok().is_some_and(|a| {
-                a.repo_visibility(&name).1 != naust_auth::policy::VisibilitySource::Inherited
-            });
-            if !already_explicit {
-                aa.set_visibility_sync(
-                    actor,
-                    SetVisibilityInput {
-                        prefix: name.clone(),
-                        public_pull: Some(vis),
-                    },
-                    None,
-                )?;
-                touched_auth = true;
-            }
         }
-
-        let now = now_rfc3339();
-        let mut candidate = doc.clone();
-        candidate.projects.push(StoredProject {
-            name: name.clone(),
-            description: String::new(),
-            created_by: actor.to_string(),
-            created_at: now.clone(),
-            updated_at: now,
-            storage_quota_bytes: candidate.policies.default_project_storage_quota_bytes,
-            immutability_rules: Vec::new(),
-            retention: RetentionPolicyConfig::default(),
+        .filter(|_| {
+            // Preserve any explicit visibility rule already set in auth.managed.toml.
+            auth_admin.is_some()
+                && !auth_live.read().ok().is_some_and(|a| {
+                    a.repo_visibility(&name).1 != naust_auth::policy::VisibilitySource::Inherited
+                })
         });
 
-        let rev = match self.commit_locked(&mut candidate) {
-            Ok(r) => r,
-            Err(err) => {
-                if let Some(aa) = auth_admin
-                    && touched_auth
-                {
-                    let _ = aa.cleanup_project_auth_state(actor, &name);
-                }
-                return Err(err);
-            }
-        };
-        *doc = candidate;
+        let (rev, _stored) = self.register_project_locked(
+            &mut doc,
+            &name,
+            String::new(),
+            actor,
+            desired_visibility,
+            None,
+            auth_admin,
+        )?;
 
         tracing::info!(
             event = "admin_project_mutation",
@@ -842,43 +891,16 @@ impl ManagedProjectService {
             ));
         }
 
-        // Fail-closed commit order: apply visibility + creator grant in auth.managed.toml FIRST,
-        // then commit projects.managed.toml. Roll back auth state if projects commit fails.
-        let touched_auth = desired_visibility.is_some() || grant_user.is_some();
-        if let Some(aa) = auth_admin
-            && touched_auth
-        {
-            aa.apply_project_creation_auth(actor, &name, desired_visibility, grant_user)?;
-        }
-
-        let now = now_rfc3339();
-        let stored = StoredProject {
-            name: name.clone(),
+        // Fail-closed commit order via unified registration engine.
+        let (rev, stored) = self.register_project_locked(
+            &mut doc,
+            &name,
             description,
-            created_by: actor.to_string(),
-            created_at: now.clone(),
-            updated_at: now,
-            storage_quota_bytes: doc.policies.default_project_storage_quota_bytes,
-            immutability_rules: Vec::new(),
-            retention: RetentionPolicyConfig::default(),
-        };
-
-        let mut candidate = doc.clone();
-        candidate.projects.push(stored.clone());
-        candidate.projects.sort_by(|a, b| a.name.cmp(&b.name));
-
-        let rev = match self.commit_locked(&mut candidate) {
-            Ok(r) => r,
-            Err(err) => {
-                if let Some(aa) = auth_admin
-                    && touched_auth
-                {
-                    let _ = aa.cleanup_project_auth_state(actor, &name);
-                }
-                return Err(err);
-            }
-        };
-        *doc = candidate;
+            actor,
+            desired_visibility,
+            grant_user,
+            auth_admin,
+        )?;
 
         let auth = auth_live
             .read()
