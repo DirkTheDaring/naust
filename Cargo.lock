@@ -3071,7 +3071,7 @@ dependencies = [
 [[package]]
 name = "tenant-authz"
 version = "0.2.0"
-source = "git+ssh://git@gitlab.synology.kaupon.de:7999/apps/tenant-authz.git?tag=v0.2.0#5d3f920c631fbe86148cabbf84f4c472d7b4900f"
+source = "git+https://github.com/DirkTheDaring/tenant-authz.git?tag=v0.2.0#5d3f920c631fbe86148cabbf84f4c472d7b4900f"
 dependencies = [
  "serde",
  "thiserror 1.0.69",
