@@ -1479,3 +1479,27 @@ jwks_uri = "http://idp.example.com/jwks"
             }
         ));
     }
+
+    #[test]
+    fn config_and_admin_api_debug_redacts_all_secrets() {
+        let mut cfg = Config::from_env().unwrap();
+        cfg.token_signing_key = naust_auth::SecretString::new("cfg-hmac-secret-999");
+        cfg.token_signing_keys = vec![crate::security::TokenSigningKey::new(
+            "k1",
+            "cfg-hmac-secret-999",
+        )];
+        cfg.push_password = Some(naust_auth::SecretString::new("cfg-push-secret-888"));
+        cfg.admin_api.password = Some(naust_auth::SecretString::new("cfg-admin-secret-777"));
+        cfg.proxy.upstream_password = Some(naust_auth::SecretString::new("cfg-proxy-secret-666"));
+
+        let dbg_cfg = format!("{cfg:?}");
+        assert!(dbg_cfg.contains("REDACTED"));
+        assert!(!dbg_cfg.contains("cfg-hmac-secret-999"));
+        assert!(!dbg_cfg.contains("cfg-push-secret-888"));
+        assert!(!dbg_cfg.contains("cfg-admin-secret-777"));
+        assert!(!dbg_cfg.contains("cfg-proxy-secret-666"));
+
+        let dbg_admin = format!("{:?}", cfg.admin_api);
+        assert!(dbg_admin.contains("REDACTED"));
+        assert!(!dbg_admin.contains("cfg-admin-secret-777"));
+    }

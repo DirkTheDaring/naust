@@ -21,4 +21,5 @@ pub use security::{
     token_allows_repo_action, upload_state_signing_key, verify_bearer_token,
     verify_bearer_token_bound, verify_bearer_token_bound_with_keys, verify_bearer_token_with_keys,
 };
+pub use tenant_authz::identity::SecretString;
 pub use token_rate_limit::TokenRateLimiter;

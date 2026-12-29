@@ -275,7 +275,9 @@ mod tests {
         }];
         cfg.users.accounts = vec![crate::config::UserAccountConfig {
             name: "dietmar".to_string(),
-            secret_hash: naust_auth::robot_secrets::hash_robot_secret("admin-secret-pw").unwrap(),
+            secret_hash: naust_auth::SecretString::new(
+                naust_auth::robot_secrets::hash_robot_secret("admin-secret-pw").unwrap(),
+            ),
             enabled: true,
             groups: vec!["admins".to_string()],
             grants: vec![],

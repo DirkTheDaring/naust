@@ -3979,7 +3979,7 @@ async fn test_http_distinguish_valid_input_storage_error_and_tag_precondition_fa
     let mut cfg = support::gc_coordination::test_config(fs_root.clone(), index_root);
     cfg.auth_strategy = AuthStrategy::Both;
     cfg.push_username = Some("testuser".to_string());
-    cfg.push_password = Some("testpass".to_string());
+    cfg.push_password = Some(naust_auth::SecretString::new("testpass"));
     cfg.push_implies_delete = true;
     cfg.anonymous_pull = true;
     let cfg_arc = Arc::new(cfg);

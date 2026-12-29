@@ -604,7 +604,7 @@ mod tests {
                 accounts: vec![
                     UserAccountConfig {
                         name: "alice".to_string(),
-                        secret_hash: String::new(),
+                        secret_hash: crate::SecretString::new(""),
                         enabled: true,
                         groups: vec!["devs".to_string()],
                         grants: vec![Grant::try_new("acme/app", vec!["delete".into()]).unwrap()],
@@ -612,7 +612,7 @@ mod tests {
                     },
                     UserAccountConfig {
                         name: "disabled-bob".to_string(),
-                        secret_hash: String::new(),
+                        secret_hash: crate::SecretString::new(""),
                         enabled: false,
                         groups: vec!["devs".to_string()],
                         grants: vec![Grant::try_new("*", vec!["*".into()]).unwrap()],
@@ -620,7 +620,7 @@ mod tests {
                     },
                     UserAccountConfig {
                         name: "ci".to_string(),
-                        secret_hash: String::new(),
+                        secret_hash: crate::SecretString::new(""),
                         enabled: true,
                         groups: vec![],
                         grants: vec![Grant::try_new("*", vec!["*".into()]).unwrap()],
@@ -632,7 +632,7 @@ mod tests {
                 enabled: true,
                 accounts: vec![RobotAccountConfig {
                     name: "ci".to_string(), // intentional collision with human user "ci"
-                    secret_hash: String::new(),
+                    secret_hash: crate::SecretString::new(""),
                     grants: vec![Grant::try_new("builds/", vec!["push".into()]).unwrap()],
                     max_ttl_secs: None,
                 }],

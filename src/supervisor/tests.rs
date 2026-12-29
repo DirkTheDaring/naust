@@ -15,7 +15,7 @@ use sha2::Digest as _;
         std::fs::create_dir_all(&fs_root).unwrap();
         let mut cfg = crate::config::Config::from_env().unwrap();
         cfg.fs_root = fs_root.clone();
-        cfg.token_signing_key = "test-runtime-signing-key".to_string();
+        cfg.token_signing_key = naust_auth::SecretString::new("test-runtime-signing-key");
         cfg.token_signing_keys = vec![crate::security::TokenSigningKey {
             kid: "default".to_string(),
             key: cfg.token_signing_key.clone(),

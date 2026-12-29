@@ -815,7 +815,7 @@ mod tests {
         cfg.users.enabled = true;
         cfg.private_name_prefixes = vec!["secret".to_string()];
         cfg.token_service = "registry.local".to_string();
-        cfg.token_signing_key = "meta-test-signing-key-12345".to_string();
+        cfg.token_signing_key = naust_auth::SecretString::new("meta-test-signing-key-12345");
         cfg.token_signing_keys = vec![crate::security::TokenSigningKey {
             kid: "k1".to_string(),
             key: cfg.token_signing_key.clone(),

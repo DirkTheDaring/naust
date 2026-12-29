@@ -150,7 +150,7 @@ async fn authorize_project_creator(
                             && u.name == clean
                             && naust_auth::robot_secrets::verify_robot_secret(
                                 &pass,
-                                &u.secret_hash,
+                                u.secret_hash.expose_secret(),
                             )
                     });
                 let any = human
@@ -640,7 +640,7 @@ mod tests {
         cfg.catalog_requires_auth = false;
         cfg.allow_tag_overwrite = true;
         cfg.token_service = "registry.local".to_string();
-        cfg.token_signing_key = "project-test-signing-key-12345".to_string();
+        cfg.token_signing_key = naust_auth::SecretString::new("project-test-signing-key-12345");
         cfg.token_signing_keys = vec![crate::security::TokenSigningKey {
             kid: "k1".to_string(),
             key: cfg.token_signing_key.clone(),
@@ -666,7 +666,9 @@ mod tests {
         cfg.users.accounts = vec![
             crate::config::UserAccountConfig {
                 name: "dietmar".to_string(),
-                secret_hash: naust_auth::robot_secrets::hash_robot_secret("admin-pw").unwrap(),
+                secret_hash: naust_auth::SecretString::new(
+                    naust_auth::robot_secrets::hash_robot_secret("admin-pw").unwrap(),
+                ),
                 enabled: true,
                 groups: vec!["admins".to_string()],
                 grants: vec![],
@@ -674,7 +676,9 @@ mod tests {
             },
             crate::config::UserAccountConfig {
                 name: "alice".to_string(),
-                secret_hash: naust_auth::robot_secrets::hash_robot_secret("alice-pw").unwrap(),
+                secret_hash: naust_auth::SecretString::new(
+                    naust_auth::robot_secrets::hash_robot_secret("alice-pw").unwrap(),
+                ),
                 enabled: true,
                 groups: vec!["creators".to_string()],
                 grants: vec![],
@@ -682,7 +686,9 @@ mod tests {
             },
             crate::config::UserAccountConfig {
                 name: "bob".to_string(),
-                secret_hash: naust_auth::robot_secrets::hash_robot_secret("bob-pw").unwrap(),
+                secret_hash: naust_auth::SecretString::new(
+                    naust_auth::robot_secrets::hash_robot_secret("bob-pw").unwrap(),
+                ),
                 enabled: true,
                 groups: vec![],
                 grants: vec![],
@@ -691,7 +697,9 @@ mod tests {
         ];
         cfg.robots.accounts = vec![crate::config::RobotAccountConfig {
             name: "ci".to_string(),
-            secret_hash: naust_auth::robot_secrets::hash_robot_secret("ci-secret").unwrap(),
+            secret_hash: naust_auth::SecretString::new(
+                naust_auth::robot_secrets::hash_robot_secret("ci-secret").unwrap(),
+            ),
             grants: vec![crate::rbac::Grant {
                 repo_pattern: crate::rbac::RbacRepoPattern::parse("*").unwrap(),
                 actions: vec!["pull".into()],

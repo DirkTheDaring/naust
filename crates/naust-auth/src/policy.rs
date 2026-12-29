@@ -28,7 +28,7 @@ pub struct UsersConfig {
 #[derive(Clone, Debug)]
 pub struct UserAccountConfig {
     pub name: String,
-    pub secret_hash: String,
+    pub secret_hash: crate::SecretString,
     pub enabled: bool,
     pub groups: Vec<String>,
     pub grants: Vec<Grant>,
@@ -44,7 +44,7 @@ pub struct GroupConfig {
 #[derive(Clone, Debug)]
 pub struct RobotAccountConfig {
     pub name: String,
-    pub secret_hash: String,
+    pub secret_hash: crate::SecretString,
     pub grants: Vec<Grant>,
     pub max_ttl_secs: Option<u64>,
 }
@@ -73,7 +73,7 @@ pub struct AuthConfig {
     pub catalog_requires_auth: bool,
     pub star_grants_catalog: bool,
     pub push_username: Option<String>,
-    pub push_password: Option<String>,
+    pub push_password: Option<crate::SecretString>,
     pub push_actions: Vec<String>,
     pub push_implies_delete: bool,
     pub push_allow_repos: Option<Vec<naust_types::RepositoryAccessPattern>>,
@@ -261,7 +261,7 @@ pub fn verify_any_basic_credentials(cfg: &AuthConfig, user: &str, pass: &str) ->
     if cfg.robots.enabled
         && let Some(account) = cfg.robots.accounts.iter().find(|a| a.name == user)
     {
-        return robot_secrets::verify_robot_secret(pass, &account.secret_hash);
+        return robot_secrets::verify_robot_secret(pass, account.secret_hash.expose_secret());
     }
     if cfg.users.enabled
         && let Some(account) = cfg.users.accounts.iter().find(|a| a.name == user)
@@ -270,10 +270,12 @@ pub fn verify_any_basic_credentials(cfg: &AuthConfig, user: &str, pass: &str) ->
             let _ = robot_secrets::verify_robot_secret(pass, robot_secrets::DUMMY_SENTINEL_HASH);
             return false;
         }
-        return robot_secrets::verify_robot_secret(pass, &account.secret_hash);
+        return robot_secrets::verify_robot_secret(pass, account.secret_hash.expose_secret());
     }
-    if let (Some(expected_user), Some(expected_pass)) =
-        (cfg.push_username.as_deref(), cfg.push_password.as_deref())
+    if let (Some(expected_user), Some(expected_pass)) = (
+        cfg.push_username.as_deref(),
+        cfg.push_password.as_ref().map(|s| s.expose_secret()),
+    )
         && configured_secrets_match(user, pass, expected_user, expected_pass)
     {
         return true;
@@ -294,7 +296,7 @@ pub fn basic_allows_catalog(cfg: &AuthConfig, user: &str, pass: &str) -> bool {
     if cfg.robots.enabled
         && let Some(account) = cfg.robots.accounts.iter().find(|a| a.name == user)
     {
-        if robot_secrets::verify_robot_secret(pass, &account.secret_hash) {
+        if robot_secrets::verify_robot_secret(pass, account.secret_hash.expose_secret()) {
             return !rbac::grant_scopes_by_prefix_with_options(
                 &requested,
                 &account.grants,
@@ -312,7 +314,7 @@ pub fn basic_allows_catalog(cfg: &AuthConfig, user: &str, pass: &str) -> bool {
             let _ = robot_secrets::verify_robot_secret(pass, robot_secrets::DUMMY_SENTINEL_HASH);
             return false;
         }
-        if robot_secrets::verify_robot_secret(pass, &account.secret_hash) {
+        if robot_secrets::verify_robot_secret(pass, account.secret_hash.expose_secret()) {
             let union_grants = cfg.user_effective_grants(account);
             return !rbac::grant_scopes_by_prefix_with_options(
                 &requested,
@@ -324,8 +326,10 @@ pub fn basic_allows_catalog(cfg: &AuthConfig, user: &str, pass: &str) -> bool {
         return false;
     }
 
-    if let (Some(expected_user), Some(expected_pass)) =
-        (cfg.push_username.as_deref(), cfg.push_password.as_deref())
+    if let (Some(expected_user), Some(expected_pass)) = (
+        cfg.push_username.as_deref(),
+        cfg.push_password.as_ref().map(|s| s.expose_secret()),
+    )
         && configured_secrets_match(user, pass, expected_user, expected_pass)
     {
         return cfg.push_implies_delete
@@ -366,7 +370,7 @@ pub fn verify_direct_basic_access_with_authz(
     if cfg.robots.enabled
         && let Some(account) = cfg.robots.accounts.iter().find(|a| a.name == user)
     {
-        if robot_secrets::verify_robot_secret(pass, &account.secret_hash) {
+        if robot_secrets::verify_robot_secret(pass, account.secret_hash.expose_secret()) {
             return cap.is_some_and(|c| authz.check_robot_permission(&account.name, repo, c));
         }
         return false;
@@ -380,15 +384,17 @@ pub fn verify_direct_basic_access_with_authz(
             let _ = robot_secrets::verify_robot_secret(pass, robot_secrets::DUMMY_SENTINEL_HASH);
             return false;
         }
-        if robot_secrets::verify_robot_secret(pass, &account.secret_hash) {
+        if robot_secrets::verify_robot_secret(pass, account.secret_hash.expose_secret()) {
             return cap.is_some_and(|c| authz.check_user_permission(&account.name, repo, c));
         }
         return false;
     }
 
     // 3. Fallback to global basic auth
-    if let (Some(expected_user), Some(expected_pass)) =
-        (cfg.push_username.as_deref(), cfg.push_password.as_deref())
+    if let (Some(expected_user), Some(expected_pass)) = (
+        cfg.push_username.as_deref(),
+        cfg.push_password.as_ref().map(|s| s.expose_secret()),
+    )
         && configured_secrets_match(user, pass, expected_user, expected_pass)
     {
         let action_norm = action.to_ascii_lowercase();
@@ -562,7 +568,7 @@ pub fn basic_allows_admin(cfg: &AuthConfig, user: &str, pass: &str) -> bool {
             let _ = robot_secrets::verify_robot_secret(pass, robot_secrets::DUMMY_SENTINEL_HASH);
             return false;
         }
-        return robot_secrets::verify_robot_secret(pass, &account.secret_hash);
+        return robot_secrets::verify_robot_secret(pass, account.secret_hash.expose_secret());
     }
     if cfg.users.enabled {
         let _ = robot_secrets::verify_robot_secret(pass, robot_secrets::DUMMY_SENTINEL_HASH);
@@ -619,7 +625,7 @@ pub fn decide_token_scopes_for_request_with_authz(
     if cfg.robots.enabled
         && let Some((user, pass)) = basic.as_ref()
         && let Some(account) = cfg.robots.accounts.iter().find(|a| a.name == *user)
-        && robot_secrets::verify_robot_secret(pass, &account.secret_hash)
+        && robot_secrets::verify_robot_secret(pass, account.secret_hash.expose_secret())
     {
         let granted = if token_scopes.is_empty() {
             Vec::new()
@@ -651,7 +657,7 @@ pub fn decide_token_scopes_for_request_with_authz(
         && let Some((user, pass)) = basic.as_ref()
         && let Some(account) = cfg.users.accounts.iter().find(|a| a.name == *user)
         && account.enabled
-        && robot_secrets::verify_robot_secret(pass, &account.secret_hash)
+        && robot_secrets::verify_robot_secret(pass, account.secret_hash.expose_secret())
     {
         let non_admin_scopes: Vec<security::TokenScope> = token_scopes
             .iter()
@@ -703,7 +709,7 @@ pub fn decide_token_scopes_for_request_with_authz(
     let Some(expected_user) = cfg.push_username.as_deref() else {
         return Err(TokenRejection::Unauthorized);
     };
-    let Some(expected_pass) = cfg.push_password.as_deref() else {
+    let Some(expected_pass) = cfg.push_password.as_ref().map(|s| s.expose_secret()) else {
         return Err(TokenRejection::Unauthorized);
     };
     let Some((user, pass)) = basic else {

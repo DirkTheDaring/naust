@@ -105,7 +105,7 @@ pub use crate::upstream::{FetchManifestResult, ProxyError, RepoDecision, TagMeta
 
 #[derive(Clone, Debug)]
 struct CachedToken {
-    token: String,
+    token: naust_auth::SecretString,
     expires_at_unix: u64,
 }
 
@@ -1245,7 +1245,7 @@ impl Proxy {
             if let Some(t) = cache.get(&cache_key)
                 && t.expires_at_unix > now.saturating_add(5)
             {
-                return Ok(t.token.clone());
+                return Ok(t.token.expose_secret().to_string());
             }
         }
 
@@ -1265,7 +1265,7 @@ impl Proxy {
         let mut auth_pass: Option<&str> = None;
         if let (Some(user), Some(pass)) = (
             self.cfg.upstream_username.as_deref(),
-            self.cfg.upstream_password.as_deref(),
+            self.cfg.upstream_password.as_ref().map(|s| s.expose_secret()),
         ) {
             let user = user.trim();
             let pass = pass.trim();
@@ -1334,7 +1334,7 @@ impl Proxy {
         cache.insert(
             cache_key,
             CachedToken {
-                token: token.clone(),
+                token: naust_auth::SecretString::new(token.as_str()),
                 expires_at_unix: now.saturating_add(expires_in),
             },
         );

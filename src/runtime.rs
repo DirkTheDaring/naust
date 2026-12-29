@@ -103,7 +103,11 @@ pub(crate) fn assemble_application_services(
 ) -> ApplicationServices {
     let upload_coord_config = BlobUploadCoordinatorConfig {
         signing_key: crate::security::upload_state_signing_key(
-            config.token_primary_signing_key().key.as_bytes(),
+            config
+                .token_primary_signing_key()
+                .key
+                .expose_secret()
+                .as_bytes(),
         ),
         max_upload_bytes: config.max_upload_bytes,
         abort_on_digest_mismatch: config.upload_policy.abort_on_digest_mismatch,
@@ -1059,7 +1063,7 @@ mod tests {
     }
 
     fn install_test_signing_key(cfg: &mut Config) {
-        cfg.token_signing_key = "test-runtime-signing-key".to_string();
+        cfg.token_signing_key = naust_auth::SecretString::new("test-runtime-signing-key");
         cfg.token_signing_keys = vec![crate::security::TokenSigningKey {
             kid: "default".to_string(),
             key: cfg.token_signing_key.clone(),

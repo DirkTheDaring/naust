@@ -372,7 +372,12 @@ pub(crate) fn inspect_caller(state: &AppState, headers: &HeaderMap) -> CallerIde
 
     if let (Some(expected_user), Some(expected_pass)) = (
         state.config.admin_api.username.as_deref(),
-        state.config.admin_api.password.as_deref(),
+        state
+            .config
+            .admin_api
+            .password
+            .as_ref()
+            .map(|s| s.expose_secret()),
     ) && let Some(Authorization(basic)) = headers.typed_get::<Authorization<Basic>>()
         && naust_auth::policy::configured_secrets_match(
             basic.username(),
@@ -438,7 +443,12 @@ pub(crate) fn authorize_admin_actor(
         // 1. Dedicated [admin_api] Basic credentials (if configured)
         if let (Some(expected_user), Some(expected_pass)) = (
             state.config.admin_api.username.as_deref(),
-            state.config.admin_api.password.as_deref(),
+            state
+                .config
+                .admin_api
+                .password
+                .as_ref()
+                .map(|s| s.expose_secret()),
         ) && naust_auth::policy::configured_secrets_match(
             basic.username(),
             basic.password(),

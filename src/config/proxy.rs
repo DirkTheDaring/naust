@@ -50,7 +50,7 @@ pub struct ProxyConfig {
 
     // Optional upstream credentials (used for Bearer token exchange, e.g. Docker Hub).
     pub upstream_username: Option<String>,
-    pub upstream_password: Option<String>,
+    pub upstream_password: Option<naust_auth::SecretString>,
 
     // Safety net: explicit allowlist of upstream hosts.
     pub allowed_upstream_hosts: Vec<String>,
@@ -118,7 +118,7 @@ pub struct ProxyUpstreamRoute {
 
     pub upstream_base_url: String,
     pub upstream_username: Option<String>,
-    pub upstream_password: Option<String>,
+    pub upstream_password: Option<naust_auth::SecretString>,
 
     // Safety settings (can be different per upstream).
     pub allowed_upstream_hosts: Vec<String>,
@@ -281,7 +281,8 @@ pub(super) fn resolve_proxy_upstreams(
             .clone()
             .or_else(|| r.password.clone())
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .map(naust_auth::SecretString::new);
 
         let cache_fs_root = r
             .cache

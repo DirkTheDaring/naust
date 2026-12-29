@@ -1249,11 +1249,8 @@ pub fn test_config(fs_root: PathBuf, ref_index_path: PathBuf) -> Config {
         catalog_requires_auth: false,
         public_url: None,
         token_service: "naust".to_string(),
-        token_signing_key: "test".to_string(),
-        token_signing_keys: vec![naust::security::TokenSigningKey {
-            kid: "default".to_string(),
-            key: "test".to_string(),
-        }],
+        token_signing_key: naust_auth::SecretString::new("test"),
+        token_signing_keys: vec![naust::security::TokenSigningKey::new("default", "test")],
         token_signing_key_ephemeral: false,
         allow_ephemeral_token_signing_key: false,
         token_ttl_secs: 600,

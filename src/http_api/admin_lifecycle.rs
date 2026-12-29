@@ -530,14 +530,14 @@ mod tests {
         std::fs::create_dir_all(&cfg.fs_root).unwrap();
         cfg.admin_api.enabled = true;
         cfg.admin_api.username = Some("admin".into());
-        cfg.admin_api.password = Some("adminpass".into());
+        cfg.admin_api.password = Some(naust_auth::SecretString::new("adminpass"));
         cfg.admin_api.project_management_enabled = true;
         cfg.admin_api.project_state_path = tmp.path().join("projects.managed.toml");
         cfg.admin_api.immutability_enabled = true;
         cfg.admin_api.retention_enabled = true;
         cfg.admin_api.storage_quotas_enabled = true;
         cfg.push_username = Some("admin".into());
-        cfg.push_password = Some("adminpass".into());
+        cfg.push_password = Some(naust_auth::SecretString::new("adminpass"));
         cfg.push_implies_delete = true;
         cfg.auth_strategy = crate::config::AuthStrategy::Basic;
 

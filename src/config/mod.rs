@@ -117,7 +117,7 @@ pub struct Config {
     pub tls_acme: Option<AcmeConfig>,
 
     pub push_username: Option<String>,
-    pub push_password: Option<String>,
+    pub push_password: Option<naust_auth::SecretString>,
     pub push_allow_repos: Option<Vec<crate::registry::RepositoryAccessPattern>>,
     pub push_actions: Vec<String>,
     pub push_implies_delete: bool,
@@ -266,7 +266,7 @@ pub struct Config {
 
     pub public_url: Option<String>,
     pub token_service: String,
-    pub token_signing_key: String,
+    pub token_signing_key: naust_auth::SecretString,
     pub token_signing_keys: Vec<crate::security::TokenSigningKey>,
     /// True when the key was generated because none was configured (ADR-014).
     pub token_signing_key_ephemeral: bool,
@@ -320,7 +320,7 @@ impl Default for AuditLogConfig {
 pub struct AdminApiConfig {
     pub enabled: bool,
     pub username: Option<String>,
-    pub password: Option<String>,
+    pub password: Option<naust_auth::SecretString>,
     pub auth_management_enabled: bool,
     pub auth_state_path: PathBuf,
     pub proxy_management_enabled: bool,
@@ -697,7 +697,8 @@ impl Config {
         let push_username = env_str_opt(&["REGISTRY__AUTH__PUSH__USERNAME", "REGISTRY_USERNAME"])
             .or_else(|| file_cfg.auth.push.username.clone());
         let push_password = env_str_opt(&["REGISTRY__AUTH__PUSH__PASSWORD", "REGISTRY_PASSWORD"])
-            .or_else(|| file_cfg.auth.push.password.clone());
+            .or_else(|| file_cfg.auth.push.password.clone())
+            .map(naust_auth::SecretString::new);
 
         let auth_strategy_raw = env_str_opt(&[
             "REGISTRY__AUTH__STRATEGY",
@@ -1172,7 +1173,8 @@ impl Config {
                 .or_else(|| file_cfg.admin_api.username.clone());
         let admin_api_password =
             env_str_opt(&["REGISTRY__ADMIN_API__PASSWORD", "ADMIN_API_PASSWORD"])
-                .or_else(|| file_cfg.admin_api.password.clone());
+                .or_else(|| file_cfg.admin_api.password.clone())
+                .map(naust_auth::SecretString::new);
         let admin_api_auth_management_enabled = env_bool_opt(&[
             "REGISTRY__ADMIN_API__AUTH_MANAGEMENT_ENABLED",
             "ADMIN_API_AUTH_MANAGEMENT_ENABLED",
@@ -1703,11 +1705,8 @@ impl Config {
             .token
             .signing_keys
             .iter()
-            .map(|k| crate::security::TokenSigningKey {
-                kid: k.kid.trim().to_string(),
-                key: k.key.trim().to_string(),
-            })
-            .filter(|k| !k.kid.is_empty() && !k.key.is_empty())
+            .map(|k| crate::security::TokenSigningKey::new(k.kid.trim(), k.key.trim()))
+            .filter(|k| !k.kid.is_empty() && !k.key.expose_secret().is_empty())
             .collect::<Vec<_>>();
 
         if raw_file_signing_keys_count > 0 && file_signing_keys.is_empty() {
@@ -1770,6 +1769,7 @@ impl Config {
                 }
             };
 
+            let token_signing_key = naust_auth::SecretString::new(token_signing_key);
             let token_signing_keys = vec![crate::security::TokenSigningKey {
                 kid: "default".to_string(),
                 key: token_signing_key.clone(),
@@ -1837,7 +1837,8 @@ impl Config {
         ])
         .or_else(|| file_cfg.proxy.upstream.password.clone())
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(naust_auth::SecretString::new);
 
         let allowed_upstream_hosts = env_str_opt(&[
             "REGISTRY__PROXY__SAFETY__ALLOWED_UPSTREAM_HOSTS",
@@ -2412,7 +2413,9 @@ impl Config {
             Err(ConfigError::MissingRequired {
                 field: "token.signing_key (set token.signing_key or token.signing_keys; token.allow_ephemeral_signing_key is for local development only)",
             })
-        } else if self.token_signing_keys.is_empty() || self.token_signing_key.is_empty() {
+        } else if self.token_signing_keys.is_empty()
+            || self.token_signing_key.expose_secret().is_empty()
+        {
             Err(ConfigError::MissingRequired {
                 field: "token.signing_key",
             })

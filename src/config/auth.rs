@@ -201,7 +201,7 @@ pub(super) fn resolve_users_config(file_cfg: &FileConfig) -> Result<UsersConfig,
         }
         accounts.push(UserAccountConfig {
             name,
-            secret_hash: a.secret_hash.trim().to_string(),
+            secret_hash: naust_auth::SecretString::new(a.secret_hash.trim()),
             enabled: a.enabled.unwrap_or(true),
             groups: a
                 .groups
@@ -222,7 +222,7 @@ pub(super) fn resolve_users_config(file_cfg: &FileConfig) -> Result<UsersConfig,
 
     if users.enabled {
         for a in &users.accounts {
-            if a.secret_hash.is_empty() {
+            if a.secret_hash.expose_secret().is_empty() {
                 return Err(ConfigError::InvalidValue {
                     field: "auth.users.accounts",
                     message: format!("entry '{}' has empty secret_hash", a.name),
@@ -253,7 +253,7 @@ pub(super) fn resolve_robots_config(file_cfg: &FileConfig) -> Result<RobotsConfi
             .iter()
             .map(|a| RobotAccountConfig {
                 name: a.name.trim().to_string(),
-                secret_hash: a.secret_hash.trim().to_string(),
+                secret_hash: naust_auth::SecretString::new(a.secret_hash.trim()),
                 grants: a
                     .grants
                     .iter()
@@ -290,7 +290,7 @@ pub(super) fn resolve_robots_config(file_cfg: &FileConfig) -> Result<RobotsConfi
                     message: format!("contains duplicate robot account name='{}'", a.name),
                 });
             }
-            if a.secret_hash.is_empty() {
+            if a.secret_hash.expose_secret().is_empty() {
                 return Err(ConfigError::InvalidValue {
                     field: "auth.robots.accounts",
                     message: format!("entry '{}' has empty secret_hash", a.name),

@@ -224,7 +224,7 @@ pub struct CreateUpstreamInput {
     #[serde(default)]
     pub username: Option<String>,
     #[serde(default)]
-    pub password: Option<String>,
+    pub password: Option<naust_auth::SecretString>,
     #[serde(default = "default_max_cache_bytes")]
     pub max_cache_bytes: u64,
     #[serde(default)]
@@ -258,7 +258,7 @@ pub struct UpdateUpstreamInput {
     #[serde(default)]
     pub username: Option<String>,
     #[serde(default)]
-    pub password: Option<String>,
+    pub password: Option<naust_auth::SecretString>,
     #[serde(default)]
     pub clear_credentials: Option<bool>,
     #[serde(default)]
@@ -273,7 +273,7 @@ pub struct TestUpstreamInput {
     #[serde(default)]
     pub username: Option<String>,
     #[serde(default)]
-    pub password: Option<String>,
+    pub password: Option<naust_auth::SecretString>,
     #[serde(default)]
     pub upstream_id: Option<String>,
     #[serde(default = "default_true")]
@@ -330,7 +330,7 @@ pub struct PurgeResultDto {
 
 // --- Persisted TOML schema ---
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct StoredUpstream {
     id: String,
     #[serde(default = "default_true")]
@@ -345,7 +345,7 @@ struct StoredUpstream {
     #[serde(default)]
     username: Option<String>,
     #[serde(default)]
-    password: Option<String>,
+    password: Option<crate::managed_state::PersistedSecret>,
     max_cache_bytes: u64,
     #[serde(default)]
     cache_fs_root: Option<String>,
@@ -357,20 +357,6 @@ struct StoredUpstream {
     safety: ProxySafetyDto,
     #[serde(default)]
     updated_at: String,
-}
-
-impl std::fmt::Debug for StoredUpstream {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StoredUpstream")
-            .field("id", &self.id)
-            .field("enabled", &self.enabled)
-            .field("base_url", &self.base_url)
-            .field("hosts", &self.hosts)
-            .field("path_prefix", &self.path_prefix)
-            .field("username", &self.username)
-            .field("has_password", &self.password.is_some())
-            .finish()
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -663,7 +649,10 @@ fn seed_document_from_config(cfg: &Config) -> ManagedProxyDocument {
             trust_x_forwarded_host: u.trust_x_forwarded_host,
             path_prefix: None,
             username: u.upstream_username.clone(),
-            password: u.upstream_password.clone(),
+            password: u
+                .upstream_password
+                .as_ref()
+                .map(crate::managed_state::PersistedSecret::from_secret),
             max_cache_bytes: u.max_cache_bytes,
             cache_fs_root,
             cache_index_path,
@@ -806,7 +795,10 @@ fn build_live_state(
             mode: ProxyMode::Any,
             upstream_base_url: Some(u.base_url.clone()),
             upstream_username: u.username.clone(),
-            upstream_password: u.password.clone(),
+            upstream_password: u
+                .password
+                .as_ref()
+                .map(crate::managed_state::PersistedSecret::to_secret_string),
             allowed_upstream_hosts: u.safety.allowed_upstream_hosts.clone(),
             token_realm_hosts: u.safety.token_realm_hosts.clone(),
             allowed_repo_prefixes,
@@ -1081,7 +1073,7 @@ impl ManagedProxyService {
             trust_x_forwarded_host: u.trust_x_forwarded_host,
             path_prefix: u.path_prefix.clone(),
             username: u.username.clone(),
-            has_password: u.password.as_deref().is_some_and(|p| !p.is_empty()),
+            has_password: u.password.as_ref().is_some_and(|p| !p.as_str().is_empty()),
             max_cache_bytes: u.max_cache_bytes,
             cache_stats: stats,
             safety: u.safety.clone(),
@@ -1130,7 +1122,10 @@ impl ManagedProxyService {
             trust_x_forwarded_host: input.trust_x_forwarded_host,
             path_prefix,
             username: input.username.filter(|s| !s.trim().is_empty()),
-            password: input.password.filter(|s| !s.is_empty()),
+            password: input
+                .password
+                .filter(|s| !s.expose_secret().is_empty())
+                .map(|s| crate::managed_state::PersistedSecret::from_secret(&s)),
             max_cache_bytes: input.max_cache_bytes,
             cache_fs_root: None,
             cache_index_path: None,
@@ -1211,7 +1206,11 @@ impl ManagedProxyService {
                 candidate.upstreams[idx].username = if u.trim().is_empty() { None } else { Some(u) };
             }
             if let Some(p) = input.password {
-                candidate.upstreams[idx].password = if p.is_empty() { None } else { Some(p) };
+                candidate.upstreams[idx].password = if p.expose_secret().is_empty() {
+                    None
+                } else {
+                    Some(crate::managed_state::PersistedSecret::from_secret(&p))
+                };
             }
         }
         if let Some(max_bytes) = input.max_cache_bytes {
@@ -1325,7 +1324,12 @@ impl ManagedProxyService {
                     ));
                 }
                 let u = input.username.or_else(|| stored.username.clone());
-                let p = input.password.or_else(|| stored.password.clone());
+                let p = input.password.or_else(|| {
+                    stored
+                        .password
+                        .as_ref()
+                        .map(crate::managed_state::PersistedSecret::to_secret_string)
+                });
                 let rp = input
                     .redirect_policy
                     .clone()
@@ -1347,7 +1351,7 @@ impl ManagedProxyService {
         let mut res = Proxy::test_upstream_connection(
             &input.base_url,
             username.as_deref(),
-            password.as_deref(),
+            password.as_ref().map(|s| s.expose_secret()),
             input.block_private_networks,
             &token_realm_hosts,
         )

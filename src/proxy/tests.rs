@@ -83,7 +83,7 @@ use std::net::IpAddr;
             mode: ProxyMode::Allowlist,
             upstream_base_url: Some("https://registry.example.test".to_string()),
             upstream_username: Some("user".to_string()),
-            upstream_password: Some("secret".to_string()),
+            upstream_password: Some(naust_auth::SecretString::new("secret")),
             allowed_upstream_hosts: vec![
                 "registry.example.test".to_string(),
                 "cdn.example.test".to_string(),
@@ -722,4 +722,45 @@ use std::net::IpAddr;
         assert_eq!(head_count.load(Ordering::SeqCst), 2);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn proxy_cached_token_and_config_debug_redact_secrets() {
+        let cached = CachedToken {
+            token: naust_auth::SecretString::new("eyJ-upstream-bearer-secret-token"),
+            expires_at_unix: 9_999_999_999,
+        };
+        let dbg_cached = format!("{cached:?}");
+        assert!(dbg_cached.contains("REDACTED"));
+        assert!(!dbg_cached.contains("eyJ-upstream-bearer-secret-token"));
+
+        let temp_dir = TempDir::new().unwrap();
+        let cfg = ProxyConfig {
+            enabled: true,
+            mode: ProxyMode::Allowlist,
+            upstream_base_url: Some("https://registry.example.test".to_string()),
+            upstream_username: Some("puller".to_string()),
+            upstream_password: Some(naust_auth::SecretString::new("upstream-pass-xyz")),
+            allowed_upstream_hosts: vec![],
+            token_realm_hosts: vec![],
+            allowed_repo_prefixes: vec![],
+            block_private_networks: true,
+            redirect_policy: RedirectPolicy::AnyPublic,
+            max_concurrent_upstream: 4,
+            index_path: temp_dir.path().join("proxy.db"),
+            cache_fs_root: None,
+            cache_s3_prefix: None,
+            gc_interval_secs: 0,
+            scrub_enabled: false,
+            scrub_interval_secs: 0,
+            scrub_max_files_per_run: 0,
+            max_cache_bytes: None,
+            repo_rules: vec![],
+            upstreams: vec![],
+            routing_proxy_hosts: vec![],
+            routing_trust_x_forwarded_host: false,
+        };
+        let dbg_cfg = format!("{cfg:?}");
+        assert!(dbg_cfg.contains("REDACTED"));
+        assert!(!dbg_cfg.contains("upstream-pass-xyz"));
     }

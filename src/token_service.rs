@@ -266,10 +266,7 @@ impl TokenService {
             .token_signing_keys
             .first()
             .cloned()
-            .unwrap_or_else(|| security::TokenSigningKey {
-                kid: "default".to_string(),
-                key: String::new(),
-            });
+            .unwrap_or_else(|| security::TokenSigningKey::new("default", ""));
         let token = match security::issue_bearer_token_with_key(
             &signing_key,
             &auth.token_service,
@@ -376,10 +373,10 @@ mod tests {
         let mut cfg = crate::config::Config::from_env().unwrap();
         cfg.anonymous_pull = false;
         cfg.token_service = "registry.local".to_string();
-        cfg.token_signing_keys = vec![security::TokenSigningKey {
-            kid: "k1".to_string(),
-            key: "super-secret-signing-key-for-test".to_string(),
-        }];
+        cfg.token_signing_keys = vec![security::TokenSigningKey::new(
+            "k1",
+            "super-secret-signing-key-for-test",
+        )];
         cfg.oidc = OidcConfig {
             enabled: true,
             issuers: vec![OidcIssuerConfig {

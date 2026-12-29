@@ -109,7 +109,7 @@ pub struct AccessInspectDto {
 #[derive(Clone, Debug, Deserialize)]
 pub struct CreateUserInput {
     pub name: String,
-    pub password: String,
+    pub password: naust_auth::SecretString,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -123,7 +123,7 @@ pub struct CreateUserInput {
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct UpdateUserInput {
     #[serde(default)]
-    pub password: Option<String>,
+    pub password: Option<naust_auth::SecretString>,
     #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
@@ -195,7 +195,7 @@ struct StoredGrant {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct StoredUser {
     name: String,
-    secret_hash: String,
+    secret_hash: crate::managed_state::PersistedSecret,
     #[serde(default = "default_true")]
     enabled: bool,
     #[serde(default)]
@@ -220,7 +220,7 @@ struct StoredGroup {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct StoredRobot {
     name: String,
-    secret_hash: String,
+    secret_hash: crate::managed_state::PersistedSecret,
     #[serde(default)]
     grants: Vec<StoredGrant>,
     #[serde(default)]
@@ -288,14 +288,14 @@ pub fn validate_identifier(kind: &str, name: &str) -> Result<String, AuthAdminEr
     Ok(trimmed.to_string())
 }
 
-fn validate_password(password: &str) -> Result<String, AuthAdminError> {
-    let cleaned = password.trim_end_matches(['\n', '\r']);
+fn validate_password(password: &naust_auth::SecretString) -> Result<naust_auth::SecretString, AuthAdminError> {
+    let cleaned = password.expose_secret().trim_end_matches(['\n', '\r']);
     if cleaned.is_empty() || cleaned.len() > MAX_PASSWORD_BYTES {
         return Err(AuthAdminError::BadRequest(format!(
             "password must be 1..={MAX_PASSWORD_BYTES} bytes"
         )));
     }
-    Ok(cleaned.to_string())
+    Ok(naust_auth::SecretString::new(cleaned))
 }
 
 fn normalize_visibility_prefix(raw: &str) -> Result<String, AuthAdminError> {
@@ -410,7 +410,7 @@ fn seed_document_from_auth(auth: &AuthConfig) -> ManagedAuthDocument {
             .iter()
             .map(|u| StoredUser {
                 name: u.name.clone(),
-                secret_hash: u.secret_hash.clone(),
+                secret_hash: crate::managed_state::PersistedSecret::from_secret(&u.secret_hash),
                 enabled: u.enabled,
                 groups: u.groups.clone(),
                 grants: u.grants.iter().map(grant_to_stored).collect(),
@@ -424,7 +424,7 @@ fn seed_document_from_auth(auth: &AuthConfig) -> ManagedAuthDocument {
             .iter()
             .map(|r| StoredRobot {
                 name: r.name.clone(),
-                secret_hash: r.secret_hash.clone(),
+                secret_hash: crate::managed_state::PersistedSecret::from_secret(&r.secret_hash),
                 grants: r.grants.iter().map(grant_to_stored).collect(),
                 max_ttl_secs: r.max_ttl_secs,
                 updated_at: ts.clone(),
@@ -459,7 +459,7 @@ fn apply_document_to_auth(doc: &ManagedAuthDocument, base: &AuthConfig) -> Resul
         if !seen_users.insert(u.name.as_str()) {
             return Err(format!("duplicate user '{}' in managed auth state", u.name));
         }
-        if u.secret_hash.trim().is_empty() {
+        if u.secret_hash.as_str().trim().is_empty() {
             return Err(format!("user '{}' has empty secret_hash in managed auth state", u.name));
         }
         for grp in &u.groups {
@@ -472,7 +472,7 @@ fn apply_document_to_auth(doc: &ManagedAuthDocument, base: &AuthConfig) -> Resul
         }
         users.push(UserAccountConfig {
             name: u.name.clone(),
-            secret_hash: u.secret_hash.clone(),
+            secret_hash: u.secret_hash.to_secret_string(),
             enabled: u.enabled,
             groups: u.groups.clone(),
             grants: stored_grants_to_rbac(&u.grants)?,
@@ -486,12 +486,12 @@ fn apply_document_to_auth(doc: &ManagedAuthDocument, base: &AuthConfig) -> Resul
         if !seen_robots.insert(r.name.as_str()) {
             return Err(format!("duplicate robot '{}' in managed auth state", r.name));
         }
-        if r.secret_hash.trim().is_empty() {
+        if r.secret_hash.as_str().trim().is_empty() {
             return Err(format!("robot '{}' has empty secret_hash in managed auth state", r.name));
         }
         robots.push(RobotAccountConfig {
             name: r.name.clone(),
-            secret_hash: r.secret_hash.clone(),
+            secret_hash: r.secret_hash.to_secret_string(),
             grants: stored_grants_to_rbac(&r.grants)?,
             max_ttl_secs: r.max_ttl_secs,
         });
@@ -556,10 +556,13 @@ fn generate_robot_secret() -> String {
     )
 }
 
-async fn hash_password_blocking(secret: String) -> Result<String, AuthAdminError> {
-    tokio::task::spawn_blocking(move || hash_robot_secret(&secret))
+async fn hash_password_blocking(
+    secret: naust_auth::SecretString,
+) -> Result<crate::managed_state::PersistedSecret, AuthAdminError> {
+    tokio::task::spawn_blocking(move || hash_robot_secret(secret.expose_secret()))
         .await
         .map_err(|e| AuthAdminError::Internal(format!("password hashing task failed: {e}")))?
+        .map(crate::managed_state::PersistedSecret::new)
         .map_err(|e| AuthAdminError::Internal(format!("password hashing failed: {e}")))
 }
 
@@ -791,7 +794,7 @@ impl ManagedAuthService {
         if_match: Option<&str>,
     ) -> Result<(u64, UserDto), AuthAdminError> {
         let new_hash = match input.password {
-            Some(p) => Some(hash_password_blocking(validate_password(&p)?).await?),
+            Some(ref p) => Some(hash_password_blocking(validate_password(p)?).await?),
             None => None,
         };
         let new_grants = match input.grants {
@@ -1132,7 +1135,9 @@ impl ManagedAuthService {
         let name = validate_identifier("robot name", &input.name)?;
         let (_, stored_grants) = parse_and_validate_grants(&input.grants)?;
         let plaintext_secret = generate_robot_secret();
-        let secret_hash = hash_password_blocking(plaintext_secret.clone()).await?;
+        let secret_hash =
+            hash_password_blocking(naust_auth::SecretString::new(plaintext_secret.as_str()))
+                .await?;
 
         let mut doc = self.lock_state()?;
         check_if_match(if_match, doc.revision)?;
@@ -1189,7 +1194,7 @@ impl ManagedAuthService {
         };
         let rotated_secret = if input.rotate_secret.unwrap_or(false) {
             let s = generate_robot_secret();
-            let h = hash_password_blocking(s.clone()).await?;
+            let h = hash_password_blocking(naust_auth::SecretString::new(s.as_str())).await?;
             Some((s, h))
         } else {
             None

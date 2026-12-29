@@ -129,7 +129,16 @@ pub struct TokenClaims {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TokenSigningKey {
     pub kid: String,
-    pub key: String,
+    pub key: crate::SecretString,
+}
+
+impl TokenSigningKey {
+    pub fn new(kid: impl Into<String>, key: impl Into<String>) -> Self {
+        Self {
+            kid: kid.into(),
+            key: crate::SecretString::new(key),
+        }
+    }
 }
 
 pub fn decode_token_parts(token: &str) -> Result<(&str, Vec<u8>, Vec<u8>), TokenError> {
@@ -191,10 +200,7 @@ impl RepoAction {
 }
 
 pub fn verify_bearer_token(signing_key: &str, token: &str) -> Result<TokenClaims, TokenError> {
-    let key = TokenSigningKey {
-        kid: "default".to_string(),
-        key: signing_key.to_string(),
-    };
+    let key = TokenSigningKey::new("default", signing_key);
     verify_bearer_token_with_keys(&[key], token)
 }
 
@@ -210,7 +216,7 @@ pub fn verify_bearer_token_with_keys(
 
     let mut verified = false;
     for k in signing_keys {
-        let mut mac = Hmac::<Sha256>::new_from_slice(k.key.as_bytes())
+        let mut mac = Hmac::<Sha256>::new_from_slice(k.key.expose_secret().as_bytes())
             .map_err(|_| TokenError::InvalidSigningKey)?;
         mac.update(signed_input.as_bytes());
         if mac.verify_slice(&sig).is_ok() {
@@ -243,10 +249,7 @@ pub fn verify_bearer_token_bound(
     expected_aud: &str,
     max_ttl_secs: u64,
 ) -> Result<TokenClaims, TokenError> {
-    let key = TokenSigningKey {
-        kid: "default".to_string(),
-        key: signing_key.to_string(),
-    };
+    let key = TokenSigningKey::new("default", signing_key);
     verify_bearer_token_bound_with_keys(&[key], token, expected_aud, max_ttl_secs)
 }
 
@@ -350,7 +353,7 @@ pub fn issue_bearer_token_with_key(
     let payload_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&payload_bytes);
     let signing_input = format!("{header_b64}.{payload_b64}");
 
-    let mut mac = Hmac::<Sha256>::new_from_slice(signing_key.key.as_bytes())
+    let mut mac = Hmac::<Sha256>::new_from_slice(signing_key.key.expose_secret().as_bytes())
         .map_err(|_| TokenError::InvalidSigningKey)?;
     mac.update(signing_input.as_bytes());
     let sig = mac.finalize().into_bytes();
@@ -448,14 +451,8 @@ mod tests {
 
     #[test]
     fn bearer_round_trip_with_key_includes_kid_and_verifies_with_keyring() {
-        let signing_key_primary = TokenSigningKey {
-            kid: "k2026_01".to_string(),
-            key: "key-primary".to_string(),
-        };
-        let signing_key_secondary = TokenSigningKey {
-            kid: "k2025_12".to_string(),
-            key: "key-secondary".to_string(),
-        };
+        let signing_key_primary = TokenSigningKey::new("k2026_01", "key-primary");
+        let signing_key_secondary = TokenSigningKey::new("k2025_12", "key-secondary");
         let aud = "registry";
         let now = now_secs();
         let scopes: Vec<TokenScope> = Vec::new();
@@ -483,14 +480,8 @@ mod tests {
 
     #[test]
     fn bearer_overlap_verification_accepts_token_signed_with_secondary_key() {
-        let signing_key_primary = TokenSigningKey {
-            kid: "k_new".to_string(),
-            key: "new-key".to_string(),
-        };
-        let signing_key_old = TokenSigningKey {
-            kid: "k_old".to_string(),
-            key: "old-key".to_string(),
-        };
+        let signing_key_primary = TokenSigningKey::new("k_new", "new-key");
+        let signing_key_old = TokenSigningKey::new("k_old", "old-key");
         let aud = "registry";
         let now = now_secs();
         let scopes: Vec<TokenScope> = Vec::new();
@@ -525,10 +516,7 @@ mod tests {
         let token = issue_bearer_token("legacy-key", aud, None, &scopes, now, now + 60)
             .expect("issue legacy token");
 
-        let keyring = vec![TokenSigningKey {
-            kid: "default".to_string(),
-            key: "legacy-key".to_string(),
-        }];
+        let keyring = vec![TokenSigningKey::new("default", "legacy-key")];
 
         let claims = verify_bearer_token_bound_with_keys(&keyring, &token, aud, 60)
             .expect("verify legacy token");
@@ -637,10 +625,7 @@ mod tests {
 
     #[test]
     fn test_prod_verifier_1_correct_audience_accepted() {
-        let key = TokenSigningKey {
-            kid: "k1".to_string(),
-            key: "secret".to_string(),
-        };
+        let key = TokenSigningKey::new("k1", "secret");
         let now = now_secs();
         let token =
             issue_bearer_token_with_key(&key, "registry.example.com", None, &[], now, now + 3600)
@@ -653,10 +638,7 @@ mod tests {
 
     #[test]
     fn test_prod_verifier_2_incorrect_audience_rejected() {
-        let key = TokenSigningKey {
-            kid: "k1".to_string(),
-            key: "secret".to_string(),
-        };
+        let key = TokenSigningKey::new("k1", "secret");
         let now = now_secs();
         let token =
             issue_bearer_token_with_key(&key, "auth.example.com", None, &[], now, now + 3600)
@@ -668,10 +650,7 @@ mod tests {
 
     #[test]
     fn test_prod_verifier_3_missing_audience_rejected_when_expected_aud_configured() {
-        let key = TokenSigningKey {
-            kid: "k1".to_string(),
-            key: "secret".to_string(),
-        };
+        let key = TokenSigningKey::new("k1", "secret");
         let now = now_secs();
         // Token minted without audience ("")
         let token = issue_bearer_token_with_key(&key, "", None, &[], now, now + 3600).unwrap();
@@ -682,10 +661,7 @@ mod tests {
 
     #[test]
     fn test_prod_verifier_4_expired_tokens_rejected() {
-        let key = TokenSigningKey {
-            kid: "k1".to_string(),
-            key: "secret".to_string(),
-        };
+        let key = TokenSigningKey::new("k1", "secret");
         let now = now_secs();
         let token = issue_bearer_token_with_key(
             &key,
@@ -703,14 +679,8 @@ mod tests {
 
     #[test]
     fn test_prod_verifier_5_unknown_key_rejected() {
-        let key_a = TokenSigningKey {
-            kid: "ka".to_string(),
-            key: "secret_a".to_string(),
-        };
-        let key_b = TokenSigningKey {
-            kid: "kb".to_string(),
-            key: "secret_b".to_string(),
-        };
+        let key_a = TokenSigningKey::new("ka", "secret_a");
+        let key_b = TokenSigningKey::new("kb", "secret_b");
         let now = now_secs();
         let token =
             issue_bearer_token_with_key(&key_a, "registry", None, &[], now, now + 3600).unwrap();
@@ -721,14 +691,8 @@ mod tests {
 
     #[test]
     fn test_prod_verifier_6_key_rotation_supported() {
-        let key_old = TokenSigningKey {
-            kid: "k_old".to_string(),
-            key: "old_secret".to_string(),
-        };
-        let key_new = TokenSigningKey {
-            kid: "k_new".to_string(),
-            key: "new_secret".to_string(),
-        };
+        let key_old = TokenSigningKey::new("k_old", "old_secret");
+        let key_new = TokenSigningKey::new("k_new", "new_secret");
         let now = now_secs();
         let token =
             issue_bearer_token_with_key(&key_old, "registry", None, &[], now, now + 3600).unwrap();
@@ -740,10 +704,7 @@ mod tests {
 
     #[test]
     fn test_prod_verifier_7_issuer_and_verifier_agree_on_audience() {
-        let key = TokenSigningKey {
-            kid: "k1".to_string(),
-            key: "secret".to_string(),
-        };
+        let key = TokenSigningKey::new("k1", "secret");
         let aud = "production-registry-service";
         let now = now_secs();
         let token =
@@ -751,6 +712,61 @@ mod tests {
         let claims = verify_bearer_token_bound_with_keys(&[key], &token, aud, 3600).unwrap();
         assert_eq!(claims.aud.as_deref(), Some(aud));
         assert_eq!(claims.sub.as_deref(), Some("user1"));
+    }
+
+    #[test]
+    fn token_signing_key_and_auth_config_debug_redacts_secrets() {
+        let signing_key = TokenSigningKey::new("k-prod", "super-secret-hmac-key");
+        let dbg_key = format!("{signing_key:?}");
+        assert!(dbg_key.contains("REDACTED"), "expected REDACTED in {dbg_key}");
+        assert!(!dbg_key.contains("super-secret-hmac-key"));
+
+        let cfg = crate::policy::AuthConfig {
+            auth_strategy: crate::policy::AuthStrategy::Token,
+            anonymous_pull: false,
+            catalog_requires_auth: true,
+            star_grants_catalog: true,
+            push_username: Some("admin".to_string()),
+            push_password: Some(crate::SecretString::new("top-secret-push-pass")),
+            push_actions: vec!["pull".into(), "push".into()],
+            push_implies_delete: false,
+            push_allow_repos: None,
+            robots: crate::policy::RobotsConfig {
+                enabled: true,
+                accounts: vec![crate::policy::RobotAccountConfig {
+                    name: "ci".to_string(),
+                    secret_hash: crate::SecretString::new("$argon2id$v=19$robot-hash-leak"),
+                    grants: Vec::new(),
+                    max_ttl_secs: None,
+                }],
+            },
+            users: crate::policy::UsersConfig {
+                enabled: true,
+                accounts: vec![crate::policy::UserAccountConfig {
+                    name: "alice".to_string(),
+                    secret_hash: crate::SecretString::new("$argon2id$v=19$user-hash-leak"),
+                    enabled: true,
+                    groups: Vec::new(),
+                    grants: Vec::new(),
+                    max_ttl_secs: None,
+                }],
+                groups: Vec::new(),
+            },
+            oidc: crate::oidc::OidcConfig::default(),
+            token_service: "naust".to_string(),
+            token_signing_keys: vec![signing_key],
+            token_ttl_secs: 600,
+            private_name_prefixes: Vec::new(),
+            public_name_prefixes: Vec::new(),
+            admin_groups: Vec::new(),
+            revoked_before: std::collections::HashMap::new(),
+        };
+        let dbg_cfg = format!("{cfg:?}");
+        assert!(dbg_cfg.contains("REDACTED"));
+        assert!(!dbg_cfg.contains("top-secret-push-pass"));
+        assert!(!dbg_cfg.contains("robot-hash-leak"));
+        assert!(!dbg_cfg.contains("user-hash-leak"));
+        assert!(!dbg_cfg.contains("super-secret-hmac-key"));
     }
 
     #[test]

@@ -2,10 +2,57 @@
 //! optimistic concurrency (`If-Match` / `ETag`), and generic transactional [`ManagedStore`]
 //! for managed server state (`auth.managed.toml`, `proxy.managed.toml`, `projects.managed.toml`).
 
-use serde::Serialize;
+use naust_auth::SecretString;
+use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
+
+/// Crate-private wrapper for secret material that must be persisted to `0600`
+/// TOML state files (`auth.managed.toml`, `proxy.managed.toml`).
+///
+/// Wraps [`SecretString`] directly so persisted secrets inherit zeroize-on-drop
+/// and redacted `Debug`/`Display` (`"REDACTED"`), while permitting `Serialize`
+/// exclusively at this crate-private persistence boundary.
+#[derive(Clone, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct PersistedSecret(SecretString);
+
+impl Serialize for PersistedSecret {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.expose_secret())
+    }
+}
+
+impl PersistedSecret {
+    pub(crate) fn new(value: impl Into<String>) -> Self {
+        Self(SecretString::new(value))
+    }
+
+    pub(crate) fn from_secret(secret: &SecretString) -> Self {
+        Self(secret.clone())
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        self.0.expose_secret()
+    }
+
+    pub(crate) fn to_secret_string(&self) -> SecretString {
+        self.0.clone()
+    }
+}
+
+impl std::fmt::Debug for PersistedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("REDACTED")
+    }
+}
+
+impl std::fmt::Display for PersistedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("REDACTED")
+    }
+}
 
 /// Contract implemented by a versioned TOML state document managed by [`ManagedStore`].
 pub trait ManagedDocument: Clone + Serialize + DeserializeOwned {
@@ -201,4 +248,33 @@ pub fn write_atomic_toml<T: Serialize>(
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persisted_secret_redacts_debug_and_display_and_roundtrips_toml() {
+        #[derive(Debug, Serialize, Deserialize)]
+        struct Wrapper {
+            secret: PersistedSecret,
+        }
+
+        let w = Wrapper {
+            secret: PersistedSecret::new("s3cr3t-persisted-value"),
+        };
+        let dbg = format!("{w:?}");
+        assert!(dbg.contains("REDACTED"), "expected REDACTED in {dbg}");
+        assert!(!dbg.contains("s3cr3t-persisted-value"));
+        assert_eq!(format!("{}", w.secret), "REDACTED");
+
+        let toml_str = toml::to_string(&w).expect("serialize");
+        let parsed: Wrapper = toml::from_str(&toml_str).expect("deserialize");
+        assert_eq!(parsed.secret.as_str(), "s3cr3t-persisted-value");
+        assert_eq!(
+            parsed.secret.to_secret_string().expose_secret(),
+            "s3cr3t-persisted-value"
+        );
+    }
 }
