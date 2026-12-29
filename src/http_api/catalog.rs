@@ -1255,7 +1255,7 @@ mod tests {
             .put_manifest(
                 "acme/team/app",
                 &untagged_manifest_digest,
-                bytes::Bytes::from(untagged_manifest_bytes),
+                bytes::Bytes::from(untagged_manifest_bytes.clone()),
             )
             .await
             .unwrap();
@@ -1312,6 +1312,7 @@ mod tests {
 
         // Invalid filter -> 400 Bad Request
         let bad = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/_meta/artifacts/acme/team/app?filter=bogus")
@@ -1321,5 +1322,71 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        // Non-existent repo -> 404 NAME_UNKNOWN
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_meta/artifacts/acme/does-not-exist")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        // Multi-arch OCI Image Index referencing `untagged_manifest_digest` as a child:
+        // child must NOT be listed as a top-level untagged artifact!
+        let index_json = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [{
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": untagged_manifest_digest.as_str(),
+                "size": untagged_manifest_bytes.len(),
+                "platform": { "os": "linux", "architecture": "arm64" }
+            }]
+        });
+        let index_bytes = serde_json::to_vec(&index_json).unwrap();
+        let mut hi = sha2::Sha256::new();
+        hi.update(&index_bytes);
+        let index_digest =
+            crate::registry::Digest::parse(&format!("sha256:{}", hex::encode(hi.finalize())))
+                .unwrap();
+        storage
+            .put_manifest(
+                "acme/team/app",
+                &index_digest,
+                bytes::Bytes::from(index_bytes),
+            )
+            .await
+            .unwrap();
+        storage
+            .set_tag("acme/team/app", "multiarch", &index_digest)
+            .await
+            .unwrap();
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/_meta/artifacts/acme/team/app?filter=untagged")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            body["untagged_count"], 0,
+            "child manifest referenced by OCI index must not appear as untagged"
+        );
+        assert_eq!(body["tagged_count"], 2);
     }
 }

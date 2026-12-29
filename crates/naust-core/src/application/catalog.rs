@@ -445,6 +445,11 @@ impl CatalogQueryService {
                     }
                     m_cursor = next;
                 }
+                Err(crate::storage::StorageError::NotFound) if m_cursor.is_none() => {
+                    return Err(CatalogQueryError::Storage(
+                        crate::storage::StorageError::NotFound,
+                    ));
+                }
                 Err(crate::storage::StorageError::NotFound) => break,
                 Err(e) => return Err(CatalogQueryError::Storage(e)),
             }
@@ -479,13 +484,67 @@ impl CatalogQueryService {
         all_digests.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
         all_digests.dedup();
 
+        // Distinguish an empty/nonexistent repository from a real repo (consistent with /_meta/tags).
+        if all_digests.is_empty() && digest_tags.is_empty() {
+            let catalog_reader: &dyn RepositoryCatalogReader = proxy_target
+                .map(|t| t.cache_storage.as_catalog_reader())
+                .unwrap_or(self.catalog_reader.as_ref());
+            catalog_reader
+                .repo_timestamps(repo)
+                .await
+                .map_err(CatalogQueryError::Storage)?;
+        }
+
+        // 3. Identify child manifests referenced by any OCI Image Index / Docker Manifest List
+        //    in this repo so platform sub-manifests are never falsely shown as deletable
+        //    "untagged" top-level artifacts (matching Harbor 2.x behavior).
+        let index_children_sets: Vec<Vec<String>> =
+            futures_util::stream::iter(all_digests.iter().cloned())
+                .map(|d| async move {
+                    let Ok(meta) = manifest_reader.head_manifest(repo, &d).await else {
+                        return Vec::new();
+                    };
+                    let mt = meta.media_type.to_ascii_lowercase();
+                    if !(mt.contains("index") || mt.contains("manifest.list") || mt.is_empty()) {
+                        return Vec::new();
+                    }
+                    let Ok((_, bytes)) = manifest_reader.get_manifest(repo, &d).await else {
+                        return Vec::new();
+                    };
+                    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                        return Vec::new();
+                    };
+                    v.get("manifests")
+                        .and_then(|m| m.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| {
+                                    item.get("digest")
+                                        .and_then(|x| x.as_str())
+                                        .map(|s| s.to_string())
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                })
+                .buffer_unordered(16)
+                .collect()
+                .await;
+        let referenced_children: std::collections::HashSet<String> =
+            index_children_sets.into_iter().flatten().collect();
+
         let mut tagged_count = 0usize;
         let mut untagged_count = 0usize;
         let mut filtered: Vec<(crate::registry::digest::Digest, Vec<String>)> =
             Vec::with_capacity(all_digests.len());
         for d in all_digests {
-            let tags = digest_tags.remove(&d.as_str()).unwrap_or_default();
+            let d_str = d.as_str();
+            let tags = digest_tags.remove(&d_str).unwrap_or_default();
             let is_untagged = tags.is_empty();
+            // Exclude untagged child manifests referenced by a parent index/manifest list.
+            if is_untagged && referenced_children.contains(&d_str) {
+                continue;
+            }
             if is_untagged {
                 untagged_count += 1;
             } else {

@@ -599,11 +599,22 @@ impl AuditLogWriter {
                     .map(|m| m.len() > limit)
                     .unwrap_or(false)
             {
-                let mut guard = db
-                    .write()
-                    .map_err(|_| "audit log db lock poisoned".to_string())?;
-                enforce_max_bytes_and_compact_mut(&mut guard, &path, limit)?;
-                return Ok(true);
+                match db.write() {
+                    Ok(mut guard) => {
+                        if let Err(e) = enforce_max_bytes_and_compact_mut(&mut guard, &path, limit)
+                        {
+                            tracing::warn!(
+                                error = %e,
+                                "audit log max_bytes compaction failed after batch commit"
+                            );
+                        } else {
+                            return Ok(true);
+                        }
+                    }
+                    Err(_) => {
+                        tracing::warn!("audit log db lock poisoned during max_bytes compaction");
+                    }
+                }
             }
             Ok(false)
         })
