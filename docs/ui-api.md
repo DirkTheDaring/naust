@@ -449,7 +449,7 @@ Common status codes:
 
 ## 8. Persistent Activity / Audit Log (`/_admin/audit`)
 
-Enabled via `[audit_log] enabled = true` (check `"audit_log_enabled"` in `GET /_meta/whoami`). When disabled, `/_admin/audit` returns `404 Not Found` (`UNSUPPORTED`) with zero background disk I/O.
+Enabled via `[audit_log] enabled = true` (check `"audit_log_enabled"` in `GET /_meta/whoami`). When disabled, `/_admin/audit` returns `404 Not Found` (`UNSUPPORTED`) with zero background disk I/O. Bounded by `max_events` (default `100000`), `retention_days` (default `90`), and `max_bytes` (default `67108864` / 64 MiB — prunes oldest entries in 20% increments and runs `redb` compaction when exceeded).
 
 ### 8.1 Query Events (`GET /_admin/audit`)
 - **Auth:** Admin actor (`scope=registry:admin:*` Bearer token, admin Basic Auth, or `[admin_api]` credentials). Always returns `Cache-Control: no-store`.

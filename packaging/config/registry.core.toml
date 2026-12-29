@@ -79,6 +79,9 @@ enabled = true
 path = "/var/lib/naust/audit.redb"
 max_events = 100000
 retention_days = 90
+# Hard on-disk file-size cap for audit.redb (default: 64 MiB). When exceeded,
+# oldest events are pruned in 20% increments and redb compacts the file.
+max_bytes = 67108864
 channel_capacity = 4096
 # Set true when deployed behind a trusted reverse proxy (e.g. Traefik) so
 # X-Forwarded-For / X-Real-IP is recorded as source_ip.

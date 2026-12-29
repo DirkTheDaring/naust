@@ -298,6 +298,9 @@ pub struct AuditLogConfig {
     pub path: PathBuf,
     pub max_events: u64,
     pub retention_days: u64,
+    /// Optional hard on-disk file-size cap in bytes for `audit.redb` (default: 64 MiB).
+    /// When exceeded, oldest entries are pruned in 20% batches and `redb` compacts the file.
+    pub max_bytes: Option<u64>,
     pub channel_capacity: usize,
     pub trust_proxy_headers: bool,
 }
@@ -309,6 +312,7 @@ impl Default for AuditLogConfig {
             path: PathBuf::from("./data/audit.redb"),
             max_events: 100_000,
             retention_days: 90,
+            max_bytes: Some(64 * 1024 * 1024),
             channel_capacity: 4096,
             trust_proxy_headers: false,
         }
@@ -2202,6 +2206,10 @@ impl Config {
         ])?
         .or(file_cfg.audit_log.retention_days)
         .unwrap_or(90);
+        let audit_log_max_bytes =
+            env_u64_opt(&["REGISTRY__AUDIT_LOG__MAX_BYTES", "AUDIT_LOG_MAX_BYTES"])?
+                .or(file_cfg.audit_log.max_bytes)
+                .or(Some(64 * 1024 * 1024));
         let audit_log_channel_capacity = env_usize_opt(&[
             "REGISTRY__AUDIT_LOG__CHANNEL_CAPACITY",
             "AUDIT_LOG_CHANNEL_CAPACITY",
@@ -2234,6 +2242,14 @@ impl Config {
                     message: "must be >= 1".into(),
                 });
             }
+            if let Some(mb) = audit_log_max_bytes
+                && mb < 1_048_576
+            {
+                return Err(ConfigError::InvalidValue {
+                    field: "audit_log.max_bytes",
+                    message: "must be >= 1048576 (1 MiB)".into(),
+                });
+            }
             if audit_log_channel_capacity == 0 {
                 return Err(ConfigError::InvalidValue {
                     field: "audit_log.channel_capacity",
@@ -2247,6 +2263,7 @@ impl Config {
             path: audit_log_path,
             max_events: audit_log_max_events,
             retention_days: audit_log_retention_days,
+            max_bytes: audit_log_max_bytes,
             channel_capacity: audit_log_channel_capacity,
             trust_proxy_headers: audit_log_trust_proxy_headers,
         };

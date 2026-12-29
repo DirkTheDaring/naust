@@ -334,16 +334,19 @@ enum WriterMsg {
 }
 
 pub struct AuditLogWriter {
-    db: Arc<Database>,
+    db: Arc<std::sync::RwLock<Database>>,
+    path: std::path::PathBuf,
     rx: mpsc::Receiver<WriterMsg>,
     next_id: u64,
     max_events: u64,
     retention_days: u64,
+    max_bytes: Option<u64>,
+    last_size_compact_unix: u64,
 }
 
 #[derive(Clone)]
 pub struct AuditLogService {
-    db: Arc<Database>,
+    db: Arc<std::sync::RwLock<Database>>,
     tx: mpsc::Sender<WriterMsg>,
     metrics: Arc<AuditMetrics>,
     trust_proxy_headers: bool,
@@ -369,7 +372,7 @@ impl AuditLogService {
                 .map_err(|e| format!("failed to create audit log dir {}: {e}", parent.display()))?;
         }
 
-        let db = Database::create(path)
+        let mut db = Database::create(path)
             .map_err(|e| format!("failed to open audit log redb {}: {e}", path.display()))?;
 
         #[cfg(unix)]
@@ -392,7 +395,13 @@ impl AuditLogService {
         wtxn.commit()
             .map_err(|e| format!("failed to commit audit log init txn: {e}"))?;
 
-        let db = Arc::new(db);
+        if let Some(max_bytes) = cfg.max_bytes
+            && let Err(e) = enforce_max_bytes_and_compact_mut(&mut db, path, max_bytes)
+        {
+            tracing::warn!(error = %e, "startup audit.redb max_bytes compaction failed");
+        }
+
+        let db = Arc::new(std::sync::RwLock::new(db));
         let cap = cfg.channel_capacity.max(1);
         let (tx, rx) = mpsc::channel(cap);
         let metrics = Arc::new(AuditMetrics::default());
@@ -406,10 +415,13 @@ impl AuditLogService {
         });
         let writer = AuditLogWriter {
             db,
+            path: path.clone(),
             rx,
             next_id: last_id.saturating_add(1),
             max_events: cfg.max_events.max(1),
             retention_days: cfg.retention_days.max(1),
+            max_bytes: cfg.max_bytes,
+            last_size_compact_unix: 0,
         };
         Ok((svc, writer))
     }
@@ -464,9 +476,14 @@ impl AuditLogService {
     /// Reverse-chronological paginated query executed inside `spawn_blocking`.
     pub async fn query(&self, filter: AuditQuery) -> Result<AuditQueryPage, String> {
         let db = Arc::clone(&self.db);
-        tokio::task::spawn_blocking(move || query_redb(&db, &filter))
-            .await
-            .map_err(|e| format!("audit query task failed: {e}"))?
+        tokio::task::spawn_blocking(move || {
+            let guard = db
+                .read()
+                .map_err(|_| "audit log db lock poisoned".to_string())?;
+            query_redb(&guard, &filter)
+        })
+        .await
+        .map_err(|e| format!("audit query task failed: {e}"))?
     }
 }
 
@@ -547,28 +564,57 @@ impl AuditLogWriter {
         now_unix: u64,
         do_age_prune: bool,
     ) {
+        const SIZE_COMPACT_COOLDOWN_SECS: u64 = 60;
+
         let db = Arc::clone(&self.db);
+        let path = self.path.clone();
         let start_id = self.next_id;
         let max_events = self.max_events;
         let retention_days = self.retention_days;
+        let max_bytes = self.max_bytes;
+        let allow_size_compact = max_bytes.is_some()
+            && (self.last_size_compact_unix == 0
+                || now_unix.saturating_sub(self.last_size_compact_unix)
+                    >= SIZE_COMPACT_COOLDOWN_SECS);
         let batch_len = batch.len() as u64;
 
-        let res = tokio::task::spawn_blocking(move || {
-            write_batch_and_prune(
-                &db,
-                start_id,
-                batch,
-                max_events,
-                retention_days,
-                now_unix,
-                do_age_prune,
-            )
+        let res = tokio::task::spawn_blocking(move || -> Result<bool, String> {
+            {
+                let guard = db
+                    .read()
+                    .map_err(|_| "audit log db lock poisoned".to_string())?;
+                write_batch_and_prune(
+                    &guard,
+                    start_id,
+                    batch,
+                    max_events,
+                    retention_days,
+                    now_unix,
+                    do_age_prune,
+                )?;
+            }
+            if allow_size_compact
+                && let Some(limit) = max_bytes
+                && std::fs::metadata(&path)
+                    .map(|m| m.len() > limit)
+                    .unwrap_or(false)
+            {
+                let mut guard = db
+                    .write()
+                    .map_err(|_| "audit log db lock poisoned".to_string())?;
+                enforce_max_bytes_and_compact_mut(&mut guard, &path, limit)?;
+                return Ok(true);
+            }
+            Ok(false)
         })
         .await;
 
         match res {
-            Ok(Ok(())) => {
+            Ok(Ok(did_compact)) => {
                 self.next_id = self.next_id.saturating_add(batch_len);
+                if did_compact {
+                    self.last_size_compact_unix = now_unix;
+                }
             }
             Ok(Err(e)) => {
                 tracing::error!(error = %e, "audit log redb batch write failed");
@@ -578,6 +624,82 @@ impl AuditLogWriter {
             }
         }
     }
+}
+
+/// Prunes oldest entries in 20% increments and physically compacts `audit.redb`
+/// when its on-disk size exceeds `max_bytes`.
+fn enforce_max_bytes_and_compact_mut(
+    db: &mut Database,
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> Result<(), String> {
+    const MAX_PASSES: usize = 3;
+
+    let before_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if before_bytes <= max_bytes {
+        return Ok(());
+    }
+
+    let mut total_pruned: u64 = 0;
+    for _ in 0..MAX_PASSES {
+        let current_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if current_bytes <= max_bytes {
+            break;
+        }
+
+        let wtxn = db
+            .begin_write()
+            .map_err(|e| format!("size prune begin_write failed: {e}"))?;
+        let pruned_this_pass = {
+            let mut table = wtxn
+                .open_table(AUDIT_EVENTS_TABLE)
+                .map_err(|e| format!("size prune open_table failed: {e}"))?;
+            let total = table
+                .len()
+                .map_err(|e| format!("size prune table.len failed: {e}"))?;
+            if total <= 1 {
+                0
+            } else {
+                let to_drop = (total.div_ceil(5)).max(1).min(total - 1) as usize;
+                let mut keys = Vec::with_capacity(to_drop);
+                for entry in table
+                    .iter()
+                    .map_err(|e| format!("size prune table.iter failed: {e}"))?
+                    .take(to_drop)
+                {
+                    let (k, _) = entry.map_err(|e| format!("size prune iter item failed: {e}"))?;
+                    keys.push(k.value());
+                }
+                for k in &keys {
+                    table
+                        .remove(*k)
+                        .map_err(|e| format!("size prune remove failed: {e}"))?;
+                }
+                keys.len() as u64
+            }
+        };
+        wtxn.commit()
+            .map_err(|e| format!("size prune commit failed: {e}"))?;
+        total_pruned = total_pruned.saturating_add(pruned_this_pass);
+
+        let _ = db
+            .compact(redb::CompactionMode::Balanced)
+            .map_err(|e| format!("audit log redb compact failed: {e}"))?;
+
+        if pruned_this_pass == 0 {
+            break;
+        }
+    }
+
+    let after_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    tracing::info!(
+        before_bytes,
+        after_bytes,
+        max_bytes,
+        pruned_events = total_pruned,
+        "compacted audit.redb to enforce max_bytes"
+    );
+    Ok(())
 }
 
 fn write_batch_and_prune(
@@ -924,6 +1046,7 @@ mod tests {
             path: dir.path().join("audit.redb"),
             max_events: 1000,
             retention_days: 90,
+            max_bytes: None,
             channel_capacity: 64,
             trust_proxy_headers: false,
         }
@@ -1153,5 +1276,61 @@ mod tests {
 
         token.cancel();
         handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn max_bytes_prunes_oldest_events_and_compacts_redb() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = test_cfg(&dir);
+        cfg.max_events = 10_000;
+        cfg.channel_capacity = 512;
+        cfg.max_bytes = None;
+
+        // First populate enough events with ~1 KB detail payloads so audit.redb grows noticeably.
+        let (svc, writer) = AuditLogService::open(&cfg).unwrap();
+        let token = tokio_util::sync::CancellationToken::new();
+        let handle = tokio::spawn(writer.run(token.clone()));
+
+        let big_detail = "x".repeat(1024);
+        for i in 0..300u64 {
+            let mut ev = AuditEventInput::new(AuditOperation::Pull, format!("user:u{i}"));
+            ev.repo = Some(format!("acme/repo-{i}"));
+            ev.detail = Some(big_detail.clone());
+            svc.record(ev);
+        }
+        svc.flush().await;
+        token.cancel();
+        handle.await.unwrap();
+        drop(svc);
+
+        let before_size = std::fs::metadata(&cfg.path).unwrap().len();
+        assert!(
+            before_size > 200_000,
+            "expected populated audit.redb > 200 KiB, got {before_size}"
+        );
+
+        // Reopen with a tighter max_bytes cap (half of before_size) -> startup compaction prunes oldest & compacts.
+        cfg.max_bytes = Some(before_size / 2);
+        let (svc2, writer2) = AuditLogService::open(&cfg).unwrap();
+        let token2 = tokio_util::sync::CancellationToken::new();
+        let handle2 = tokio::spawn(writer2.run(token2.clone()));
+
+        let page = svc2
+            .query(AuditQuery {
+                limit: 100,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        // Newest event (u299) is retained while oldest events were pruned.
+        assert_eq!(page.events[0].actor, "user:u299");
+        let after_size = std::fs::metadata(&cfg.path).unwrap().len();
+        assert!(
+            after_size < before_size,
+            "expected compacted audit.redb ({after_size}) < before ({before_size})"
+        );
+
+        token2.cancel();
+        handle2.await.unwrap();
     }
 }

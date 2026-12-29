@@ -133,6 +133,9 @@ pub(super) struct FileAuditLog {
     pub(super) retention_days: Option<u64>,
 
     #[serde(default)]
+    pub(super) max_bytes: Option<u64>,
+
+    #[serde(default)]
     pub(super) channel_capacity: Option<usize>,
 
     #[serde(default)]
