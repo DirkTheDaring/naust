@@ -728,6 +728,7 @@ where
             project_live.clone(),
             &auth_live,
             auth_admin.as_deref(),
+            &proxy_live,
         )
         .map_err(|msg| {
             crate::storage::StorageError::backend(format!(
@@ -921,6 +922,7 @@ pub(crate) fn build_test_app_state(
                 project_live.clone(),
                 &auth_live,
                 auth_admin.as_deref(),
+                &proxy_live,
             )
             .expect("managed projects store in test"),
         ))

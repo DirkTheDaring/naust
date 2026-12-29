@@ -1436,6 +1436,7 @@ mod tests {
             fresh_live.clone(),
             &state.auth_live,
             state.auth_admin.as_deref(),
+            &state.proxy_live,
         )
         .expect("reopen with reconciliation");
         assert!(fresh_live.read().unwrap().contains_project("charts"));

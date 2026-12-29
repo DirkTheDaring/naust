@@ -413,6 +413,7 @@ impl ManagedProjectService {
         project_live: Arc<RwLock<Arc<ProjectLiveState>>>,
         auth_live: &RwLock<Arc<AuthConfig>>,
         auth_admin: Option<&ManagedAuthService>,
+        proxy_live: &RwLock<Arc<ProxyLiveState>>,
     ) -> Result<Self, String> {
         let mut seeded_count: Option<usize> = None;
         let store = ManagedStore::open_or_seed(
@@ -465,7 +466,7 @@ impl ManagedProjectService {
         // while project management was temporarily disabled).
         if seeded_count.is_none()
             && let Err(err) =
-                svc.reconcile_existing_namespaces(existing_repos, auth_live, auth_admin)
+                svc.reconcile_existing_namespaces(existing_repos, auth_live, auth_admin, proxy_live)
         {
             tracing::warn!(
                 path = %path.display(),
@@ -481,11 +482,33 @@ impl ManagedProjectService {
         existing_repos: &[String],
         auth_live: &RwLock<Arc<AuthConfig>>,
         auth_admin: Option<&ManagedAuthService>,
+        proxy_live: &RwLock<Arc<ProxyLiveState>>,
     ) -> Result<usize, String> {
         let mut doc = self.lock_state().map_err(|e| e.to_string())?;
+        let active_proxy_prefixes: std::collections::HashSet<String> = proxy_live
+            .read()
+            .ok()
+            .map(|pl| {
+                pl.upstreams
+                    .iter()
+                    .filter_map(|u| u.path_prefix.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut missing: Vec<String> = count_repos_by_project(existing_repos)
             .into_keys()
             .filter(|o| validate_project_name(o).is_ok())
+            .filter(|o| {
+                if active_proxy_prefixes.contains(o) {
+                    tracing::warn!(
+                        namespace = %o,
+                        "skipping startup project reconciliation for namespace colliding with active proxy path_prefix"
+                    );
+                    false
+                } else {
+                    true
+                }
+            })
             .filter(|o| !doc.projects.iter().any(|p| p.name == *o))
             .collect();
         if missing.is_empty() {
@@ -614,6 +637,12 @@ impl ManagedProjectService {
         let mut doc = self.lock_state()?;
         if doc.projects.iter().any(|p| p.name == name) {
             return Ok(None);
+        }
+        // Re-check under the lock to eliminate TOCTOU with concurrent PUT /_admin/policies.
+        if doc.policies.require_explicit_project {
+            return Err(ProjectAdminError::NotFound(format!(
+                "project '{name}' does not exist"
+            )));
         }
         if doc.projects.len() >= doc.policies.max_projects {
             return Err(ProjectAdminError::Conflict(format!(
