@@ -45,8 +45,29 @@ pub struct GroupConfig {
 pub struct RobotAccountConfig {
     pub name: String,
     pub secret_hash: crate::SecretString,
+    pub enabled: bool,
+    /// Optional UNIX timestamp (seconds) after which this robot credential is rejected.
+    /// `None` means unlimited lifetime (never expires unless rotated or deleted).
+    pub expires_at_unix: Option<u64>,
     pub grants: Vec<Grant>,
     pub max_ttl_secs: Option<u64>,
+}
+
+impl RobotAccountConfig {
+    pub fn is_expired_at(&self, now_unix: u64) -> bool {
+        self.expires_at_unix.is_some_and(|exp| now_unix >= exp)
+    }
+
+    pub fn is_active_at(&self, now_unix: u64) -> bool {
+        self.enabled && !self.is_expired_at(now_unix)
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,9 +223,12 @@ impl AuthConfig {
         }
         if let Some(rname) = sub.strip_prefix("robot:")
             && self.robots.enabled
-            && !self.robots.accounts.iter().any(|a| a.name == rname)
         {
-            return true;
+            let now = now_unix_secs();
+            match self.robots.accounts.iter().find(|a| a.name == rname) {
+                Some(acc) if acc.is_active_at(now) => {}
+                _ => return true,
+            }
         }
         false
     }
@@ -261,6 +285,10 @@ pub fn verify_any_basic_credentials(cfg: &AuthConfig, user: &str, pass: &str) ->
     if cfg.robots.enabled
         && let Some(account) = cfg.robots.accounts.iter().find(|a| a.name == user)
     {
+        if !account.is_active_at(now_unix_secs()) {
+            let _ = robot_secrets::verify_robot_secret(pass, robot_secrets::DUMMY_SENTINEL_HASH);
+            return false;
+        }
         return robot_secrets::verify_robot_secret(pass, account.secret_hash.expose_secret());
     }
     if cfg.users.enabled
@@ -295,6 +323,10 @@ pub fn basic_allows_catalog(cfg: &AuthConfig, user: &str, pass: &str) -> bool {
     if cfg.robots.enabled
         && let Some(account) = cfg.robots.accounts.iter().find(|a| a.name == user)
     {
+        if !account.is_active_at(now_unix_secs()) {
+            let _ = robot_secrets::verify_robot_secret(pass, robot_secrets::DUMMY_SENTINEL_HASH);
+            return false;
+        }
         if robot_secrets::verify_robot_secret(pass, account.secret_hash.expose_secret()) {
             return !rbac::grant_scopes_by_prefix_with_options(
                 &requested,
@@ -368,6 +400,10 @@ pub fn verify_direct_basic_access_with_authz(
     if cfg.robots.enabled
         && let Some(account) = cfg.robots.accounts.iter().find(|a| a.name == user)
     {
+        if !account.is_active_at(now_unix_secs()) {
+            let _ = robot_secrets::verify_robot_secret(pass, robot_secrets::DUMMY_SENTINEL_HASH);
+            return false;
+        }
         if robot_secrets::verify_robot_secret(pass, account.secret_hash.expose_secret()) {
             return cap.is_some_and(|c| authz.check_robot_permission(&account.name, repo, c));
         }
@@ -620,32 +656,45 @@ pub fn decide_token_scopes_for_request_with_authz(
     if cfg.robots.enabled
         && let Some((user, pass)) = basic.as_ref()
         && let Some(account) = cfg.robots.accounts.iter().find(|a| a.name == *user)
-        && robot_secrets::verify_robot_secret(pass, account.secret_hash.expose_secret())
     {
-        let granted = if token_scopes.is_empty() {
-            Vec::new()
-        } else {
-            authz.intersect_robot_scopes(&account.name, token_scopes, cfg.star_grants_catalog)
-        };
-        if !token_scopes.is_empty() && granted.is_empty() {
-            return Err(TokenRejection::Denied("action not allowed by robot policy"));
+        let now = now_unix_secs();
+        if !account.is_active_at(now) {
+            let _ = robot_secrets::verify_robot_secret(pass, robot_secrets::DUMMY_SENTINEL_HASH);
+            return Err(TokenRejection::Unauthorized);
         }
+        if robot_secrets::verify_robot_secret(pass, account.secret_hash.expose_secret()) {
+            let granted = if token_scopes.is_empty() {
+                Vec::new()
+            } else {
+                authz.intersect_robot_scopes(&account.name, token_scopes, cfg.star_grants_catalog)
+            };
+            if !token_scopes.is_empty() && granted.is_empty() {
+                return Err(TokenRejection::Denied("action not allowed by robot policy"));
+            }
 
-        let granted_wants_push = wants_push_from_token_scopes(&granted);
-        if wants_push && !granted_wants_push {
-            return Err(TokenRejection::Denied("push not allowed by robot policy"));
+            let granted_wants_push = wants_push_from_token_scopes(&granted);
+            if wants_push && !granted_wants_push {
+                return Err(TokenRejection::Denied("push not allowed by robot policy"));
+            }
+
+            let mut ttl_secs = match account.max_ttl_secs {
+                Some(max) if max > 0 => cfg.token_ttl_secs.min(max),
+                _ => cfg.token_ttl_secs,
+            };
+            if let Some(exp) = account.expires_at_unix {
+                let remaining = exp.saturating_sub(now);
+                if remaining == 0 {
+                    return Err(TokenRejection::Unauthorized);
+                }
+                ttl_secs = ttl_secs.min(remaining);
+            }
+
+            return Ok(TokenDecision {
+                subject: Some(format!("robot:{}", account.name)),
+                scopes: granted,
+                ttl_secs,
+            });
         }
-
-        let ttl_secs = match account.max_ttl_secs {
-            Some(max) if max > 0 => cfg.token_ttl_secs.min(max),
-            _ => cfg.token_ttl_secs,
-        };
-
-        return Ok(TokenDecision {
-            subject: Some(format!("robot:{}", account.name)),
-            scopes: granted,
-            ttl_secs,
-        });
     }
 
     if cfg.users.enabled
@@ -833,5 +882,132 @@ mod tests {
             AuthConfig::repo_visibility_with_prefixes(false, &[], &oss_pub, "team/image"),
             (true, VisibilitySource::Inherited)
         );
+    }
+
+    #[test]
+    fn robot_enabled_and_expires_at_enforced_and_ttl_clamped() {
+        let now = now_unix_secs();
+        let secret = "robot-test-secret";
+        let hash = robot_secrets::hash_robot_secret(secret).expect("hash");
+        let grant = Grant::try_new("tekton/", vec!["pull".into(), "push".into()]).unwrap();
+        let requested = [security::TokenScope {
+            typ: "repository".to_string(),
+            name: "tekton/tekton-pipelines".to_string(),
+            actions: vec!["pull".to_string(), "push".to_string()],
+        }];
+
+        let mut cfg = AuthConfig {
+            auth_strategy: AuthStrategy::Both,
+            anonymous_pull: false,
+            catalog_requires_auth: true,
+            star_grants_catalog: false,
+            push_username: None,
+            push_password: None,
+            push_actions: vec![],
+            push_implies_delete: false,
+            push_allow_repos: None,
+            robots: RobotsConfig {
+                enabled: true,
+                accounts: vec![
+                    RobotAccountConfig {
+                        name: "unlimited".to_string(),
+                        secret_hash: crate::SecretString::new(hash.as_str()),
+                        enabled: true,
+                        expires_at_unix: None,
+                        grants: vec![grant.clone()],
+                        max_ttl_secs: None,
+                    },
+                    RobotAccountConfig {
+                        name: "expiring".to_string(),
+                        secret_hash: crate::SecretString::new(hash.as_str()),
+                        enabled: true,
+                        expires_at_unix: Some(now + 45),
+                        grants: vec![grant.clone()],
+                        max_ttl_secs: None,
+                    },
+                    RobotAccountConfig {
+                        name: "expired".to_string(),
+                        secret_hash: crate::SecretString::new(hash.as_str()),
+                        enabled: true,
+                        expires_at_unix: Some(now.saturating_sub(5)),
+                        grants: vec![grant.clone()],
+                        max_ttl_secs: None,
+                    },
+                    RobotAccountConfig {
+                        name: "disabled".to_string(),
+                        secret_hash: crate::SecretString::new(hash.as_str()),
+                        enabled: false,
+                        expires_at_unix: None,
+                        grants: vec![grant],
+                        max_ttl_secs: None,
+                    },
+                ],
+            },
+            users: UsersConfig::default(),
+            oidc: crate::oidc::OidcConfig::default(),
+            token_service: "naust".to_string(),
+            token_signing_keys: vec![],
+            token_ttl_secs: 600,
+            private_name_prefixes: vec![],
+            public_name_prefixes: vec![],
+            admin_groups: vec![],
+            revoked_before: std::collections::HashMap::new(),
+        };
+
+        // Unlimited robot succeeds with server default TTL.
+        let dec = decide_token_scopes_for_request(
+            &cfg,
+            &requested,
+            Some(("unlimited".into(), secret.into())),
+        )
+        .expect("unlimited robot allowed");
+        assert_eq!(dec.ttl_secs, 600);
+
+        // Expiring robot succeeds with Bearer TTL clamped to remaining lifetime.
+        let dec_exp = decide_token_scopes_for_request(
+            &cfg,
+            &requested,
+            Some(("expiring".into(), secret.into())),
+        )
+        .expect("expiring robot allowed");
+        assert!(dec_exp.ttl_secs <= 45 && dec_exp.ttl_secs > 0);
+
+        // Expired and disabled robots are rejected on /token, Basic Auth, and active JWTs.
+        assert_eq!(
+            decide_token_scopes_for_request(
+                &cfg,
+                &requested,
+                Some(("expired".into(), secret.into())),
+            ),
+            Err(TokenRejection::Unauthorized)
+        );
+        assert_eq!(
+            decide_token_scopes_for_request(
+                &cfg,
+                &requested,
+                Some(("disabled".into(), secret.into())),
+            ),
+            Err(TokenRejection::Unauthorized)
+        );
+        assert!(!verify_any_basic_credentials(&cfg, "expired", secret));
+        assert!(!verify_any_basic_credentials(&cfg, "disabled", secret));
+
+        let claims_for = |sub: &str| security::TokenClaims {
+            iss: Some("naust".into()),
+            aud: Some("naust".into()),
+            sub: Some(sub.into()),
+            iat: Some(now),
+            exp: now + 600,
+            jti: None,
+            kid: None,
+            scopes: vec![],
+        };
+        assert!(!cfg.is_token_subject_revoked(&claims_for("robot:unlimited")));
+        assert!(cfg.is_token_subject_revoked(&claims_for("robot:expired")));
+        assert!(cfg.is_token_subject_revoked(&claims_for("robot:disabled")));
+
+        // Clearing expires_at_unix back to None restores unlimited access.
+        cfg.robots.accounts[2].expires_at_unix = None;
+        assert!(verify_any_basic_credentials(&cfg, "expired", secret));
     }
 }

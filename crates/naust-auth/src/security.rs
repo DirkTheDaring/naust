@@ -739,6 +739,8 @@ mod tests {
                 accounts: vec![crate::policy::RobotAccountConfig {
                     name: "ci".to_string(),
                     secret_hash: crate::SecretString::new("$argon2id$v=19$robot-hash-leak"),
+                    enabled: true,
+                    expires_at_unix: None,
                     grants: Vec::new(),
                     max_ttl_secs: None,
                 }],

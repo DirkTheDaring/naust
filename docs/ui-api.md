@@ -345,10 +345,12 @@ Enabled when `[admin_api] auth_management_enabled = true` (backed by an atomic, 
 #### Robots (`/_admin/robots`)
 | Method & Path | Query / Body | Response |
 |---|---|---|
-| `GET /_admin/robots?n=&last=&q=` | Paginated (`Link: rel="next"`), `?q=` | `200 OK` `{ "revision", "robots": [{ "name", "grants", "max_ttl_secs", "updated_at" }] }` |
-| `POST /_admin/robots` | `{ "name": "ci-deploy", "grants": [...], "max_ttl_secs": 600 }` | `201 Created` `{ "revision", "robot": { "name", "secret": "naust_...", "grants", "max_ttl_secs", "updated_at" } }` — **`secret` is returned once only.** |
-| `PATCH /_admin/robots/{name}` | Partial `{ "grants", "max_ttl_secs", "rotate_secret": true }` | `200 OK` `{ "revision", "robot": { ... } }` (includes new `"secret"` once when `rotate_secret: true` and revokes prior Bearer tokens). |
+| `GET /_admin/robots?n=&last=&q=` | Paginated (`Link: rel="next"`), `?q=` | `200 OK` `{ "revision", "robots": [{ "name", "enabled", "expires_at", "grants", "max_ttl_secs", "updated_at" }] }` |
+| `POST /_admin/robots` | `{ "name": "ci-deploy", "enabled": true, "expires_at": null, "grants": [{ "repo_prefix": "tekton/", "actions": ["pull","push"] }], "max_ttl_secs": null }` | `201 Created` `{ "revision", "robot": { "name", "secret": "naust_...", "enabled": true, "expires_at": null, "grants", "max_ttl_secs", "updated_at" } }` — **`secret` is returned once only.** |
+| `PATCH /_admin/robots/{name}` | Partial `{ "enabled", "expires_at", "grants", "max_ttl_secs", "rotate_secret": true }` (`"expires_at": null` clears expiration to unlimited; omitting preserves existing) | `200 OK` `{ "revision", "robot": { ... } }` (includes new `"secret"` once when `rotate_secret: true`; disabling or rotating revokes prior Bearer tokens). |
 | `DELETE /_admin/robots/{name}` | *(none)* | `204 No Content` (revokes prior Bearer tokens). |
+
+*(Lifetime semantics: `expires_at` is an optional RFC 3339 UTC expiration timestamp for the robot credential itself — `null` or omitted means **unlimited / never expires**; non-null values must be in the future on `POST`/`PATCH` (`400` otherwise). `max_ttl_secs` only caps the short-lived per-request Bearer JWT minted by `GET /token`, never the robot secret itself.)*
 
 #### Per-Prefix Visibility & Effective Access (`/_admin/access`)
 | Method & Path | Query / Body | Response |

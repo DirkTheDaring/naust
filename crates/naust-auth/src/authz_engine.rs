@@ -214,6 +214,9 @@ impl CompiledAuthz {
         let mut star_robots = HashSet::new();
         if cfg.robots.enabled {
             for r in &cfg.robots.accounts {
+                if !r.enabled {
+                    continue;
+                }
                 if grant_has_star(&r.grants) {
                     star_robots.insert(r.name.clone());
                 }
@@ -259,7 +262,7 @@ impl CompiledAuthz {
 
         if cfg.robots.enabled {
             for r in &cfg.robots.accounts {
-                if r.name.trim().is_empty() {
+                if !r.enabled || r.name.trim().is_empty() {
                     continue;
                 }
                 for grant in &r.grants {
@@ -631,6 +634,8 @@ mod tests {
                 accounts: vec![RobotAccountConfig {
                     name: "ci".to_string(), // intentional collision with human user "ci"
                     secret_hash: crate::SecretString::new(""),
+                    enabled: true,
+                    expires_at_unix: None,
                     grants: vec![Grant::try_new("builds/", vec!["push".into()]).unwrap()],
                     max_ttl_secs: None,
                 }],

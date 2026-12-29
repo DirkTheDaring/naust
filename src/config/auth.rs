@@ -254,42 +254,63 @@ pub(super) fn resolve_users_config(file_cfg: &FileConfig) -> Result<UsersConfig,
 
 pub(super) fn resolve_robots_config(file_cfg: &FileConfig) -> Result<RobotsConfig, ConfigError> {
     let enabled = file_cfg.auth.robots.enabled.unwrap_or(false);
-    let robots = RobotsConfig {
-        enabled,
-        accounts: file_cfg
-            .auth
-            .robots
-            .accounts
-            .iter()
-            .map(|a| RobotAccountConfig {
-                name: a.name.trim().to_string(),
-                secret_hash: naust_auth::SecretString::new(a.secret_hash.trim()),
-                grants: a
-                    .grants
-                    .iter()
-                    .map(|g| {
-                        let repo_pattern = crate::rbac::RbacRepoPattern::parse(&g.repo_prefix)
-                            .unwrap_or_else(|_| {
-                                crate::rbac::RbacRepoPattern::Exact(
-                                    CanonicalRepoName::parse("invalid-grant").unwrap(),
-                                )
-                            });
-                        crate::rbac::Grant {
-                            repo_pattern,
-                            actions: g
-                                .actions
-                                .iter()
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .collect(),
-                        }
-                    })
-                    .collect(),
-                max_ttl_secs: a.max_ttl_secs,
-            })
-            .filter(|a| !a.name.is_empty())
-            .collect(),
-    };
+    let mut accounts = Vec::with_capacity(file_cfg.auth.robots.accounts.len());
+    for a in &file_cfg.auth.robots.accounts {
+        let name = a.name.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let expires_at_unix = match a.expires_at.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                let dt = time::OffsetDateTime::parse(
+                    raw.trim(),
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .map_err(|_| ConfigError::InvalidValue {
+                    field: "auth.robots.accounts.expires_at",
+                    message: format!("robot '{name}' has invalid RFC 3339 expires_at '{raw}'"),
+                })?;
+                let ts = dt.unix_timestamp();
+                if ts < 0 {
+                    return Err(ConfigError::InvalidValue {
+                        field: "auth.robots.accounts.expires_at",
+                        message: format!("robot '{name}' has negative expires_at timestamp"),
+                    });
+                }
+                Some(ts as u64)
+            }
+            _ => None,
+        };
+        accounts.push(RobotAccountConfig {
+            name,
+            secret_hash: naust_auth::SecretString::new(a.secret_hash.trim()),
+            enabled: a.enabled.unwrap_or(true),
+            expires_at_unix,
+            grants: a
+                .grants
+                .iter()
+                .map(|g| {
+                    let repo_pattern = crate::rbac::RbacRepoPattern::parse(&g.repo_prefix)
+                        .unwrap_or_else(|_| {
+                            crate::rbac::RbacRepoPattern::Exact(
+                                CanonicalRepoName::parse("invalid-grant").unwrap(),
+                            )
+                        });
+                    crate::rbac::Grant {
+                        repo_pattern,
+                        actions: g
+                            .actions
+                            .iter()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect(),
+                    }
+                })
+                .collect(),
+            max_ttl_secs: a.max_ttl_secs,
+        });
+    }
+    let robots = RobotsConfig { enabled, accounts };
 
     if robots.enabled {
         let mut seen = std::collections::HashSet::new();

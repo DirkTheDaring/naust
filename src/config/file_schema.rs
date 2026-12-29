@@ -556,6 +556,12 @@ pub(super) struct FileRobotAccount {
     pub(super) secret_hash: String,
 
     #[serde(default)]
+    pub(super) enabled: Option<bool>,
+
+    #[serde(default)]
+    pub(super) expires_at: Option<String>,
+
+    #[serde(default)]
     pub(super) grants: Vec<FileRobotGrant>,
 
     #[serde(default)]

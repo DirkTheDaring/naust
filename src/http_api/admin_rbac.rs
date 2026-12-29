@@ -1122,4 +1122,116 @@ root = "{}"
             "deleted user's prior token must remain revoked after restart"
         );
     }
+
+    #[tokio::test]
+    async fn robot_creation_with_grants_unlimited_and_optional_expiration() {
+        let (app, state, _state_path, _dir) = setup_managed_app();
+        let (st, tok_body) =
+            mint_token(&app, "dietmar", "admin-pass-123", &["registry:admin:*"]).await;
+        assert_eq!(st, StatusCode::OK);
+        let admin_tok = tok_body["token"].as_str().unwrap().to_string();
+
+        // 1. Create robot with grants + unlimited lifetime (expires_at: null)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/_admin/robots")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"name":"tekton","enabled":true,"expires_at":null,"grants":[{"repo_prefix":"tekton/","actions":["pull","push"]}],"max_ttl_secs":null}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let created = read_json(resp).await;
+        assert_eq!(created["robot"]["name"], "tekton");
+        assert_eq!(created["robot"]["enabled"], true);
+        assert!(created["robot"]["expires_at"].is_null());
+        assert_eq!(created["robot"]["grants"][0]["repo_prefix"], "tekton/");
+        let secret = created["robot"]["secret"].as_str().unwrap().to_string();
+
+        // Robot can immediately mint a push token for tekton/tekton-pipelines
+        let auth = state.auth_snapshot();
+        let req_scopes = [crate::security::TokenScope {
+            typ: "repository".to_string(),
+            name: "tekton/tekton-pipelines".to_string(),
+            actions: vec!["pull".to_string(), "push".to_string()],
+        }];
+        naust_auth::policy::decide_token_scopes_for_request(
+            &auth,
+            &req_scopes,
+            Some(("tekton".into(), secret.clone())),
+        )
+        .expect("robot with creation grants should immediately be allowed");
+
+        // 2. Reject past expires_at on creation
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/_admin/robots")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"name":"past-bot","expires_at":"2020-01-01T00:00:00Z","grants":[]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. PATCH robot to set future expires_at, then clear back to unlimited (null), and disable
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/_admin/robots/tekton")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"expires_at":"2099-01-01T00:00:00Z"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let updated = read_json(resp).await;
+        assert_eq!(updated["robot"]["expires_at"], "2099-01-01T00:00:00Z");
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/_admin/robots/tekton")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"expires_at":null,"enabled":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let disabled = read_json(resp).await;
+        assert!(disabled["robot"]["expires_at"].is_null());
+        assert_eq!(disabled["robot"]["enabled"], false);
+
+        // Disabled robot is immediately rejected
+        let auth_after = state.auth_snapshot();
+        assert_eq!(
+            naust_auth::policy::decide_token_scopes_for_request(
+                &auth_after,
+                &req_scopes,
+                Some(("tekton".into(), secret)),
+            ),
+            Err(naust_auth::policy::TokenRejection::Unauthorized)
+        );
+    }
 }

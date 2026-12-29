@@ -68,6 +68,8 @@ pub struct GroupDto {
 #[derive(Clone, Debug, Serialize)]
 pub struct RobotDto {
     pub name: String,
+    pub enabled: bool,
+    pub expires_at: Option<String>,
     pub grants: Vec<GrantDto>,
     pub max_ttl_secs: Option<u64>,
     pub updated_at: String,
@@ -77,6 +79,8 @@ pub struct RobotDto {
 pub struct CreatedRobotDto {
     pub name: String,
     pub secret: String,
+    pub enabled: bool,
+    pub expires_at: Option<String>,
     pub grants: Vec<GrantDto>,
     pub max_ttl_secs: Option<u64>,
     pub updated_at: String,
@@ -150,6 +154,11 @@ pub struct UpdateGroupInput {
 #[derive(Clone, Debug, Deserialize)]
 pub struct CreateRobotInput {
     pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Optional RFC 3339 UTC expiration timestamp. `null` or omitted means unlimited lifetime.
+    #[serde(default)]
+    pub expires_at: Option<String>,
     #[serde(default)]
     pub grants: Vec<GrantDto>,
     #[serde(default)]
@@ -158,6 +167,11 @@ pub struct CreateRobotInput {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct UpdateRobotInput {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// `Some(Some(rfc3339))` sets expiration; `Some(None)` clears expiration (unlimited); `None` preserves existing.
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub expires_at: Option<Option<String>>,
     #[serde(default)]
     pub grants: Option<Vec<GrantDto>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
@@ -221,6 +235,10 @@ struct StoredGroup {
 struct StoredRobot {
     name: String,
     secret_hash: crate::managed_state::PersistedSecret,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<String>,
     #[serde(default)]
     grants: Vec<StoredGrant>,
     #[serde(default)]
@@ -286,6 +304,36 @@ pub fn validate_identifier(kind: &str, name: &str) -> Result<String, AuthAdminEr
         )));
     }
     Ok(trimmed.to_string())
+}
+
+fn parse_expires_at_unix(raw: &str) -> Result<u64, String> {
+    let dt =
+        time::OffsetDateTime::parse(raw.trim(), &time::format_description::well_known::Rfc3339)
+            .map_err(|_| format!("invalid RFC 3339 timestamp '{raw}'"))?;
+    let ts = dt.unix_timestamp();
+    if ts < 0 {
+        return Err(format!(
+            "expires_at '{raw}' must be >= 1970-01-01T00:00:00Z"
+        ));
+    }
+    Ok(ts as u64)
+}
+
+fn validate_future_expires_at(raw: Option<String>) -> Result<Option<String>, AuthAdminError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let ts = parse_expires_at_unix(trimmed).map_err(AuthAdminError::BadRequest)?;
+    if ts <= now_unix_secs() {
+        return Err(AuthAdminError::BadRequest(
+            "expires_at must be in the future (or null for unlimited lifetime)".to_string(),
+        ));
+    }
+    Ok(Some(crate::http_api::handlers::format_rfc3339(ts)))
 }
 
 fn validate_password(
@@ -432,6 +480,10 @@ fn seed_document_from_auth(auth: &AuthConfig) -> ManagedAuthDocument {
             .map(|r| StoredRobot {
                 name: r.name.clone(),
                 secret_hash: crate::managed_state::PersistedSecret::from_secret(&r.secret_hash),
+                enabled: r.enabled,
+                expires_at: r
+                    .expires_at_unix
+                    .map(crate::http_api::handlers::format_rfc3339),
                 grants: r.grants.iter().map(grant_to_stored).collect(),
                 max_ttl_secs: r.max_ttl_secs,
                 updated_at: ts.clone(),
@@ -511,9 +563,22 @@ fn apply_document_to_auth(
                 r.name
             ));
         }
+        let expires_at_unix = match r.expires_at.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                Some(parse_expires_at_unix(raw).map_err(|e| {
+                    format!(
+                        "robot '{}' has invalid expires_at in managed auth state: {e}",
+                        r.name
+                    )
+                })?)
+            }
+            _ => None,
+        };
         robots.push(RobotAccountConfig {
             name: r.name.clone(),
             secret_hash: r.secret_hash.to_secret_string(),
+            enabled: r.enabled,
+            expires_at_unix,
             grants: stored_grants_to_rbac(&r.grants)?,
             max_ttl_secs: r.max_ttl_secs,
         });
@@ -1156,6 +1221,8 @@ impl ManagedAuthService {
             .iter()
             .map(|r| RobotDto {
                 name: r.name.clone(),
+                enabled: r.enabled,
+                expires_at: r.expires_at.clone(),
                 grants: r.grants.iter().map(stored_to_dto).collect(),
                 max_ttl_secs: r.max_ttl_secs,
                 updated_at: r.updated_at.clone(),
@@ -1172,6 +1239,7 @@ impl ManagedAuthService {
         if_match: Option<&str>,
     ) -> Result<(u64, CreatedRobotDto), AuthAdminError> {
         let name = validate_identifier("robot name", &input.name)?;
+        let expires_at = validate_future_expires_at(input.expires_at)?;
         let (_, stored_grants) = parse_and_validate_grants(&input.grants)?;
         let plaintext_secret = generate_robot_secret();
         let secret_hash =
@@ -1193,6 +1261,8 @@ impl ManagedAuthService {
         candidate.robots.push(StoredRobot {
             name: name.clone(),
             secret_hash,
+            enabled: input.enabled,
+            expires_at: expires_at.clone(),
             grants: stored_grants.clone(),
             max_ttl_secs: input.max_ttl_secs,
             updated_at: updated_at.clone(),
@@ -1215,6 +1285,8 @@ impl ManagedAuthService {
             CreatedRobotDto {
                 name,
                 secret: plaintext_secret,
+                enabled: input.enabled,
+                expires_at,
                 grants: stored_grants.iter().map(stored_to_dto).collect(),
                 max_ttl_secs: input.max_ttl_secs,
                 updated_at,
@@ -1229,6 +1301,10 @@ impl ManagedAuthService {
         input: UpdateRobotInput,
         if_match: Option<&str>,
     ) -> Result<(u64, serde_json::Value), AuthAdminError> {
+        let new_expires_at = match input.expires_at {
+            Some(opt) => Some(validate_future_expires_at(opt)?),
+            None => None,
+        };
         let new_grants = match input.grants {
             Some(ref g) => Some(parse_and_validate_grants(g)?.1),
             None => None,
@@ -1250,6 +1326,16 @@ impl ManagedAuthService {
                 "robot '{name}' not found"
             )));
         };
+        let mut revoke = false;
+        if let Some(enabled) = input.enabled {
+            if !enabled && candidate.robots[idx].enabled {
+                revoke = true;
+            }
+            candidate.robots[idx].enabled = enabled;
+        }
+        if let Some(exp_opt) = new_expires_at {
+            candidate.robots[idx].expires_at = exp_opt;
+        }
         if let Some(grants) = new_grants {
             candidate.robots[idx].grants = grants;
         }
@@ -1259,14 +1345,19 @@ impl ManagedAuthService {
         let mut returned_secret: Option<String> = None;
         if let Some((plain, hash)) = rotated_secret {
             candidate.robots[idx].secret_hash = hash;
+            revoke = true;
+            returned_secret = Some(plain);
+        }
+        if revoke {
             candidate
                 .revoked_before
                 .insert(format!("robot:{name}"), now_unix_secs());
-            returned_secret = Some(plain);
         }
         let updated_at = now_rfc3339();
         candidate.robots[idx].updated_at = updated_at.clone();
 
+        let enabled = candidate.robots[idx].enabled;
+        let expires_at = candidate.robots[idx].expires_at.clone();
         let grants_dto: Vec<GrantDto> = candidate.robots[idx]
             .grants
             .iter()
@@ -1289,6 +1380,8 @@ impl ManagedAuthService {
 
         let mut obj = serde_json::json!({
             "name": name,
+            "enabled": enabled,
+            "expires_at": expires_at,
             "grants": grants_dto,
             "max_ttl_secs": max_ttl_secs,
             "updated_at": updated_at,

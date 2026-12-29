@@ -695,6 +695,8 @@ mod tests {
             secret_hash: naust_auth::SecretString::new(
                 naust_auth::robot_secrets::hash_robot_secret("ci-secret").unwrap(),
             ),
+            enabled: true,
+            expires_at_unix: None,
             grants: vec![crate::rbac::Grant {
                 repo_pattern: crate::rbac::RbacRepoPattern::parse("*").unwrap(),
                 actions: vec!["pull".into()],

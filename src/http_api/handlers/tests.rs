@@ -773,6 +773,8 @@ fn robot_push_token_is_scoped_by_prefix_grants() {
     cfg.robots.accounts.push(crate::config::RobotAccountConfig {
         name: "ci".to_string(),
         secret_hash: hash,
+        enabled: true,
+        expires_at_unix: None,
         grants: vec![Grant::try_new("org/", vec!["pull".to_string(), "push".to_string()]).unwrap()],
         max_ttl_secs: Some(120),
     });
@@ -805,6 +807,8 @@ fn robot_push_token_denied_when_repo_not_in_grants() {
     cfg.robots.accounts.push(crate::config::RobotAccountConfig {
         name: "ci".to_string(),
         secret_hash: hash,
+        enabled: true,
+        expires_at_unix: None,
         grants: vec![Grant::try_new("org/", vec!["pull".to_string(), "push".to_string()]).unwrap()],
         max_ttl_secs: None,
     });
@@ -838,6 +842,8 @@ fn robot_auth_failure_does_not_allow_push_without_legacy_creds() {
     cfg.robots.accounts.push(crate::config::RobotAccountConfig {
         name: "ci".to_string(),
         secret_hash: hash,
+        enabled: true,
+        expires_at_unix: None,
         grants: vec![Grant::try_new("org/", vec!["pull".to_string(), "push".to_string()]).unwrap()],
         max_ttl_secs: None,
     });
@@ -871,6 +877,8 @@ fn legacy_push_creds_work_even_when_robots_enabled() {
     cfg.robots.accounts.push(crate::config::RobotAccountConfig {
         name: "ci".to_string(),
         secret_hash: hash,
+        enabled: true,
+        expires_at_unix: None,
         grants: vec![Grant::try_new("org/", vec!["pull".to_string(), "push".to_string()]).unwrap()],
         max_ttl_secs: None,
     });
@@ -983,6 +991,8 @@ fn robot_precedence_on_name_collision_denies_even_if_user_would_allow() {
     cfg.robots.accounts.push(crate::config::RobotAccountConfig {
         name: "sam".to_string(),
         secret_hash: shared_hash.clone(),
+        enabled: true,
+        expires_at_unix: None,
         grants: vec![Grant::try_new("org/", vec!["pull".to_string(), "push".to_string()]).unwrap()],
         max_ttl_secs: None,
     });
@@ -1675,6 +1685,8 @@ fn anonymous_catalog_scope_is_rejected() {
     cfg.robots.accounts.push(crate::config::RobotAccountConfig {
         name: "cataloger".to_string(),
         secret_hash: hash,
+        enabled: true,
+        expires_at_unix: None,
         grants: vec![crate::rbac::Grant::try_new("*", vec!["pull".to_string()]).unwrap()],
         max_ttl_secs: None,
     });
@@ -1702,12 +1714,16 @@ fn basic_catalog_requires_a_catalog_grant() {
     cfg.robots.accounts.push(crate::config::RobotAccountConfig {
         name: "puller".to_string(),
         secret_hash: hash.clone(),
+        enabled: true,
+        expires_at_unix: None,
         grants: vec![Grant::try_new("org/", vec!["pull".to_string()]).unwrap()],
         max_ttl_secs: None,
     });
     cfg.robots.accounts.push(crate::config::RobotAccountConfig {
         name: "cataloger".to_string(),
         secret_hash: hash,
+        enabled: true,
+        expires_at_unix: None,
         grants: vec![Grant::try_new("*", vec!["pull".to_string()]).unwrap()],
         max_ttl_secs: None,
     });
