@@ -634,6 +634,14 @@ pub fn reload_auth_from_config_paths(state: &AppState) -> Result<(), String> {
                     }
                 }
             }
+            if let Err(err) = naust_auth::CompiledAuthz::compile(&next_auth) {
+                state.auth_metrics.inc_auth_config_reload_errors();
+                let msg = format!(
+                    "auth config reload failed while compiling authorization policy (keeping previous config): {err}"
+                );
+                tracing::warn!(error = %err, "authorization policy compile failed on SIGHUP; keeping previous valid auth config");
+                return Err(msg);
+            }
             let new_auth = Arc::new(next_auth);
             let users_count = new_auth.users.accounts.len();
             let robots_count = new_auth.robots.accounts.len();

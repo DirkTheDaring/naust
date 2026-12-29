@@ -1,3 +1,4 @@
+pub mod authz_engine;
 pub mod error;
 pub mod oidc;
 pub mod policy;
@@ -6,6 +7,7 @@ pub mod robot_secrets;
 pub mod security;
 pub mod token_rate_limit;
 
+pub use authz_engine::{AuthzStore, CompiledAuthz, OciCapability};
 pub use error::*;
 pub use policy::*;
 pub use rbac::{

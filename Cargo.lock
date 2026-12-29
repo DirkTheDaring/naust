@@ -1900,7 +1900,7 @@ dependencies = [
 
 [[package]]
 name = "naust"
-version = "0.13.1"
+version = "0.13.2"
 dependencies = [
  "acmecert-core",
  "async-trait",
@@ -1965,6 +1965,7 @@ dependencies = [
  "sha2",
  "subtle",
  "tempfile",
+ "tenant-authz",
  "thiserror 2.0.27",
  "uuid",
 ]
@@ -3065,6 +3066,16 @@ dependencies = [
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tenant-authz"
+version = "0.2.0"
+source = "git+ssh://git@gitlab.synology.kaupon.de:7999/apps/tenant-authz.git?tag=v0.2.0#5d3f920c631fbe86148cabbf84f4c472d7b4900f"
+dependencies = [
+ "serde",
+ "thiserror 1.0.69",
+ "zeroize",
 ]
 
 [[package]]

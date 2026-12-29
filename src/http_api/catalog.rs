@@ -97,7 +97,7 @@ pub async fn catalog_list(
 fn visible_repositories(
     state: &AppState,
     headers: &HeaderMap,
-    mut repos: Vec<String>,
+    repos: Vec<String>,
 ) -> Result<Vec<String>, Response> {
     match crate::auth::authorize_catalog(state, headers) {
         crate::auth::CatalogAccess::Denied => {
@@ -105,9 +105,7 @@ fn visible_repositories(
         }
         crate::auth::CatalogAccess::Full => Ok(repos),
         crate::auth::CatalogAccess::PublicOnly => {
-            let auth = state.auth_snapshot();
-            repos.retain(|name| !auth.is_repo_private(name));
-            Ok(repos)
+            Ok(state.authz_snapshot().filter_public_repos(repos))
         }
     }
 }

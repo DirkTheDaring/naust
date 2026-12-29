@@ -166,8 +166,9 @@ pub(crate) fn authorize_repo_action(
         let Ok(canonical_target) = crate::registry::CanonicalRepoName::parse(repo) else {
             return Err(errors::name_invalid().into_response());
         };
-        if naust_auth::policy::verify_direct_basic_access(
+        if naust_auth::policy::verify_direct_basic_access_with_authz(
             &auth,
+            &state.authz_snapshot(),
             basic.username(),
             basic.password(),
             &canonical_target,
@@ -218,8 +219,9 @@ pub(crate) fn allows_repo_pull(state: &AppState, headers: &HeaderMap, repo: &str
         }
     } else if let Some(Authorization(basic)) = headers.typed_get::<Authorization<Basic>>() {
         if let Ok(canonical_src) = crate::registry::CanonicalRepoName::parse(repo) {
-            naust_auth::policy::verify_direct_basic_access(
+            naust_auth::policy::verify_direct_basic_access_with_authz(
                 &auth,
+                &state.authz_snapshot(),
                 basic.username(),
                 basic.password(),
                 &canonical_src,
@@ -617,8 +619,9 @@ pub async fn require_auth_middleware(
         && let Some(Authorization(basic)) = request.headers().typed_get::<Authorization<Basic>>()
     {
         let action_str = required_action.as_str();
-        if naust_auth::policy::verify_direct_basic_access(
+        if naust_auth::policy::verify_direct_basic_access_with_authz(
             &auth,
+            &state.authz_snapshot(),
             basic.username(),
             basic.password(),
             canonical_repo,

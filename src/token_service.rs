@@ -23,6 +23,7 @@ pub enum TokenOutcome {
 
 pub struct TokenService {
     auth: Arc<RwLock<Arc<naust_auth::AuthConfig>>>,
+    authz: naust_auth::AuthzStore,
     oidc_jwks: Arc<OidcJwksCache>,
     metrics: Arc<AuthMetrics>,
 }
@@ -37,8 +38,22 @@ impl TokenService {
         oidc_jwks: Arc<OidcJwksCache>,
         metrics: Arc<AuthMetrics>,
     ) -> Self {
+        let authz = {
+            let snap = auth.read().expect("auth config rwlock poisoned");
+            naust_auth::AuthzStore::from_config(&snap)
+        };
+        Self::new_live_with_authz(auth, authz, oidc_jwks, metrics)
+    }
+
+    pub fn new_live_with_authz(
+        auth: Arc<RwLock<Arc<naust_auth::AuthConfig>>>,
+        authz: naust_auth::AuthzStore,
+        oidc_jwks: Arc<OidcJwksCache>,
+        metrics: Arc<AuthMetrics>,
+    ) -> Self {
         Self {
             auth,
+            authz,
             oidc_jwks,
             metrics,
         }
@@ -79,8 +94,13 @@ impl TokenService {
             .collect::<Vec<_>>();
         let token_scopes = sanitize_token_scopes(&scopes);
 
-        let decision =
-            match naust_auth::policy::decide_token_scopes_for_request(&auth, &token_scopes, basic) {
+        let authz = self.authz.load();
+        let decision = match naust_auth::policy::decide_token_scopes_for_request_with_authz(
+            &auth,
+            &authz,
+            &token_scopes,
+            basic,
+        ) {
                 Ok(d) => d,
                 Err(TokenRejection::Unauthorized) => {
                     self.deny("unauthorized", "");
@@ -189,8 +209,13 @@ impl TokenService {
             return outcome;
         }
 
-        let decision =
-            match naust_auth::policy::decide_token_scopes_for_request(&auth, &token_scopes, basic) {
+        let authz = self.authz.load();
+        let decision = match naust_auth::policy::decide_token_scopes_for_request_with_authz(
+            &auth,
+            &authz,
+            &token_scopes,
+            basic,
+        ) {
                 Ok(d) => d,
                 Err(TokenRejection::Unauthorized) => {
                     self.deny("unauthorized", "");

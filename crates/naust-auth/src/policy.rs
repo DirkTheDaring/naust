@@ -348,24 +348,31 @@ pub fn verify_direct_basic_access(
     repo: &CanonicalRepoName,
     action: &str,
 ) -> bool {
-    let token_scopes = [security::TokenScope {
-        typ: "repository".to_string(),
-        name: repo.as_str().to_string(),
-        actions: vec![action.to_string()],
-    }];
+    let authz = crate::authz_engine::CompiledAuthz::compile_or_fail_closed(cfg);
+    verify_direct_basic_access_with_authz(cfg, &authz, user, pass, repo, action)
+}
 
-    // 1. Try Robots
+pub fn verify_direct_basic_access_with_authz(
+    cfg: &AuthConfig,
+    authz: &crate::authz_engine::CompiledAuthz,
+    user: &str,
+    pass: &str,
+    repo: &CanonicalRepoName,
+    action: &str,
+) -> bool {
+    let cap = crate::authz_engine::OciCapability::from_exact_action(action);
+
+    // 1. Try Robots (strictly isolated as Principal::ServiceAccount)
     if cfg.robots.enabled
         && let Some(account) = cfg.robots.accounts.iter().find(|a| a.name == user)
     {
         if robot_secrets::verify_robot_secret(pass, &account.secret_hash) {
-            let granted = rbac::grant_scopes_by_prefix(&token_scopes, &account.grants);
-            return !granted.is_empty();
+            return cap.is_some_and(|c| authz.check_robot_permission(&account.name, repo, c));
         }
         return false;
     }
 
-    // 2. Try Users
+    // 2. Try Users (Principal::User + group membership)
     if cfg.users.enabled
         && let Some(account) = cfg.users.accounts.iter().find(|a| a.name == user)
     {
@@ -374,9 +381,7 @@ pub fn verify_direct_basic_access(
             return false;
         }
         if robot_secrets::verify_robot_secret(pass, &account.secret_hash) {
-            let union_grants = cfg.user_effective_grants(account);
-            let granted = rbac::grant_scopes_by_prefix(&token_scopes, &union_grants);
-            return !granted.is_empty();
+            return cap.is_some_and(|c| authz.check_user_permission(&account.name, repo, c));
         }
         return false;
     }
@@ -581,6 +586,16 @@ pub fn decide_token_scopes_for_request(
     token_scopes: &[security::TokenScope],
     basic: Option<(String, String)>,
 ) -> Result<TokenDecision, TokenRejection> {
+    let authz = crate::authz_engine::CompiledAuthz::compile_or_fail_closed(cfg);
+    decide_token_scopes_for_request_with_authz(cfg, &authz, token_scopes, basic)
+}
+
+pub fn decide_token_scopes_for_request_with_authz(
+    cfg: &AuthConfig,
+    authz: &crate::authz_engine::CompiledAuthz,
+    token_scopes: &[security::TokenScope],
+    basic: Option<(String, String)>,
+) -> Result<TokenDecision, TokenRejection> {
     let wants_push = wants_push_from_token_scopes(token_scopes);
     let wants_auth = wants_auth_from_token_scopes(cfg, token_scopes);
     let requires_auth = wants_auth || !cfg.anonymous_pull;
@@ -609,11 +624,7 @@ pub fn decide_token_scopes_for_request(
         let granted = if token_scopes.is_empty() {
             Vec::new()
         } else {
-            rbac::grant_scopes_by_prefix_with_options(
-                token_scopes,
-                &account.grants,
-                cfg.star_grants_catalog,
-            )
+            authz.intersect_robot_scopes(&account.name, token_scopes, cfg.star_grants_catalog)
         };
         if !token_scopes.is_empty() && granted.is_empty() {
             return Err(TokenRejection::Denied("action not allowed by robot policy"));
@@ -642,8 +653,6 @@ pub fn decide_token_scopes_for_request(
         && account.enabled
         && robot_secrets::verify_robot_secret(pass, &account.secret_hash)
     {
-        let union_grants = cfg.user_effective_grants(account);
-
         let non_admin_scopes: Vec<security::TokenScope> = token_scopes
             .iter()
             .filter(|s| !scope_is_registry_admin(s))
@@ -654,11 +663,7 @@ pub fn decide_token_scopes_for_request(
         let mut granted = if non_admin_scopes.is_empty() {
             Vec::new()
         } else {
-            rbac::grant_scopes_by_prefix_with_options(
-                &non_admin_scopes,
-                &union_grants,
-                cfg.star_grants_catalog,
-            )
+            authz.intersect_user_scopes(&account.name, &non_admin_scopes, cfg.star_grants_catalog)
         };
 
         if wants_admin {

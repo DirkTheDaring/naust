@@ -632,10 +632,12 @@ where
     let auth = Arc::new(naust_auth::AuthConfig::from(config.as_ref()));
     let auth_metrics = Arc::new(AuthMetrics::default());
     let auth_live = Arc::new(std::sync::RwLock::new(auth.clone()));
+    let authz = naust_auth::AuthzStore::from_config(&auth);
     let auth_admin = if config.admin_api.auth_management_enabled {
-        let svc = crate::auth_admin::ManagedAuthService::open_or_seed(
+        let svc = crate::auth_admin::ManagedAuthService::open_or_seed_with_authz(
             config.admin_api.auth_state_path.clone(),
             auth_live.clone(),
+            authz.clone(),
             auth_metrics.clone(),
         )
         .map_err(|msg| {
@@ -767,6 +769,7 @@ where
         )),
         auth: auth.clone(),
         auth_live: auth_live.clone(),
+        authz: authz.clone(),
         auth_admin,
         proxy_live,
         proxy_admin,
@@ -774,8 +777,9 @@ where
         project_admin,
         lifecycle,
         audit_log,
-        token_svc: Arc::new(crate::token_service::TokenService::new_live(
+        token_svc: Arc::new(crate::token_service::TokenService::new_live_with_authz(
             auth_live,
+            authz,
             oidc_jwks,
             auth_metrics.clone(),
         )),
@@ -864,11 +868,13 @@ pub(crate) fn build_test_app_state(
     let auth = Arc::new(naust_auth::AuthConfig::from(cfg.as_ref()));
     let auth_metrics = Arc::new(AuthMetrics::default());
     let auth_live = Arc::new(std::sync::RwLock::new(auth.clone()));
+    let authz = naust_auth::AuthzStore::from_config(&auth);
     let auth_admin = if cfg.admin_api.auth_management_enabled {
         Some(Arc::new(
-            crate::auth_admin::ManagedAuthService::open_or_seed(
+            crate::auth_admin::ManagedAuthService::open_or_seed_with_authz(
                 cfg.admin_api.auth_state_path.clone(),
                 auth_live.clone(),
+                authz.clone(),
                 auth_metrics.clone(),
             )
             .expect("managed auth store in test"),
@@ -951,6 +957,7 @@ pub(crate) fn build_test_app_state(
         )),
         auth: auth.clone(),
         auth_live: auth_live.clone(),
+        authz: authz.clone(),
         auth_admin,
         proxy_live,
         proxy_admin,
@@ -958,8 +965,9 @@ pub(crate) fn build_test_app_state(
         project_admin,
         lifecycle,
         audit_log,
-        token_svc: Arc::new(crate::token_service::TokenService::new_live(
+        token_svc: Arc::new(crate::token_service::TokenService::new_live_with_authz(
             auth_live,
+            authz,
             oidc_jwks,
             auth_metrics.clone(),
         )),

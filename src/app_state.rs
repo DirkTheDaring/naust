@@ -149,6 +149,8 @@ pub struct AppState {
     pub auth: Arc<naust_auth::AuthConfig>,
     /// Live-reloadable RBAC/auth configuration snapshot (Horizon 3, updated on SIGHUP).
     pub auth_live: Arc<std::sync::RwLock<Arc<naust_auth::AuthConfig>>>,
+    /// Pre-compiled `tenant-authz` authorization snapshot kept in atomic lockstep with `auth_live`.
+    pub authz: naust_auth::AuthzStore,
     pub auth_metrics: Arc<AuthMetrics>,
     pub ref_index: Option<Arc<dyn crate::ref_index_port::RefIndexPort>>,
     pub gc_service: Option<Arc<gc_service::GcService>>,
@@ -208,7 +210,12 @@ impl AppState {
             .unwrap_or_else(|_| Arc::clone(&self.auth))
     }
 
+    pub fn authz_snapshot(&self) -> Arc<naust_auth::CompiledAuthz> {
+        self.authz.load()
+    }
+
     pub fn reload_auth(&self, new_auth: Arc<naust_auth::AuthConfig>) {
+        self.authz.replace_from_config(&new_auth);
         if let Ok(mut guard) = self.auth_live.write() {
             *guard = new_auth;
         }

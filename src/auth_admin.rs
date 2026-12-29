@@ -18,7 +18,7 @@ use naust_auth::policy::{
 use naust_auth::rbac::{Grant, RbacRepoPattern, validate_grants};
 use naust_auth::robot_secrets::hash_robot_secret;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -254,6 +254,7 @@ struct ManagedAuthDocument {
 pub struct ManagedAuthService {
     path: PathBuf,
     auth_live: Arc<RwLock<Arc<AuthConfig>>>,
+    authz: naust_auth::AuthzStore,
     metrics: Arc<AuthMetrics>,
     state: Mutex<ManagedAuthDocument>,
 }
@@ -563,11 +564,26 @@ async fn hash_password_blocking(secret: String) -> Result<String, AuthAdminError
 }
 
 impl ManagedAuthService {
-    /// Opens an existing `auth.managed.toml` (failing closed if corrupt) or seeds it
-    /// from the initial `AuthConfig` when missing, then overlays it onto `auth_live`.
     pub fn open_or_seed(
         path: PathBuf,
         auth_live: Arc<RwLock<Arc<AuthConfig>>>,
+        metrics: Arc<AuthMetrics>,
+    ) -> Result<Self, String> {
+        let base_auth = auth_live
+            .read()
+            .map(|g| Arc::clone(&*g))
+            .map_err(|_| "auth_live lock poisoned".to_string())?;
+        let authz = naust_auth::AuthzStore::from_config(&base_auth);
+        Self::open_or_seed_with_authz(path, auth_live, authz, metrics)
+    }
+
+    /// Opens an existing `auth.managed.toml` (failing closed if corrupt) or seeds it
+    /// from the initial `AuthConfig` when missing, then overlays it onto both
+    /// `auth_live` and the shared `tenant-authz` [`naust_auth::AuthzStore`].
+    pub fn open_or_seed_with_authz(
+        path: PathBuf,
+        auth_live: Arc<RwLock<Arc<AuthConfig>>>,
+        authz: naust_auth::AuthzStore,
         metrics: Arc<AuthMetrics>,
     ) -> Result<Self, String> {
         let base_auth = auth_live
@@ -611,6 +627,9 @@ impl ManagedAuthService {
         };
 
         let merged = apply_document_to_auth(&doc, &base_auth)?;
+        let compiled = naust_auth::CompiledAuthz::compile(&merged)
+            .map_err(|e| format!("failed to compile authorization policy: {e}"))?;
+        authz.replace(compiled);
         if let Ok(mut guard) = auth_live.write() {
             *guard = Arc::new(merged);
         }
@@ -618,6 +637,7 @@ impl ManagedAuthService {
         Ok(Self {
             path,
             auth_live,
+            authz,
             metrics,
             state: Mutex::new(doc),
         })
@@ -636,6 +656,9 @@ impl ManagedAuthService {
         let doc: ManagedAuthDocument = toml::from_str(&raw)
             .map_err(|e| format!("failed to parse managed auth state {}: {e}", self.path.display()))?;
         let merged = apply_document_to_auth(&doc, static_base)?;
+        let compiled = naust_auth::CompiledAuthz::compile(&merged)
+            .map_err(|e| format!("failed to compile authorization policy: {e}"))?;
+        self.authz.replace(compiled);
         *guard = doc;
         Ok(merged)
     }
@@ -656,12 +679,15 @@ impl ManagedAuthService {
         prune_revocations(doc, base_auth.token_ttl_secs);
         doc.revision = doc.revision.saturating_add(1);
 
-        // Validate full AuthConfig before touching disk.
+        // Validate full AuthConfig AND compiled tenant-authz policy before touching disk.
         let next_auth = apply_document_to_auth(doc, &base_auth)
             .map_err(AuthAdminError::BadRequest)?;
+        let compiled = naust_auth::CompiledAuthz::compile(&next_auth)
+            .map_err(|e| AuthAdminError::BadRequest(format!("invalid authorization policy: {e}")))?;
 
         write_atomic_toml(&self.path, doc).map_err(AuthAdminError::Internal)?;
 
+        self.authz.replace(compiled);
         if let Ok(mut guard) = self.auth_live.write() {
             *guard = Arc::new(next_auth);
         }
@@ -1269,74 +1295,62 @@ impl ManagedAuthService {
             .map_err(|_| AuthAdminError::Internal("auth_live lock poisoned".to_string()))?;
 
         let (is_private, source) = auth.repo_visibility(&prefix);
-        let probe_repo = format!("{prefix}/_probe");
+        let authz = self.authz.load();
+        let report = authz
+            .inspect_prefix_access(&prefix)
+            .map_err(|e| AuthAdminError::BadRequest(format!("invalid prefix '{prefix}': {e}")))?;
 
-        let actions_for_grants = |grants: &[Grant]| -> Vec<String> {
-            let mut set = std::collections::BTreeSet::new();
-            for g in grants {
-                let matches = match &g.repo_pattern {
-                    RbacRepoPattern::All => true,
-                    RbacRepoPattern::Namespace(p) => {
-                        let ps = p.as_str();
-                        prefix == ps
-                            || prefix.starts_with(&format!("{ps}/"))
-                            || probe_repo.starts_with(&format!("{ps}/"))
-                    }
-                    RbacRepoPattern::Exact(e) => e.as_str() == prefix,
-                };
-                if matches {
-                    for a in &g.actions {
-                        if a == "*" {
-                            set.insert("pull".to_string());
-                            set.insert("push".to_string());
-                            set.insert("delete".to_string());
-                        } else {
-                            set.insert(a.clone());
-                        }
-                    }
+        let format_caps = |caps: &std::collections::HashSet<naust_auth::OciCapability>| -> Vec<String> {
+            let mut out = Vec::new();
+            for c in naust_auth::OciCapability::ALL {
+                if caps.contains(&c) {
+                    out.push(c.as_str().to_string());
                 }
             }
-            set.into_iter().collect()
+            out.sort();
+            out
         };
 
-        let mut groups_out = Vec::new();
-        let mut group_actions_map: HashMap<String, Vec<String>> = HashMap::new();
-        for g in &auth.users.groups {
-            let acts = actions_for_grants(&g.grants);
-            if !acts.is_empty() {
-                group_actions_map.insert(g.name.clone(), acts.clone());
-                groups_out.push(AccessGroupEntry {
-                    name: g.name.clone(),
-                    actions: acts,
-                });
-            }
-        }
+        let mut groups_out: Vec<AccessGroupEntry> = report
+            .groups
+            .iter()
+            .filter_map(|(name, caps)| {
+                let acts = format_caps(caps);
+                if acts.is_empty() {
+                    None
+                } else {
+                    Some(AccessGroupEntry {
+                        name: name.clone(),
+                        actions: acts,
+                    })
+                }
+            })
+            .collect();
         groups_out.sort_by(|a, b| a.name.cmp(&b.name));
 
         let mut users_out = Vec::new();
-        for u in &auth.users.accounts {
-            let mut combined = std::collections::BTreeSet::new();
-            for a in actions_for_grants(&u.grants) {
-                combined.insert(a);
+        for (uname, caps) in &report.users {
+            let acts = format_caps(caps);
+            if acts.is_empty() {
+                continue;
             }
-            let mut via_groups = Vec::new();
-            for gname in &u.groups {
-                if let Some(acts) = group_actions_map.get(gname) {
-                    via_groups.push(gname.clone());
-                    for a in acts {
-                        combined.insert(a.clone());
-                    }
-                }
-            }
+            let account = auth.users.accounts.iter().find(|u| &u.name == uname);
+            let mut via_groups: Vec<String> = account
+                .map(|u| {
+                    u.groups
+                        .iter()
+                        .filter(|g| report.groups.contains_key(*g))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
             via_groups.sort();
-            if !combined.is_empty() {
-                users_out.push(AccessUserEntry {
-                    name: u.name.clone(),
-                    enabled: u.enabled,
-                    actions: combined.into_iter().collect(),
-                    via_groups,
-                });
-            }
+            users_out.push(AccessUserEntry {
+                name: uname.clone(),
+                enabled: account.is_none_or(|u| u.enabled),
+                actions: acts,
+                via_groups,
+            });
         }
         users_out.sort_by(|a, b| a.name.cmp(&b.name));
 
