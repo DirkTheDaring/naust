@@ -456,7 +456,139 @@ impl ManagedProjectService {
                 "seeded managed projects state from existing storage namespaces"
             );
         }
-        Ok(Self { store })
+
+        let svc = Self { store };
+        // Also reconcile any unmanaged storage namespaces that appeared while
+        // `projects.managed.toml` already existed (e.g. from prior pushes or
+        // while project management was temporarily disabled).
+        if let Err(err) = svc.reconcile_existing_namespaces(existing_repos) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to reconcile unmanaged storage namespaces on startup"
+            );
+        }
+        Ok(svc)
+    }
+
+    fn reconcile_existing_namespaces(&self, existing_repos: &[String]) -> Result<usize, String> {
+        let mut doc = self.lock_state().map_err(|e| e.to_string())?;
+        let mut missing: Vec<String> = count_repos_by_project(existing_repos)
+            .into_keys()
+            .filter(|o| validate_project_name(o).is_ok())
+            .filter(|o| !doc.projects.iter().any(|p| p.name == *o))
+            .collect();
+        if missing.is_empty() {
+            return Ok(0);
+        }
+        missing.sort();
+        missing.dedup();
+        let now = now_rfc3339();
+        let mut candidate = doc.clone();
+        let default_quota = candidate.policies.default_project_storage_quota_bytes;
+        for name in &missing {
+            candidate.projects.push(StoredProject {
+                name: name.clone(),
+                description: String::new(),
+                created_by: "system:backfill".to_string(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                storage_quota_bytes: default_quota,
+                immutability_rules: Vec::new(),
+                retention: RetentionPolicyConfig::default(),
+            });
+        }
+        let rev = self
+            .commit_locked(&mut candidate)
+            .map_err(|e| e.to_string())?;
+        *doc = candidate;
+        tracing::info!(
+            reconciled_projects = missing.len(),
+            projects = ?missing,
+            revision = rev,
+            "adopted unmanaged storage namespaces into managed projects state"
+        );
+        Ok(missing.len())
+    }
+
+    /// Ensures a pushed multi-segment namespace (`<project>/<repo>`) exists as a
+    /// Managed Project when `require_explicit_project = false`, so authorized
+    /// pushes never create orphaned namespaces invisible to `/_admin/projects`.
+    ///
+    /// Returns `Ok(Some(revision))` if a new project was created, or `Ok(None)`
+    /// if the project already existed (idempotent under concurrent pushes).
+    pub fn ensure_project_for_push(
+        &self,
+        project: &str,
+        actor: &str,
+        auth_live: &RwLock<Arc<AuthConfig>>,
+        auth_admin: Option<&ManagedAuthService>,
+    ) -> Result<Option<u64>, ProjectAdminError> {
+        let name = validate_project_name(project)?;
+        let mut doc = self.lock_state()?;
+        if doc.projects.iter().any(|p| p.name == name) {
+            return Ok(None);
+        }
+
+        let effective_vis = match doc.policies.default_project_visibility {
+            DefaultProjectVisibility::Public => Some(true),
+            DefaultProjectVisibility::Private => Some(false),
+            DefaultProjectVisibility::Inherit => None,
+        };
+
+        let mut touched_auth = false;
+        if let (Some(vis), Some(aa)) = (effective_vis, auth_admin) {
+            let already_explicit = auth_live.read().ok().is_some_and(|a| {
+                a.repo_visibility(&name).1 != naust_auth::policy::VisibilitySource::Inherited
+            });
+            if !already_explicit {
+                aa.set_visibility_sync(
+                    actor,
+                    SetVisibilityInput {
+                        prefix: name.clone(),
+                        public_pull: Some(vis),
+                    },
+                    None,
+                )?;
+                touched_auth = true;
+            }
+        }
+
+        let now = now_rfc3339();
+        let mut candidate = doc.clone();
+        candidate.projects.push(StoredProject {
+            name: name.clone(),
+            description: String::new(),
+            created_by: actor.to_string(),
+            created_at: now.clone(),
+            updated_at: now,
+            storage_quota_bytes: candidate.policies.default_project_storage_quota_bytes,
+            immutability_rules: Vec::new(),
+            retention: RetentionPolicyConfig::default(),
+        });
+
+        let rev = match self.commit_locked(&mut candidate) {
+            Ok(r) => r,
+            Err(err) => {
+                if let Some(aa) = auth_admin
+                    && touched_auth
+                {
+                    let _ = aa.cleanup_project_auth_state(actor, &name);
+                }
+                return Err(err);
+            }
+        };
+        *doc = candidate;
+
+        tracing::info!(
+            event = "admin_project_mutation",
+            actor,
+            action = "auto_create_project_on_push",
+            target = %name,
+            revision = rev,
+            "auto-registered pushed namespace as managed project"
+        );
+        Ok(Some(rev))
     }
 
     /// Re-reads and validates `projects.managed.toml` on Unix `SIGHUP` (fail-closed).

@@ -1261,4 +1261,142 @@ mod tests {
         assert!(ops.contains(&"admin.project_create"));
         assert!(ops.contains(&"admin.project_delete"));
     }
+
+    #[tokio::test]
+    async fn push_auto_creates_managed_project_and_startup_reconciles_unmanaged_namespaces() {
+        use sha2::Digest as _;
+        let (app, state, dir) = setup_projects_app().await;
+        let admin_auth = basic_header("dietmar", "admin-pw");
+
+        // By default require_explicit_project = false, default_project_visibility = private.
+        // Push directly to a brand-new namespace "charts/mychart" without creating project "charts" first.
+        let cfg_bytes = br#"{"architecture":"amd64","os":"linux"}"#;
+        let cfg_digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(cfg_bytes)));
+        let init_u = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/charts/mychart/blobs/uploads/")
+                    .header(header::AUTHORIZATION, &admin_auth)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(init_u.status(), StatusCode::ACCEPTED);
+        let loc = init_u
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let put_b = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("{loc}&digest={cfg_digest}"))
+                    .header(header::AUTHORIZATION, &admin_auth)
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .body(Body::from(cfg_bytes.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_b.status(), StatusCode::CREATED);
+
+        let manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": cfg_digest,
+                "size": cfg_bytes.len()
+            },
+            "layers": []
+        });
+        let put_m = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/v2/charts/mychart/manifests/1.0.0")
+                    .header(header::AUTHORIZATION, &admin_auth)
+                    .header(
+                        header::CONTENT_TYPE,
+                        "application/vnd.oci.image.manifest.v1+json",
+                    )
+                    .body(Body::from(serde_json::to_vec(&manifest).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_m.status(), StatusCode::CREATED);
+
+        // "charts" must IMMEDIATELY appear in GET /_admin/projects with default private visibility!
+        let list = read_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/_admin/projects")
+                        .header(header::AUTHORIZATION, &admin_auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let charts = list["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "charts")
+            .expect("pushed namespace 'charts' must be auto-registered in /_admin/projects");
+        assert_eq!(charts["public_pull"], false);
+        assert_eq!(charts["visibility_source"], "explicit_private");
+
+        // Admin can immediately update visibility/permissions on the auto-created project
+        let patch_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/_admin/projects/charts")
+                    .header(header::AUTHORIZATION, &admin_auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"public_pull":true,"description":"Helm charts"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_resp.status(), StatusCode::OK);
+        let patched = read_json(patch_resp).await;
+        assert_eq!(patched["project"]["public_pull"], true);
+        assert_eq!(patched["project"]["description"], "Helm charts");
+
+        // Startup reconciliation: reopening an EXISTING projects.managed.toml with an extra
+        // unmanaged namespace ("nvidia/cuda") automatically adopts "nvidia" into projects.managed.toml!
+        let project_state_path = dir.path().join("projects.managed.toml");
+        let fresh_live = Arc::new(std::sync::RwLock::new(Arc::new(
+            crate::project_admin::ProjectLiveState::default(),
+        )));
+        let reopened = crate::project_admin::ManagedProjectService::open_or_seed(
+            project_state_path,
+            &["charts/mychart".to_string(), "nvidia/cuda".to_string()],
+            fresh_live.clone(),
+        )
+        .expect("reopen with reconciliation");
+        assert!(fresh_live.read().unwrap().contains_project("charts"));
+        assert!(
+            fresh_live.read().unwrap().contains_project("nvidia"),
+            "startup reconciliation must adopt unmanaged storage namespaces"
+        );
+        drop(reopened);
+        let _ = state;
+    }
 }
