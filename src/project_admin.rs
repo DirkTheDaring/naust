@@ -698,6 +698,111 @@ impl ManagedProjectService {
         Ok(Some(rev))
     }
 
+    /// Ensures a managed project exists for every concrete top-level namespace
+    /// referenced by a robot's grant prefixes (e.g. `"knative/"`, `"knative/app"`).
+    ///
+    /// Skips wildcard/glob prefixes (e.g. `"*"`, `"team-*"`), invalid project names,
+    /// and names that collide with an active pull-through proxy `path_prefix`.
+    /// Uses [`Self::register_project_locked`] so `default_project_visibility`,
+    /// `default_project_storage_quota_bytes`, `max_projects`, and `project_admin -> auth_admin`
+    /// lock ordering are enforced identically to explicit project creation.
+    ///
+    /// Returns the list of newly created project names (empty if all already existed).
+    pub fn ensure_projects_for_grants(
+        &self,
+        grant_prefixes: &[String],
+        actor: &str,
+        auth_live: &RwLock<Arc<AuthConfig>>,
+        auth_admin: Option<&ManagedAuthService>,
+        proxy_live: &RwLock<Arc<ProxyLiveState>>,
+    ) -> Result<Vec<String>, ProjectAdminError> {
+        let mut candidates = std::collections::BTreeSet::new();
+        for prefix in grant_prefixes {
+            let trimmed = prefix.trim().trim_start_matches('/');
+            let first_seg = trimmed.split('/').next().unwrap_or("");
+            if first_seg.is_empty() || first_seg.contains('*') {
+                continue;
+            }
+            if let Ok(valid_name) = validate_project_name(first_seg) {
+                candidates.insert(valid_name);
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let proxy_prefixes: std::collections::HashSet<String> = proxy_live
+            .read()
+            .ok()
+            .map(|pl| {
+                pl.upstreams
+                    .iter()
+                    .filter_map(|u| u.path_prefix.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut doc = self.lock_state()?;
+        let mut created = Vec::new();
+        for name in candidates {
+            if doc.projects.iter().any(|p| p.name == name) {
+                continue;
+            }
+            if proxy_prefixes.contains(&name) {
+                tracing::debug!(
+                    project = %name,
+                    actor,
+                    "skipping auto-project creation for grant matching proxy path_prefix"
+                );
+                continue;
+            }
+            if doc.projects.len() >= doc.policies.max_projects {
+                tracing::warn!(
+                    project = %name,
+                    max_projects = doc.policies.max_projects,
+                    actor,
+                    "cannot auto-create project for robot grant: global max_projects quota reached"
+                );
+                break;
+            }
+
+            let desired_visibility = match doc.policies.default_project_visibility {
+                DefaultProjectVisibility::Public => Some(true),
+                DefaultProjectVisibility::Private => Some(false),
+                DefaultProjectVisibility::Inherit => None,
+            }
+            .filter(|_| {
+                auth_admin.is_some()
+                    && !auth_live.read().ok().is_some_and(|a| {
+                        a.repo_visibility(&name).1
+                            != naust_auth::policy::VisibilitySource::Inherited
+                    })
+            });
+
+            let (rev, _stored) = self.register_project_locked(
+                &mut doc,
+                &name,
+                String::new(),
+                actor,
+                desired_visibility,
+                None,
+                auth_admin,
+            )?;
+
+            tracing::info!(
+                event = "admin_project_mutation",
+                actor,
+                action = "auto_create_project_on_robot_grant",
+                target = %name,
+                revision = rev,
+                "auto-registered managed project for robot grant"
+            );
+            created.push(name);
+        }
+
+        Ok(created)
+    }
+
     /// Re-reads and validates `projects.managed.toml` on Unix `SIGHUP` (fail-closed).
     pub fn reload_from_disk(&self) -> Result<(), String> {
         self.store.reload_from_disk()

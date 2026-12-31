@@ -1454,4 +1454,167 @@ mod tests {
         drop(reopened);
         let _ = state;
     }
+
+    #[tokio::test]
+    async fn robot_creation_and_update_auto_creates_missing_projects() {
+        let (app, state, _dir) = setup_projects_app().await;
+        let admin_auth = basic_header("dietmar", "admin-pw");
+
+        // Enable require_explicit_project = true and default_project_visibility = "private"
+        let pol_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/_admin/policies")
+                    .header(header::AUTHORIZATION, &admin_auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "project_creation_policy": "admins_only",
+                            "project_creation_groups": [],
+                            "require_explicit_project": true,
+                            "default_project_visibility": "private",
+                            "allow_root_level_repos": true,
+                            "max_projects": 100,
+                            "max_projects_per_user": 10
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pol_resp.status(), StatusCode::OK);
+
+        // Register a proxy with path_prefix "dockerhub" so we verify collision skipping
+        let proxy_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/_admin/proxy/upstreams")
+                    .header(header::AUTHORIZATION, &admin_auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "id": "dockerhub",
+                            "base_url": "https://registry-1.docker.io",
+                            "path_prefix": "dockerhub"
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(proxy_resp.status(), StatusCode::CREATED);
+
+        // 1. Create robot with grants for nonexistent project "knative/", wildcard "*", and proxy "dockerhub/"
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/_admin/robots")
+                    .header(header::AUTHORIZATION, &admin_auth)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "name": "knative",
+                            "grants": [
+                                { "repo_prefix": "knative/", "actions": ["pull", "push"] },
+                                { "repo_prefix": "*", "actions": ["pull"] },
+                                { "repo_prefix": "dockerhub/", "actions": ["pull"] }
+                            ]
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let etag_after_create = create_resp
+            .headers()
+            .get(header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let created_json = read_json(create_resp).await;
+        assert_eq!(
+            etag_after_create,
+            format!("\"{}\"", created_json["revision"].as_u64().unwrap()),
+            "ETag must reflect post-visibility-mutation auth revision"
+        );
+
+        // Verify "knative" was auto-created as a private managed project, while "*" and "dockerhub" were NOT
+        let list = read_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/_admin/projects")
+                        .header(header::AUTHORIZATION, &admin_auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let projects = list["projects"].as_array().unwrap();
+        let knative = projects
+            .iter()
+            .find(|p| p["name"] == "knative")
+            .expect("robot grant 'knative/' must auto-create managed project 'knative'");
+        assert_eq!(knative["public_pull"], false);
+        assert_eq!(knative["visibility_source"], "explicit_private");
+        assert!(!projects.iter().any(|p| p["name"] == "dockerhub"));
+        assert!(!projects.iter().any(|p| p["name"] == "*"));
+
+        // 2. Follow-up PATCH /_admin/robots/knative using the returned ETag must succeed (not 412)
+        //    and auto-create "tekton" from the new grant!
+        let update_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/_admin/robots/knative")
+                    .header(header::AUTHORIZATION, &admin_auth)
+                    .header(header::IF_MATCH, &etag_after_create)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "grants": [
+                                { "repo_prefix": "knative/", "actions": ["pull", "push"] },
+                                { "repo_prefix": "tekton/pipelines", "actions": ["pull", "push"] }
+                            ]
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(update_resp.status(), StatusCode::OK);
+
+        let list2 = read_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/_admin/projects")
+                        .header(header::AUTHORIZATION, &admin_auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let projects2 = list2["projects"].as_array().unwrap();
+        assert!(projects2.iter().any(|p| p["name"] == "knative"));
+        assert!(projects2.iter().any(|p| p["name"] == "tekton"));
+        let _ = state;
+    }
 }

@@ -1214,6 +1214,10 @@ impl ManagedAuthService {
         Ok(rev)
     }
 
+    pub fn current_revision(&self) -> u64 {
+        self.state.lock().expect("managed auth state lock").revision
+    }
+
     pub async fn list_robots(&self) -> (u64, Vec<RobotDto>) {
         let doc = self.state.lock().expect("managed auth state lock");
         let mut out: Vec<RobotDto> = doc

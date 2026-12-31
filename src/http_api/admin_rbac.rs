@@ -401,6 +401,66 @@ pub async fn list_robots(
     with_optional_link(resp, link)
 }
 
+async fn ensure_projects_for_robot_grants(
+    state: &AppState,
+    headers: &HeaderMap,
+    extensions: &axum::http::Extensions,
+    actor: &str,
+    grant_prefixes: Vec<String>,
+) {
+    let Some(proj_svc) = state.project_admin.clone() else {
+        return;
+    };
+    if grant_prefixes.is_empty() {
+        return;
+    }
+    let auth_live = state.auth_live.clone();
+    let auth_admin = state.auth_admin.clone();
+    let proxy_live = state.proxy_live.clone();
+    let actor_owned = actor.to_string();
+
+    let result = tokio::task::spawn_blocking(move || {
+        proj_svc.ensure_projects_for_grants(
+            &grant_prefixes,
+            &actor_owned,
+            &auth_live,
+            auth_admin.as_deref(),
+            &proxy_live,
+        )
+    })
+    .await;
+
+    match result {
+        Ok(Ok(created)) => {
+            for project_name in created {
+                record_admin_audit(
+                    state,
+                    headers,
+                    extensions,
+                    crate::audit_log::AuditOperation::AdminProjectCreate,
+                    actor,
+                    Some(project_name.clone()),
+                    Some(format!("project:{project_name}")),
+                );
+            }
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                actor,
+                error = ?err,
+                "failed to auto-create managed project(s) for robot grants"
+            );
+        }
+        Err(join_err) => {
+            tracing::error!(
+                actor,
+                error = %join_err,
+                "blocking task panicked while auto-creating managed project(s) for robot grants"
+            );
+        }
+    }
+}
+
 pub async fn create_robot(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -411,11 +471,15 @@ pub async fn create_robot(
         Ok(v) => v,
         Err(r) => return r,
     };
+    let grant_prefixes: Vec<String> = input.grants.iter().map(|g| g.repo_prefix.clone()).collect();
     match svc
         .create_robot(&actor, input, if_match_header(&headers))
         .await
     {
-        Ok((rev, robot)) => {
+        Ok((_rev, robot)) => {
+            ensure_projects_for_robot_grants(&state, &headers, &extensions, &actor, grant_prefixes)
+                .await;
+            let rev = svc.current_revision();
             record_admin_audit(
                 &state,
                 &headers,
@@ -447,11 +511,29 @@ pub async fn update_robot(
         Err(r) => return r,
     };
     let is_rotate = input.rotate_secret.unwrap_or(false);
+    let grant_prefixes: Vec<String> = input
+        .grants
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|g| g.repo_prefix.clone())
+        .collect();
     match svc
         .update_robot(&actor, &name, input, if_match_header(&headers))
         .await
     {
-        Ok((rev, robot)) => {
+        Ok((_rev, robot)) => {
+            if !grant_prefixes.is_empty() {
+                ensure_projects_for_robot_grants(
+                    &state,
+                    &headers,
+                    &extensions,
+                    &actor,
+                    grant_prefixes,
+                )
+                .await;
+            }
+            let rev = svc.current_revision();
             let op = if is_rotate {
                 crate::audit_log::AuditOperation::AdminRobotRotate
             } else {
