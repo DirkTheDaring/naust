@@ -54,7 +54,7 @@ uuid = { version = "1", features = ["v4"] }
 
 [package]
 name = "naust"
-version = "0.13.11"
+version = "0.13.12"
 edition = "2024"
 description = "Naust — a self-hostable OCI/Docker container registry (Old Norse: the boathouse where vessels are stored)"
 license = "MIT"

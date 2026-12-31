@@ -2,11 +2,14 @@ use crate::{AppState, http_api::errors, http_api::handlers::registry_headers, se
 use axum::{
     body::Body,
     extract::{RawQuery, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
 };
 use headers::{Authorization, HeaderMapExt, authorization::Basic};
 use url::form_urlencoded;
+
+/// Maximum accepted body size for `POST /token` (`application/x-www-form-urlencoded`).
+const MAX_TOKEN_FORM_BODY_BYTES: usize = 64 * 1024;
 
 pub use naust_auth::policy::{
     TokenDecision, TokenRejection, parse_scopes, sanitize_token_scopes, service_param_is_valid,
@@ -62,12 +65,18 @@ pub fn issue_token(
 
 pub async fn token(
     State(state): State<AppState>,
+    method: Method,
     raw_query: RawQuery,
     headers: HeaderMap,
+    body: Body,
 ) -> Response {
     // Parse (transport concern) …
     let mut service_param: Option<String> = None;
     let mut scopes_raw: Vec<String> = Vec::new();
+    let mut grant_type: Option<String> = None;
+    let mut form_username: Option<String> = None;
+    let mut form_password: Option<String> = None;
+
     let raw = raw_query.0.unwrap_or_default();
     for (k, v) in form_urlencoded::parse(raw.as_bytes()) {
         if k == "service" {
@@ -76,9 +85,63 @@ pub async fn token(
             scopes_raw.push(v.into_owned());
         }
     }
-    let basic = headers
+
+    // Docker Distribution OAuth2 token spec (`POST /token` with
+    // `application/x-www-form-urlencoded` body, used by containerd / Helm / ORAS):
+    // reads `service`, `scope`, `grant_type`, `username`, and `password` from the
+    // request body when present.
+    if method == Method::POST {
+        let bytes = match axum::body::to_bytes(body, MAX_TOKEN_FORM_BODY_BYTES).await {
+            Ok(b) => b,
+            Err(_) => {
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    registry_headers(),
+                    Body::empty(),
+                )
+                    .into_response();
+            }
+        };
+        if !bytes.is_empty() {
+            for (k, v) in form_urlencoded::parse(&bytes) {
+                match k.as_ref() {
+                    "service" => service_param = Some(v.into_owned()),
+                    "scope" => scopes_raw.push(v.into_owned()),
+                    "grant_type" => grant_type = Some(v.into_owned()),
+                    "username" => form_username = Some(v.into_owned()),
+                    "password" => form_password = Some(v.into_owned()),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Reject unsupported OAuth2 grant types (e.g. `refresh_token`) instead of
+    // falling through to an anonymous zero-scope token.
+    if let Some(gt) = grant_type.as_deref()
+        && !gt.eq_ignore_ascii_case("password")
+    {
+        return token_unauthorized();
+    }
+
+    let mut basic = headers
         .typed_get::<Authorization<Basic>>()
         .map(|Authorization(b)| (b.username().to_string(), b.password().to_string()));
+    if basic.is_none()
+        && let Some(u) = form_username
+    {
+        basic = Some((u, form_password.unwrap_or_default()));
+    }
+
+    // `grant_type=password` MUST supply credentials (Basic header or form fields).
+    if grant_type
+        .as_deref()
+        .is_some_and(|gt| gt.eq_ignore_ascii_case("password"))
+        && basic.is_none()
+    {
+        return token_unauthorized();
+    }
+
     let bearer_oidc = crate::auth::bearer_token_from_headers(&headers);
 
     // … delegate (R4/KI-26 + Horizon 3 OIDC exchange: issuance lives in TokenService) …

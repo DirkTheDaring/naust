@@ -1591,6 +1591,7 @@ async fn test_repo_named_quota_or_limited_behaves_normally() {
 /// rejection.
 #[tokio::test]
 async fn token_endpoint_increments_auth_metrics() {
+    use axum::body::Body;
     use axum::extract::RawQuery;
 
     let mut cfg = minimal_config_for_token_tests();
@@ -1605,10 +1606,12 @@ async fn token_endpoint_increments_auth_metrics() {
     // Anonymous pull-scope request: issued.
     let resp = crate::http_api::auth_token::token(
         State(state.clone()),
+        http::Method::GET,
         RawQuery(Some(
             "service=naust&scope=repository:library/app:pull".to_string(),
         )),
         HeaderMap::new(),
+        Body::empty(),
     )
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
@@ -1617,12 +1620,100 @@ async fn token_endpoint_increments_auth_metrics() {
     // Wrong service: denied.
     let resp = crate::http_api::auth_token::token(
         State(state.clone()),
+        http::Method::GET,
         RawQuery(Some("service=wrong-service".to_string())),
         HeaderMap::new(),
+        Body::empty(),
     )
     .await;
     assert_ne!(resp.status(), StatusCode::OK);
     assert_eq!(state.auth_metrics.token_denied_total(), 1);
+}
+
+#[tokio::test]
+async fn post_token_oauth2_password_grant_parses_form_body() {
+    use axum::body::Body;
+    use axum::extract::RawQuery;
+
+    let mut cfg = minimal_config_for_token_tests();
+    cfg.anonymous_pull = true;
+    cfg.robots.enabled = true;
+    let hash = naust_auth::robot_secrets::hash_robot_secret("s3cr3t-pass").unwrap();
+    cfg.robots.accounts.push(naust_auth::RobotAccountConfig {
+        name: "knative".to_string(),
+        secret_hash: naust_auth::SecretString::new(hash),
+        enabled: true,
+        expires_at_unix: None,
+        max_ttl_secs: None,
+        grants: vec![naust_auth::rbac::Grant {
+            repo_pattern: naust_auth::rbac::RbacRepoPattern::parse("knative/").unwrap(),
+            actions: vec!["pull".to_string(), "push".to_string()],
+        }],
+    });
+
+    let cfg = Arc::new(cfg);
+    let storage = Arc::new(crate::storage::fs::FsStorage::new(
+        cfg.fs_root.clone(),
+        cfg.max_upload_bytes,
+    ));
+    let state = test_app_state(cfg, storage, None);
+
+    // 1. Valid OAuth2 POST /token (exact flow used by Helm / containerd)
+    let form = "grant_type=password&service=naust&scope=repository%3Aknative%2Fknative-operator%3Apush&client_id=containerd-client&username=knative&password=s3cr3t-pass";
+    let resp = crate::http_api::auth_token::token(
+        State(state.clone()),
+        http::Method::POST,
+        RawQuery(None),
+        HeaderMap::new(),
+        Body::from(form),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert!(json.get("access_token").and_then(|v| v.as_str()).is_some());
+    let scopes = json.get("access").and_then(|v| v.as_array()).unwrap();
+    assert_eq!(scopes.len(), 1);
+    assert_eq!(scopes[0]["name"], "knative/knative-operator");
+    assert_eq!(scopes[0]["actions"], serde_json::json!(["push"]));
+
+    // 2. Wrong password on POST /token -> 401
+    let bad_form = "grant_type=password&service=naust&scope=repository%3Aknative%2Fknative-operator%3Apush&username=knative&password=wrong";
+    let resp = crate::http_api::auth_token::token(
+        State(state.clone()),
+        http::Method::POST,
+        RawQuery(None),
+        HeaderMap::new(),
+        Body::from(bad_form),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Unsupported grant_type=refresh_token -> 401 (never anonymous 200)
+    let refresh_form = "grant_type=refresh_token&service=naust&refresh_token=abc";
+    let resp = crate::http_api::auth_token::token(
+        State(state.clone()),
+        http::Method::POST,
+        RawQuery(None),
+        HeaderMap::new(),
+        Body::from(refresh_form),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 4. grant_type=password without credentials -> 401
+    let no_creds_form = "grant_type=password&service=naust";
+    let resp = crate::http_api::auth_token::token(
+        State(state),
+        http::Method::POST,
+        RawQuery(None),
+        HeaderMap::new(),
+        Body::from(no_creds_form),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
 
 /// KI-17: the private-name override is configuration; custom prefixes work and
