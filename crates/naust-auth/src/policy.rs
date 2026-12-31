@@ -637,7 +637,10 @@ pub fn decide_token_scopes_for_request_with_authz(
     let wants_auth = wants_auth_from_token_scopes(cfg, token_scopes);
     let requires_auth = wants_auth || !cfg.anonymous_pull;
 
-    if !requires_auth {
+    // Only issue an anonymous token when the caller did NOT supply Basic credentials.
+    // If Basic credentials ARE supplied (e.g. `helm registry login` / `docker login`
+    // with empty scope), we MUST verify them and reject invalid passwords with 401.
+    if !requires_auth && basic.is_none() {
         let scopes: Vec<security::TokenScope> = token_scopes
             .iter()
             .filter(|s| anonymous_scope_may_be_issued(cfg, s))
@@ -653,6 +656,26 @@ pub fn decide_token_scopes_for_request_with_authz(
         });
     }
 
+    // Helper: when `anonymous_pull = true`, a validly authenticated principal
+    // requesting public pull scopes retains public pull access even without an
+    // explicit RBAC grant for that public repository.
+    let merge_public_pull_scopes = |granted: &mut Vec<security::TokenScope>| {
+        if !cfg.anonymous_pull {
+            return;
+        }
+        for req in token_scopes {
+            let is_pull_only = req.actions.iter().all(|a| a == "pull");
+            if is_pull_only
+                && anonymous_scope_may_be_issued(cfg, req)
+                && !granted
+                    .iter()
+                    .any(|g| g.typ == req.typ && g.name == req.name)
+            {
+                granted.push(req.clone());
+            }
+        }
+    };
+
     if cfg.robots.enabled
         && let Some((user, pass)) = basic.as_ref()
         && let Some(account) = cfg.robots.accounts.iter().find(|a| a.name == *user)
@@ -663,11 +686,12 @@ pub fn decide_token_scopes_for_request_with_authz(
             return Err(TokenRejection::Unauthorized);
         }
         if robot_secrets::verify_robot_secret(pass, account.secret_hash.expose_secret()) {
-            let granted = if token_scopes.is_empty() {
+            let mut granted = if token_scopes.is_empty() {
                 Vec::new()
             } else {
                 authz.intersect_robot_scopes(&account.name, token_scopes, cfg.star_grants_catalog)
             };
+            merge_public_pull_scopes(&mut granted);
             if !token_scopes.is_empty() && granted.is_empty() {
                 return Err(TokenRejection::Denied("action not allowed by robot policy"));
             }
@@ -715,6 +739,7 @@ pub fn decide_token_scopes_for_request_with_authz(
         } else {
             authz.intersect_user_scopes(&account.name, &non_admin_scopes, cfg.star_grants_catalog)
         };
+        merge_public_pull_scopes(&mut granted);
 
         if wants_admin {
             if cfg.user_is_admin(account) {
@@ -1009,5 +1034,83 @@ mod tests {
         // Clearing expires_at_unix back to None restores unlimited access.
         cfg.robots.accounts[2].expires_at_unix = None;
         assert!(verify_any_basic_credentials(&cfg, "expired", secret));
+    }
+
+    #[test]
+    fn basic_creds_on_token_endpoint_are_verified_even_when_anonymous_pull_enabled() {
+        let secret = "valid-robot-secret";
+        let hash = robot_secrets::hash_robot_secret(secret).expect("hash");
+        let grant = Grant::try_new("knative/", vec!["pull".into(), "push".into()]).unwrap();
+
+        let cfg = AuthConfig {
+            auth_strategy: AuthStrategy::Both,
+            anonymous_pull: true,
+            catalog_requires_auth: false,
+            star_grants_catalog: false,
+            push_username: None,
+            push_password: None,
+            push_actions: vec![],
+            push_implies_delete: false,
+            push_allow_repos: None,
+            robots: RobotsConfig {
+                enabled: true,
+                accounts: vec![RobotAccountConfig {
+                    name: "knative".to_string(),
+                    secret_hash: crate::SecretString::new(hash.as_str()),
+                    enabled: true,
+                    expires_at_unix: None,
+                    grants: vec![grant],
+                    max_ttl_secs: None,
+                }],
+            },
+            users: UsersConfig::default(),
+            oidc: crate::oidc::OidcConfig::default(),
+            token_service: "naust".to_string(),
+            token_signing_keys: vec![],
+            token_ttl_secs: 600,
+            private_name_prefixes: vec!["private".to_string()],
+            public_name_prefixes: vec![],
+            admin_groups: vec![],
+            revoked_before: std::collections::HashMap::new(),
+        };
+
+        // 1. Login probe (empty scopes) with WRONG password MUST return Unauthorized (401),
+        //    never silently mint an anonymous token!
+        assert_eq!(
+            decide_token_scopes_for_request(
+                &cfg,
+                &[],
+                Some(("knative".into(), "wrong-password".into())),
+            ),
+            Err(TokenRejection::Unauthorized)
+        );
+
+        // 2. Login probe (empty scopes) with VALID password returns authenticated subject.
+        let login_ok =
+            decide_token_scopes_for_request(&cfg, &[], Some(("knative".into(), secret.into())))
+                .expect("valid login must succeed");
+        assert_eq!(login_ok.subject.as_deref(), Some("robot:knative"));
+        assert!(login_ok.scopes.is_empty());
+
+        // 3. Authenticated robot pulling a public repo outside its grants still succeeds.
+        let public_pull = [security::TokenScope {
+            typ: "repository".to_string(),
+            name: "library/alpine".to_string(),
+            actions: vec!["pull".to_string()],
+        }];
+        let pub_ok = decide_token_scopes_for_request(
+            &cfg,
+            &public_pull,
+            Some(("knative".into(), secret.into())),
+        )
+        .expect("authenticated robot can pull public repo");
+        assert_eq!(pub_ok.subject.as_deref(), Some("robot:knative"));
+        assert_eq!(pub_ok.scopes, public_pull);
+
+        // 4. Anonymous caller (no Basic header) pulling public repo still gets anonymous token.
+        let anon_ok = decide_token_scopes_for_request(&cfg, &public_pull, None)
+            .expect("anonymous public pull allowed");
+        assert_eq!(anon_ok.subject, None);
+        assert_eq!(anon_ok.scopes, public_pull);
     }
 }
